@@ -1,0 +1,571 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/zhz8888/luci-app-giwifi-portal/internal/config"
+	"github.com/zhz8888/luci-app-giwifi-portal/internal/portal"
+	"github.com/zhz8888/luci-app-giwifi-portal/internal/transport"
+)
+
+// phpsessidPattern 从登录页响应头/Cookie 中提取 PHPSESSID 会话值。
+var phpsessidPattern = regexp.MustCompile(`(?i)PHPSESSID=([^;,\s]+)`)
+
+// joinRef 复刻参考实现的 urljoin：绝对引用直接替换基地址路径/查询，相对引用拼接。
+func joinRef(baseURL, ref string) string {
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		return strings.TrimRight(baseURL, "/") + "/" + strings.TrimLeft(ref, "/")
+	}
+	parsed, err := url.Parse(ref)
+	if err != nil {
+		return strings.TrimRight(baseURL, "/") + "/" + strings.TrimLeft(ref, "/")
+	}
+	return base.ResolveReference(parsed).String()
+}
+
+// baseHostPort 从 Portal 基地址解析主机名与端口，缺省按协议取 80/443。
+func baseHostPort(baseURL string) (string, int) {
+	pu, err := url.Parse(baseURL)
+	if err != nil || pu == nil {
+		return baseURL, 80
+	}
+	host := pu.Hostname()
+	if host == "" {
+		host = baseURL
+	}
+	port := 0
+	if p := pu.Port(); p != "" {
+		if v, err := strconv.Atoi(p); err == nil {
+			port = v
+		}
+	}
+	if port == 0 {
+		if pu.Scheme == "https" || strings.HasPrefix(strings.ToLower(baseURL), "https://") {
+			port = 443
+		} else {
+			port = 80
+		}
+	}
+	return host, port
+}
+
+// loginHeaders 构造登录/认证请求的公共请求头，并在有会话时附带 Cookie。
+func loginHeaders(loginURL, sid, ua string) map[string]string {
+	hdrs := map[string]string{
+		"Accept":           "application/json, text/javascript, */*; q=0.01",
+		"Content-Type":     "application/x-www-form-urlencoded; charset=UTF-8",
+		"Referer":          loginURL,
+		"User-Agent":       ua,
+		"X-Requested-With": "XMLHttpRequest",
+	}
+	if sid != "" {
+		hdrs["Cookie"] = "PHPSESSID=" + sid
+	}
+	return hdrs
+}
+
+// validUTF8 把字节切片转换为合法 UTF-8 字符串，非法字节替换为 U+FFFD。
+func validUTF8(b []byte) string {
+	return strings.ToValidUTF8(string(b), "\uFFFD")
+}
+
+// truncateRunes 按 rune 安全截断字符串至最多 max 个字符，用于日志/报错。
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) > max {
+		return string(r[:max])
+	}
+	return s
+}
+
+// fetchLoginPage 获取登录页与 PHPSESSID；遇到 403 时按参考实现回退 Windows UA。
+func (a *App) fetchLoginPage(ctx context.Context, baseURL, ua, iface string) (string, string, error) {
+	pageURL := joinRef(baseURL, portal.LoginPath)
+	fallback := portal.UAPresets["windows"]
+	attempts := []string{ua}
+	if ua != fallback {
+		attempts = append(attempts, fallback)
+	}
+	for _, curUA := range attempts {
+		resp, err := a.Client.Do(ctx, transport.Request{
+			Method:    "GET",
+			URL:       pageURL,
+			Headers:   map[string]string{"User-Agent": curUA},
+			Timeout:   10 * time.Second,
+			Interface: iface,
+		})
+		if err != nil {
+			return "", "", err
+		}
+		if resp.StatusCode == 403 {
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", "", fmt.Errorf("获取登录页失败 HTTP %d", resp.StatusCode)
+		}
+		sid := ""
+		cookie := resp.GetHeader("set-cookie")
+		if m := phpsessidPattern.FindStringSubmatch(cookie); len(m) >= 2 {
+			sid = m[1]
+		}
+		return sid, validUTF8(resp.Body), nil
+	}
+	return "", "", fmt.Errorf("获取登录页失败 HTTP 403（所选 UA 被 Portal 拒绝）")
+}
+
+// ensureFresh 在会话过期时重新获取登录页并刷新 sign、userIp 与 PHPSESSID 缓存。
+func (a *App) ensureFresh(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (string, string, error) {
+	now := a.Now()
+	if !sess.NeedsRefresh(now) {
+		return sess.Sign, sess.UserIP, nil
+	}
+	sid, page, err := a.fetchLoginPage(ctx, baseURL, accountUA(acct), acct.Interface)
+	if err != nil {
+		return "", "", err
+	}
+	fields := portal.ParseLoginFields(page)
+	sign := fields["sign"]
+	userIP := fields["userIp"]
+	sess.Update(sid, sign, userIP, now)
+	return sess.Sign, sess.UserIP, nil
+}
+
+// postAuthRaw 序列化并加密表单后 POST 到 authLogin/reBindMac，返回已通过 JSON 语法检查的原始响应。
+func (a *App) postAuthRaw(ctx context.Context, baseURL string, acct config.Account, loginURL, targetURL string, sid string, inputs []portal.Input, textCred, pwdCred, localMAC, iv, userMAC string) ([]byte, error) {
+	_ = baseURL
+	data, err := portal.EncryptForm(inputs, textCred, pwdCred, acct.Username, acct.Password, localMAC, userMAC, iv)
+	if err != nil {
+		return nil, err
+	}
+	action := targetURL + "?round=" + strconv.Itoa(a.RandIntn(1000))
+	body := portal.EncodeAuthBody(data, iv)
+	resp, err := a.Client.Do(ctx, transport.Request{
+		Method:    "POST",
+		URL:       action,
+		Headers:   loginHeaders(loginURL, sid, accountUA(acct)),
+		Body:      []byte(body),
+		Timeout:   10 * time.Second,
+		Interface: acct.Interface,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("登录请求失败 HTTP %d", resp.StatusCode)
+	}
+	raw := []byte(validUTF8(resp.Body))
+	var probe any
+	if err := jsonUnmarshal(raw, &probe); err != nil {
+		return nil, fmt.Errorf("登录返回非 JSON: %s", truncateRunes(string(raw), 200))
+	}
+	return raw, nil
+}
+
+// 包装 encoding/json，集中处理字节切片到 any 的转换。
+func jsonUnmarshal(raw []byte, v *any) error {
+	return json.Unmarshal(raw, v)
+}
+
+// rcText 把认证响应中的 resultCode 文本化，缺失返回 "None"。
+func rcText(r portal.AuthResponse) string {
+	if !r.HasRC {
+		return "None"
+	}
+	return strconv.Itoa(r.RC)
+}
+
+// reasonCodeText 把 reasonCode 文本化，缺失返回 "None"。
+func reasonCodeText(r portal.AuthResponse) string {
+	if !r.HasReasonCode {
+		return "None"
+	}
+	return strconv.Itoa(r.ReasonCode)
+}
+
+// failureFallback 生成失败信息：优先使用认证响应中的 info，否则报告 resultCode。
+func failureFallback(r portal.AuthResponse) string {
+	if r.Info != "" {
+		return r.Info
+	}
+	return "登录失败 resultCode=" + rcText(r)
+}
+
+// doLogin 执行一次完整登录（含 403 回退、自动换绑和换绑后重新认证）。
+// 网络/协议错误作为 error 返回，由调用方决定退避与日志；业务失败返回 (false, info, nil)。
+func (a *App) doLogin(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string, error) {
+	sid, pageHTML, err := a.fetchLoginPage(ctx, baseURL, accountUA(acct), acct.Interface)
+	if err != nil {
+		return false, "", err
+	}
+	if sess != nil {
+		sess.SID = sid
+	}
+	loginURL := joinRef(baseURL, portal.LoginPath)
+	authURL := joinRef(baseURL, "/gportal/web/authLogin")
+	rebindURL := joinRef(baseURL, "/gportal/web/reBindMac")
+	inputs, textCred, pwdCred, iv, err := portal.ParseLoginForm(pageHTML)
+	if err != nil {
+		return false, "", err
+	}
+	localMAC := a.accountMAC(acct)
+
+	raw, err := a.postAuthRaw(ctx, baseURL, acct, loginURL, authURL, sid, inputs, textCred, pwdCred, localMAC, iv, "")
+	if err != nil {
+		return false, "", err
+	}
+	resp, err := portal.ParseAuthResponse(raw)
+	if err != nil {
+		return false, "", err
+	}
+	if resp.OK {
+		info := resp.Info
+		if info == "" {
+			info = "登录成功"
+		}
+		return true, info, nil
+	}
+
+	a.printf("[giwifi-portal] authLogin 原始响应: %s\n", truncateRunes(string(raw), 500))
+
+	if acct.AutoRebind && resp.NeedsRebind() {
+		bindmac := resp.BindMAC
+		if bindmac == "" {
+			return false, fmt.Sprintf("换绑失败: Portal 未返回 bindmac（原失败: %s）", failureFallback(resp)), nil
+		}
+		a.printf("[giwifi-portal] 检测到绑定/换绑提示（resultCode=%s reasoncode=%s bindmac=%s），调用 reBindMac 换绑\n", rcText(resp), reasonCodeText(resp), bindmac)
+		rbRaw, err := a.postAuthRaw(ctx, baseURL, acct, loginURL, rebindURL, sid, inputs, textCred, pwdCred, localMAC, iv, bindmac)
+		if err != nil {
+			return false, "", err
+		}
+		rbOK, rbInfo, rbData, err := portal.ParseRebindResponse(rbRaw)
+		if err != nil {
+			return false, "", err
+		}
+		if rbOK {
+			a.printf("[giwifi-portal] reBindMac 成功，冷却 6 秒后重新认证\n")
+			if err := a.Sleep(ctx, 6*time.Second); err != nil {
+				return false, "", err
+			}
+			raw2, err := a.postAuthRaw(ctx, baseURL, acct, loginURL, authURL, sid, inputs, textCred, pwdCred, localMAC, iv, "")
+			if err != nil {
+				return false, "", err
+			}
+			resp2, err := portal.ParseAuthResponse(raw2)
+			if err != nil {
+				return false, "", err
+			}
+			if resp2.OK {
+				info2 := resp2.Info
+				if info2 == "" {
+					info2 = "登录成功"
+				}
+				return true, info2 + "（已换绑并重新认证）", nil
+			}
+			info2 := resp2.Info
+			if info2 == "" {
+				info2 = "resultCode=" + rcText(resp2)
+			}
+			return false, fmt.Sprintf("换绑成功但重新认证失败: %s", info2), nil
+		}
+		if rbInfo == "" {
+			rbInfo = fmt.Sprintf("reBindMac 失败 data=%s", portal.JSONNumberText(rbData))
+		}
+		return false, fmt.Sprintf("reBindMac 换绑失败: %s（原始失败: %s）", rbInfo, failureFallback(resp)), nil
+	}
+	return false, resp.FailureMessage(), nil
+}
+
+// probeConnectivity 依次探测 Portal 主机与公共 DNS 的 TCP 可达性；任一可达即视为链路通。
+func (a *App) probeConnectivity(ctx context.Context, baseURL, iface string) bool {
+	host, port := baseHostPort(baseURL)
+	targets := []string{fmt.Sprintf("%s:%d", host, port), "223.5.5.5:80"}
+	for _, target := range targets {
+		if err := a.Client.ProbeTCP(ctx, target, iface, 4*time.Second); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// queryOnlineState 返回 (online, onlineTime, error)。链路探测失败按参考实现视为掉线且不报错。
+func (a *App) queryOnlineState(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, *int, error) {
+	if !a.probeConnectivity(ctx, baseURL, acct.Interface) {
+		return false, nil, nil
+	}
+	sid := ""
+	sign := ""
+	userIP := ""
+	if sess != nil {
+		var err error
+		sign, userIP, err = a.ensureFresh(ctx, baseURL, acct, sess)
+		if err != nil {
+			return false, nil, err
+		}
+		sid = sess.SID
+	} else {
+		var pageHTML string
+		var err error
+		sid, pageHTML, err = a.fetchLoginPage(ctx, baseURL, accountUA(acct), acct.Interface)
+		if err != nil {
+			return false, nil, err
+		}
+		fields := portal.ParseLoginFields(pageHTML)
+		sign = fields["sign"]
+		userIP = fields["userIp"]
+	}
+	loginURL := joinRef(baseURL, portal.LoginPath)
+	qasURL := joinRef(baseURL, "/gportal/web/queryAuthState")
+	body := portal.EncodeFormFields([]portal.Field{{Name: "userIp", Value: userIP}, {Name: "sign", Value: sign}})
+	resp, err := a.Client.Do(ctx, transport.Request{
+		Method:    "POST",
+		URL:       qasURL,
+		Headers:   loginHeaders(loginURL, sid, accountUA(acct)),
+		Body:      []byte(body),
+		Timeout:   10 * time.Second,
+		Interface: acct.Interface,
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, nil, fmt.Errorf("queryAuthState HTTP %d", resp.StatusCode)
+	}
+	raw := []byte(validUTF8(resp.Body))
+	online, onlineTime, err := portal.ParseQueryAuthState(raw)
+	if err != nil {
+		return false, nil, fmt.Errorf("queryAuthState 返回非 JSON")
+	}
+	return online, onlineTime, nil
+}
+
+// checkOnline 查询账号是否在线，返回在线布尔与查询错误。
+func (a *App) checkOnline(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, error) {
+	online, _, err := a.queryOnlineState(ctx, baseURL, acct, sess)
+	return online, err
+}
+
+// formatDuration 把秒数格式化为 HH:MM:SS 文本。
+func formatDuration(seconds int) string {
+	if seconds < 0 {
+		seconds = 0
+	}
+	h := seconds / 3600
+	rem := seconds % 3600
+	m := rem / 60
+	s := rem % 60
+	return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
+}
+
+// netErrorText 将网络错误转换为面向用户的提示，主机不可达时附带接口排查建议。
+func (a *App) netErrorText(baseURL string, acct config.Account, err error) string {
+	if err == nil {
+		return ""
+	}
+	var te *transport.Error
+	if errors.As(err, &te) && te.Kind == transport.KindHostUnreach {
+		host, _ := baseHostPort(baseURL)
+		iface := acct.Interface
+		if iface == "" {
+			iface = "默认路由"
+		}
+		return fmt.Sprintf("无法到达 Portal %s（接口=%s；检查 WAN 是否拿到默认网关/路由）", host, iface)
+	}
+	return err.Error()
+}
+
+// cmdLogout 注销指定账号。返回 0=已下线, 1=注销失败, 2=异常。
+func (a *App) cmdLogout(ctx context.Context, baseURL string, acct config.Account) int {
+	label := accountLabel(acct)
+	rc, err := a.logoutAttempt(ctx, baseURL, acct)
+	if err != nil {
+		a.printf("[%s] 注销异常: %s\n", label, err.Error())
+		a.recordLog(false, "注销异常: "+err.Error(), "logout", label)
+		return 2
+	}
+	return rc
+}
+
+// logoutAttempt 获取隐藏字段并向 authLogout 提交表单，返回 0=下线、1=业务失败、2=异常。
+func (a *App) logoutAttempt(ctx context.Context, baseURL string, acct config.Account) (int, error) {
+	label := accountLabel(acct)
+	sid, pageHTML, err := a.fetchLoginPage(ctx, baseURL, accountUA(acct), acct.Interface)
+	if err != nil {
+		return 2, err
+	}
+	fields := portal.ParseLoginFields(pageHTML)
+	logoutURL := joinRef(baseURL, "/gportal/web/authLogout")
+	loginURL := joinRef(baseURL, portal.LoginPath)
+	keys := []string{"nasName", "nasIp", "userIp", "userMac", "ssid", "apMac", "pid", "vlan", "sign", "iv", "redirectUrl", "portalTemplateId"}
+	pairs := make([]portal.Field, 0, len(keys))
+	for _, k := range keys {
+		pairs = append(pairs, portal.Field{Name: k, Value: fields[k]})
+	}
+	body := portal.EncodeFormFields(pairs)
+	resp, err := a.Client.Do(ctx, transport.Request{
+		Method:    "POST",
+		URL:       logoutURL,
+		Headers:   loginHeaders(loginURL, sid, accountUA(acct)),
+		Body:      []byte(body),
+		Timeout:   10 * time.Second,
+		Interface: acct.Interface,
+	})
+	if err != nil {
+		return 2, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 2, fmt.Errorf("注销请求失败 HTTP %d", resp.StatusCode)
+	}
+	raw := []byte(validUTF8(resp.Body))
+	ok, msg, perr := portal.ParseLogoutResponse(raw)
+	if perr != nil {
+		return 2, fmt.Errorf("注销返回非 JSON: %s", truncateRunes(string(raw), 200))
+	}
+	if ok {
+		a.printf("[%s] 已下线\n", label)
+		a.recordLog(true, "已下线", "logout", label)
+		return 0, nil
+	}
+	a.printf("[%s] 注销失败: %s\n", label, msg)
+	a.recordLog(false, "注销失败: "+msg, "logout", label)
+	return 1, nil
+}
+
+// tryLogin 把网络/协议异常统一为 (false,"异常")，与参考实现一致。
+func (a *App) tryLogin(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
+	ok, info, err := a.doLogin(ctx, baseURL, acct, sess)
+	if err != nil {
+		a.printf("[%s] 登录异常: %s\n", accountLabel(acct), a.netErrorText(baseURL, acct, err))
+		return false, "异常"
+	}
+	return ok, info
+}
+
+// loginWithRetry 在 Portal 限流提示时等待 6 秒重试一次。
+func (a *App) loginWithRetry(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
+	ok, info := a.tryLogin(ctx, baseURL, acct, sess)
+	if ok {
+		return true, info
+	}
+	if strings.Contains(info, "频繁") || strings.Contains(info, "5秒后再试") {
+		a.printf("[%s] 操作过于频繁，等待 6 秒后重试认证\n", accountLabel(acct))
+		if err := a.Sleep(ctx, 6*time.Second); err != nil {
+			return false, info
+		}
+		ok, info = a.tryLogin(ctx, baseURL, acct, sess)
+	}
+	return ok, info
+}
+
+// reloginOnce 在接口就绪后检查在线状态，必要时先注销再重登。
+func (a *App) reloginOnce(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
+	label := accountLabel(acct)
+	ready, why := a.Net.IfaceReady(ctx, acct.Interface, baseURL)
+	if !ready {
+		a.printf("[%s] 重登跳过: %s\n", label, why)
+		return false, "接口不可用"
+	}
+	online := false
+	var err error
+	if sess != nil {
+		online, _, err = a.queryOnlineState(ctx, baseURL, acct, sess)
+	} else {
+		online, _, err = a.queryOnlineState(ctx, baseURL, acct, &portal.Session{MaxAge: portal.DefaultSessionMaxAge})
+	}
+	if err != nil {
+		a.printf("[%s] 重登前检查异常: %s\n", label, err.Error())
+		online = false
+	}
+	if online {
+		a.printf("[%s] 当前在线，开始重登\n", label)
+		a.cmdLogout(ctx, baseURL, acct)
+		if err := a.Sleep(ctx, 3*time.Second); err != nil {
+			return false, "异常"
+		}
+	} else {
+		a.printf("[%s] 当前离线，直接登录\n", label)
+	}
+	return a.loginWithRetry(ctx, baseURL, acct, sess)
+}
+
+// forceRelogin 强制注销后登录；网络异常时重启接口并重试一次。
+func (a *App) forceRelogin(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
+	label := accountLabel(acct)
+	ok, info := a.reloginOnce(ctx, baseURL, acct, sess)
+	if !ok && (info == "异常" || info == "接口不可用") {
+		a.printf("[%s] 重登失败(%s)，重启接口 %s 后重试\n", label, info, acct.Interface)
+		a.Net.RecoverInterface(ctx, acct.Interface)
+		ready, why := a.Net.WaitIfaceReady(ctx, acct.Interface, baseURL, 30*time.Second)
+		if ready {
+			ok, info = a.reloginOnce(ctx, baseURL, acct, sess)
+		} else {
+			info = "接口恢复失败: " + why
+		}
+	}
+	a.recordLog(ok, info, "relogin", label)
+	if ok {
+		a.policyApply(ctx)
+	}
+	result := "重登失败"
+	if ok {
+		result = "重登成功"
+	}
+	a.printf("[%s] %s: %s\n", label, result, info)
+	return ok, info
+}
+
+// syncUA3F 保存配置时把全局 ua3f_sync_ua 同步给 UA3F（幂等、未安装或空值跳过）。
+func (a *App) syncUA3F(ctx context.Context) {
+	cfg := a.loadGlobal()
+	raw := cfg.UA3FSyncUA
+	if raw == "" {
+		return
+	}
+	ua := raw
+	_, isPreset := portal.UAPresets[raw]
+	if isPreset {
+		ua = portal.UAPresets[raw]
+	}
+	out, err := a.runCommand(ctx, 5*time.Second, "uci", "get", "ua3f.main.ua")
+	if err != nil {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	cur := strings.TrimSpace(validUTF8(out))
+	if cur == "" || cur == ua {
+		return
+	}
+	if _, err := a.runCommand(ctx, 5*time.Second, "uci", "set", "ua3f.main.ua="+ua); err != nil {
+		if !exitError(err) || ctx.Err() != nil {
+			return
+		}
+	}
+	if _, err := a.runCommand(ctx, 5*time.Second, "uci", "commit", "ua3f"); err != nil {
+		if !exitError(err) || ctx.Err() != nil {
+			return
+		}
+	}
+	if _, err := a.runCommand(ctx, 15*time.Second, "/etc/init.d/ua3f", "restart"); err != nil {
+		if !exitError(err) || ctx.Err() != nil {
+			return
+		}
+	}
+	if isPreset {
+		a.printf("UA3F 联动: UA 已同步为终端类型 %s\n", raw)
+	} else {
+		a.printf("UA3F 联动: UA 已同步\n")
+	}
+}

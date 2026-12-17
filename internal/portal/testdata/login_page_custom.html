@@ -1,0 +1,13 @@
+<html><body>
+<form method="post" id="loginForm2" class="x">
+<input type='hidden' name='iv' value='0123456789abcdef'>
+<input type='hidden' name='sign' value='p%2Fq'>
+<INPUT NAME="userName" TYPE="TEL" VALUE="prefill">
+<INPUT NAME="passWord" TYPE="PASSWORD">
+<input name="dup" value="first"><input name="dup" value="second">
+<input name="novalue" type="checkbox" checked disabled>
+<input name="selfclose"/>
+<input type=submit name=send value=go>
+</form>
+<script>var m = cryptoEncode( $("#loginForm2").serialize() );</script>
+</body></html>

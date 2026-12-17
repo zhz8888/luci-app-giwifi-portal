@@ -1,0 +1,763 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""在 Linux 上基于官方 OpenWrt SDK 构建并校验本项目全部软件包。
+
+覆盖 OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk）：下载并校验 SDK、
+准备只包含本项目软件包与必需依赖的构建配置、编译后端 giwifi-portal、
+LuCI 管理界面及简体中文语言包，然后检查包格式、控制元数据、文件载荷，
+并实际运行包内编译出的静态 giwifi-portal 验证版本号。
+
+脚本只用于开发与 CI，不参与 OpenWrt 软件包构建本身；依赖 Linux、
+GNU make、tar+zstd、C 编译器及 OpenWrt SDK 自带工具链。
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+DEFAULT_SDK_BASE_URL = "https://downloads.openwrt.org/releases"
+DEFAULT_GO_MIRROR = "https://go.dev/dl"
+TARGET = "x86_64"
+
+# 官方预编译 Go 工具链（linux-amd64）SHA256，用于跳过 feed 中耗时的源码级联编译。
+PREBUILT_GO_SHA256 = {
+    "1.23.12": "d3847fef834e9db11bf64e3fb34db9c04db14e068eeb064f49af747010454f90",
+    "1.26.12": "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
+}
+
+# 已验证的 x86_64 SDK 版本与官方 SHA256；更新版本时只需维护此表。
+KNOWN_SDKS = {
+    "24.10.8": {
+        "file": "openwrt-sdk-24.10.8-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst",
+        "sha256": "ac4a0405d2eea821b06f93c14ba13ffa90ad0457648903df7dde02570027ab21",
+    },
+    "25.12.7": {
+        "file": "openwrt-sdk-25.12.7-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst",
+        "sha256": "361302a2b1b006e4391155ad604f14f394f6e2d7ce6e196a959c786158e5dde7",
+    },
+}
+
+# 构建配置中只显式选择本项目的三个包；其余按 SDK 元数据仅保留编译必经依赖。
+PROJECT_PACKAGES = (
+    "giwifi-portal",
+    "luci-app-giwifi-portal",
+    "luci-i18n-giwifi-portal-zh-cn",
+)
+
+
+class BuildFailure(RuntimeError):
+    """构建或软件包校验失败。"""
+
+
+def log(message):
+    """输出带刷新时间戳的进度行。"""
+    print("[openwrt-test] %s" % message, flush=True)
+
+
+def run_logged(command, cwd, log_path, env=None, quiet=False):
+    """执行命令并把完整输出写入日志；失败时打印末尾内容便于定位。"""
+    if not quiet:
+        log("run: " + " ".join(str(part) for part in command))
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    with log_path.open("wb") as handle:
+        proc = subprocess.run(
+            [str(part) for part in command],
+            cwd=str(cwd),
+            env=env,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+        )
+    elapsed = time.monotonic() - start
+    if proc.returncode != 0:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        tail = "\n".join(lines[-150:])
+        raise BuildFailure(
+            "命令失败（退出码 %d，耗时 %.1fs）: %s\n日志: %s\n--- 日志末尾 ---\n%s"
+            % (proc.returncode, elapsed, " ".join(str(p) for p in command), log_path, tail)
+        )
+    if not quiet:
+        log("完成（%.1fs）: %s" % (elapsed, Path(str(command[0])).name + " " + " ".join(str(p) for p in command[1:3])))
+
+
+def sha256_file(path):
+    """计算文件 SHA256 十六进制摘要。"""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def download_file(url, destination, expected_sha256):
+    """流式下载并校验 SHA256；失败不留下看似完整的缓存文件。"""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_file():
+        actual = sha256_file(destination)
+        if actual == expected_sha256:
+            log("复用已校验下载: %s" % destination.name)
+            return destination
+        log("现有下载校验不符，重新下载: %s" % destination.name)
+        destination.unlink()
+    partial = destination.with_name(destination.name + ".part")
+    if partial.exists():
+        partial.unlink()
+    log("下载 %s" % url)
+    request = urllib.request.Request(url, headers={"User-Agent": "giwifi-openwrt-package-test/1.0"})
+    digest = hashlib.sha256()
+    total = 0
+    next_report = 64 * 1024 * 1024
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as target:
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                target.write(chunk)
+                digest.update(chunk)
+                total += len(chunk)
+                if total >= next_report:
+                    log("已下载 %.0f MiB" % (total / (1024.0 * 1024.0)))
+                    next_report += 64 * 1024 * 1024
+        actual = digest.hexdigest()
+        if actual != expected_sha256:
+            raise BuildFailure(
+                "SHA256 不匹配: %s\n实际: %s\n期望: %s" % (destination.name, actual, expected_sha256)
+            )
+        os.replace(partial, destination)
+    finally:
+        if partial.exists():
+            partial.unlink()
+    log("下载并校验通过: %s（%.1f MiB）" % (destination.name, total / (1024.0 * 1024.0)))
+    return destination
+
+
+def extract_sdk(archive, sdk_dir, sdk_file, log_path):
+    """首次使用时解压 SDK，并通过标记文件复用已经准备好的构建树。"""
+    sdk_dir = Path(sdk_dir)
+    marker = sdk_dir / ".giwifi-sdk-image"
+    expected = "%s\n" % sdk_file
+    if marker.is_file() and marker.read_text(encoding="utf-8") == expected and (sdk_dir / "Makefile").is_file():
+        log("复用已解压 SDK: %s" % sdk_dir)
+        return sdk_dir
+    if sdk_dir.exists():
+        shutil.rmtree(sdk_dir)
+    extract_dir = sdk_dir.with_name(sdk_dir.name + ".extracting-%d" % os.getpid())
+    if extract_dir.exists():
+        shutil.rmtree(extract_dir)
+    extract_dir.mkdir(parents=True)
+    try:
+        run_logged(
+            ["tar", "--zstd", "-xf", str(archive), "-C", str(extract_dir), "--strip-components=1"],
+            cwd=extract_dir.parent,
+            log_path=log_path,
+        )
+        if not (extract_dir / "Makefile").is_file():
+            raise BuildFailure("SDK 解压结构异常：缺少 Makefile")
+        os.replace(extract_dir, sdk_dir)
+    finally:
+        if extract_dir.exists():
+            shutil.rmtree(extract_dir)
+    marker.write_text(expected, encoding="utf-8")
+    log("SDK 解压完成: %s" % sdk_dir)
+    return sdk_dir
+
+
+def write_feeds_conf(sdk_dir, git_mirror):
+    """仅保留 base/packages/luci 三个 feed，并统一为浅克隆的 GitHub 官方镜像。"""
+    default = (sdk_dir / "feeds.conf.default").read_text(encoding="utf-8")
+    prefix = git_mirror.rstrip("/") + "/" if git_mirror else ""
+    replacements = (
+        ("https://git.openwrt.org/openwrt/openwrt.git", prefix + "https://github.com/openwrt/openwrt.git"),
+        ("https://git.openwrt.org/feed/packages.git", prefix + "https://github.com/openwrt/packages.git"),
+        ("https://git.openwrt.org/project/luci.git", prefix + "https://github.com/openwrt/luci.git"),
+    )
+    selected = []
+    for line in default.splitlines():
+        if not re.match(r"^src-git(?:-full)?(?:\s+--\S+)*\s+(?:base|packages|luci)\s+", line):
+            continue
+        if line.startswith("src-git-full"):
+            line = "src-git" + line[len("src-git-full"):]
+        for old, new in replacements:
+            if old in line:
+                line = line.replace(old, new, 1)
+                break
+        selected.append(line)
+    if len(selected) != 3:
+        raise BuildFailure("无法从 feeds.conf.default 解析 base/packages/luci 三个 feed")
+    (sdk_dir / "feeds.conf").write_text("\n".join(selected) + "\n", encoding="utf-8", newline="\n")
+    log("feeds.conf 已写入（base、packages、luci，国内镜像前缀: %s）" % (git_mirror or "无，直连 GitHub"))
+
+
+def prepare_feeds(sdk_dir, log_dir, env):
+    """拉取并安装三个 feed；完整成功后写标记，重复执行可复用。"""
+    marker = sdk_dir / ".giwifi-feeds-ready"
+    sources_ready = (
+        (sdk_dir / "feeds" / "base").exists()
+        and (sdk_dir / "feeds" / "packages" / "lang" / "golang").is_dir()
+        and (sdk_dir / "feeds" / "luci" / "luci.mk").is_file()
+    )
+    installed_ready = (
+        (sdk_dir / "package" / "feeds" / "base" / "ucode").exists()
+        and (sdk_dir / "package" / "feeds" / "packages" / "golang").exists()
+        and (sdk_dir / "package" / "feeds" / "luci" / "luci-base").exists()
+    )
+    if marker.is_file() and sources_ready and installed_ready:
+        log("复用已准备好的 OpenWrt feeds 与包定义")
+        return
+    if sources_ready:
+        log("复用已拉取的 OpenWrt feeds 源码，跳过网络更新")
+    else:
+        run_logged(
+            ["./scripts/feeds", "update", "base", "packages", "luci"],
+            cwd=sdk_dir,
+            log_path=log_dir / "feeds-update.log",
+            env=env,
+        )
+    for feed in ("base", "packages", "luci"):
+        run_logged(
+            ["./scripts/feeds", "install", "-a", "-p", feed],
+            cwd=sdk_dir,
+            log_path=log_dir / ("feeds-install-%s.log" % feed),
+            env=env,
+            quiet=True,
+        )
+        log("feeds install 完成: %s" % feed)
+    installed_ready = (
+        (sdk_dir / "package" / "feeds" / "base" / "ucode").exists()
+        and (sdk_dir / "package" / "feeds" / "packages" / "golang").exists()
+        and (sdk_dir / "package" / "feeds" / "luci" / "luci-base").exists()
+    )
+    if not installed_ready:
+        raise BuildFailure("feeds 安装后仍缺少基础包/Go/LuCI 定义（检查 feeds 源是否完整）")
+    marker.write_text("base packages luci\n", encoding="utf-8")
+    log("OpenWrt feeds 更新并安装完成")
+
+
+def read_makefile_var(path, name):
+    """读取 Makefile 中第一个变量赋值，支持 := 与 =。"""
+    pattern = re.compile(r"^\s*%s\s*:?=\s*(.*?)\s*$" % re.escape(name))
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        match = pattern.match(line)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def required_go_version(sdk_dir):
+    """从 packages feed 的 golang 元数据解析当前 SDK 默认 Go 版本。"""
+    golang_dir = sdk_dir / "feeds" / "packages" / "lang" / "golang"
+    if not golang_dir.is_dir():
+        raise BuildFailure("packages feed 缺少 lang/golang")
+    text = (golang_dir / "golang" / "Makefile").read_text(encoding="utf-8", errors="replace")
+    major = re.search(r"^GO_VERSION_MAJOR_MINOR\s*:?=\s*(\S+)", text, re.MULTILINE)
+    patch = re.search(r"^GO_VERSION_PATCH\s*:?=\s*(\S+)", text, re.MULTILINE)
+    if major:
+        return major.group(1) + (("." + patch.group(1)) if patch and patch.group(1) else "")
+    # OpenWrt 25.12 将默认版本放在 golang-values.mk，并拆分到版本目录。
+    values = (golang_dir / "golang-values.mk").read_text(encoding="utf-8", errors="replace")
+    default = re.search(r"^GO_DEFAULT_VERSION\s*:?=\s*(\S+)", values, re.MULTILINE)
+    if not default:
+        raise BuildFailure("无法从 golang feed 解析默认 Go 版本")
+    versioned = golang_dir / ("golang" + default.group(1)) / "Makefile"
+    if not versioned.is_file():
+        raise BuildFailure("找不到默认 Go 版本目录: %s" % versioned)
+    text = versioned.read_text(encoding="utf-8", errors="replace")
+    major = re.search(r"^GO_VERSION_MAJOR_MINOR\s*:?=\s*(\S+)", text, re.MULTILINE)
+    patch = re.search(r"^GO_VERSION_PATCH\s*:?=\s*(\S+)", text, re.MULTILINE)
+    if not major:
+        raise BuildFailure("无法从 %s 解析 Go 版本" % versioned)
+    return major.group(1) + (("." + patch.group(1)) if patch and patch.group(1) else "")
+
+
+def prefetch_go_toolchain(sdk_dir, go_mirror, cache_dir, log_dir):
+    """从指定镜像下载并校验官方预编译 Linux amd64 Go 工具链。
+
+    直接使用官方预编译 Go 可跳过 OpenWrt feed 从 Go 1.4 级联编译多个 bootstrap
+    编译器的十几分钟开销，同时仍由真实 OpenWrt Makefile 编译目标架构的软件包。
+    """
+    version = required_go_version(sdk_dir)
+    if version not in PREBUILT_GO_SHA256:
+        raise BuildFailure("Go %s 未配置官方预编译包校验值，支持: %s" % (version, "、".join(PREBUILT_GO_SHA256)))
+    expected = PREBUILT_GO_SHA256[version]
+    filename = "go%s.linux-amd64.tar.gz" % version
+    archive = download_file(go_mirror.rstrip("/") + "/" + filename, cache_dir / "go" / filename, expected)
+    toolchain_dir = cache_dir / "go-toolchains" / ("go" + version)
+    marker = toolchain_dir / ".giwifi-go-toolchain"
+    go_bin = toolchain_dir / "bin" / "go"
+    if marker.is_file() and marker.read_text(encoding="utf-8") == filename + "\n" and go_bin.is_file():
+        log("复用已解压 Go %s 预编译工具链" % version)
+        return go_bin
+    if toolchain_dir.exists():
+        shutil.rmtree(toolchain_dir)
+    toolchain_dir.mkdir(parents=True)
+    run_logged(
+        ["tar", "-xzf", str(archive), "-C", str(toolchain_dir), "--strip-components=1"],
+        cwd=cache_dir,
+        log_path=log_dir / "extract-go-toolchain.log",
+    )
+    if not go_bin.is_file():
+        raise BuildFailure("Go 工具链解压异常：缺少 bin/go")
+    marker.write_text(filename + "\n", encoding="utf-8")
+    run_logged([go_bin, "version"], cwd=cache_dir, log_path=log_dir / "go-toolchain-version.log")
+    log("Go %s 预编译工具链就绪（来自 %s）" % (version, go_mirror))
+    return go_bin
+
+
+def prepare_build_config(sdk_dir, log_dir, env):
+    """从 SDK 默认配置派生只关注本项目的配置，避免构建无关内核模块与全部软件包。"""
+    backup = sdk_dir / ".config.giwifi-sdk-default"
+    if not backup.is_file():
+        run_logged(["make", "defconfig"], cwd=sdk_dir, log_path=log_dir / "defconfig-sdk-default.log", env=env, quiet=True)
+        generated = sdk_dir / ".config"
+        if not generated.is_file():
+            raise BuildFailure("make defconfig 未生成 .config")
+        shutil.copyfile(generated, backup)
+        log("已保存 SDK 默认配置快照")
+    full = backup.read_text(encoding="utf-8", errors="replace").splitlines()
+    keep = set(PROJECT_PACKAGES)
+    output = []
+    for line in full:
+        package_match = re.match(r"^CONFIG_PACKAGE_([^=]+)=[ym]$", line)
+        if package_match:
+            name = package_match.group(1)
+            if name in keep:
+                output.append("CONFIG_PACKAGE_%s=m" % name)
+            else:
+                output.append("# CONFIG_PACKAGE_%s is not set" % name)
+            continue
+        if re.match(r"^(# )?CONFIG_(?:ALL|ALL_KMODS|ALL_NONSHARED|BUILDBOT)[= ]", line):
+            symbol = re.search(r"CONFIG_([A-Z_]+)", line).group(1)
+            output.append("# CONFIG_%s is not set" % symbol)
+            continue
+        if re.match(r"^(# )?CONFIG_LUCI_LANG_zh_Hans[= ]", line):
+            output.append("CONFIG_LUCI_LANG_zh_Hans=y")
+            continue
+        output.append(line)
+    rendered = "\n".join(output) + "\n"
+    (sdk_dir / ".config").write_text(rendered, encoding="utf-8", newline="\n")
+    run_logged(["make", "oldconfig"], cwd=sdk_dir, log_path=log_dir / "oldconfig-project.log", env=env, quiet=True)
+    final = (sdk_dir / ".config").read_text(encoding="utf-8", errors="replace")
+    for package in PROJECT_PACKAGES:
+        if not re.search(r"^CONFIG_PACKAGE_%s=[my]$" % re.escape(package), final, re.MULTILINE):
+            raise BuildFailure("精简配置未选中项目软件包: %s" % package)
+    if not re.search(r"^CONFIG_LUCI_LANG_zh_Hans=[my]$", final, re.MULTILINE):
+        raise BuildFailure("精简配置未启用简体中文语言包")
+    for disabled in ("CONFIG_ALL", "CONFIG_ALL_KMODS", "CONFIG_ALL_NONSHARED"):
+        if re.search(r"^%s=y$" % disabled, final, re.MULTILINE):
+            raise BuildFailure("精简配置仍启用全选开关: %s" % disabled)
+    log("已生成最小项目构建配置（三个项目包 + 必需依赖，关闭全量包/内核模块）")
+
+
+def stage_sources(repo_root, sdk_dir):
+    """把后端与 LuCI 源码分别放入 SDK/package，避免嵌套重复的包定义。"""
+    backend_dst = sdk_dir / "package" / "giwifi-portal"
+    luci_dst = sdk_dir / "package" / "luci-app-giwifi-portal"
+    for dst in (backend_dst, luci_dst):
+        if dst.exists():
+            shutil.rmtree(dst)
+    backend_dst.mkdir(parents=True)
+    # 后端 Makefile 的 Build/Prepare 从包目录父级读取根 Go 模块与配置模板。
+    for name in ("go.mod", "go.sum", "main.go", "LICENSE"):
+        shutil.copy(repo_root / name, backend_dst / name)
+    for name in ("cmd", "internal", "configs"):
+        shutil.copytree(repo_root / name, backend_dst / name)
+    (backend_dst / "openwrt").mkdir()
+    shutil.copy2(repo_root / "openwrt" / "Makefile", backend_dst / "openwrt" / "Makefile")
+    shutil.copytree(repo_root / "openwrt" / "files", backend_dst / "openwrt" / "files")
+    shutil.copytree(repo_root / "openwrt" / "luci-app-giwifi-portal", luci_dst)
+    log("源码暂存完成: package/giwifi-portal 与 package/luci-app-giwifi-portal（无嵌套重复）")
+
+
+def build_env(git_mirror):
+    """构造构建环境，并在配置了国内 GitHub 代理时改写 git 下载地址。"""
+    env = os.environ.copy()
+    if git_mirror:
+        prefix = git_mirror.rstrip("/") + "/"
+        entries = (
+            ("url.%shttps://github.com/.insteadOf" % prefix, "https://github.com/"),
+            ("url.%shttps://github.com/openwrt/.insteadOf" % prefix, "https://git.openwrt.org/project/"),
+            ("url.%shttps://github.com/openwrt/.insteadOf" % prefix, "https://git.openwrt.org/openwrt/"),
+        )
+        start = int(env.get("GIT_CONFIG_COUNT", "0") or "0")
+        for offset, (key, value) in enumerate(entries):
+            env["GIT_CONFIG_KEY_%d" % (start + offset)] = key
+            env["GIT_CONFIG_VALUE_%d" % (start + offset)] = value
+        env["GIT_CONFIG_COUNT"] = str(start + len(entries))
+    return env
+
+
+def build_packages(sdk_dir, repo_root, log_dir, jobs, env, go_bin):
+    """在真实 SDK 中先构建主机工具，再以原始 Makefile 编译三个项目软件包。"""
+    for pattern in ("bin/**/*giwifi*",):
+        for stale in sdk_dir.glob(pattern):
+            if stale.is_file():
+                stale.unlink()
+    version = read_makefile_var(repo_root / "openwrt" / "Makefile", "PKG_VERSION")
+    release = read_makefile_var(repo_root / "openwrt" / "Makefile", "PKG_RELEASE")
+    if not version or not release:
+        raise BuildFailure("无法从 openwrt/Makefile 读取 PKG_VERSION/PKG_RELEASE")
+    common = ["V=s", "-j%d" % jobs]
+    # 只构建项目包编译真正需要的主机工具；不拉起 iproute2/kernel/linux 等与打包校验无关的
+    # OpenWrt 运行时依赖树（它们属于目标固件完整构建，不是 SDK 单包开发测试范围）。
+    host_targets = [
+        "package/feeds/base/lua/host/compile",
+        "package/feeds/luci/luci-base/host/compile",
+        "package/feeds/luci/csstidy/host/compile",
+    ]
+    run_logged(
+        ["make"] + host_targets + common,
+        cwd=sdk_dir,
+        log_path=log_dir / "build-host-tools.log",
+        env=env,
+    )
+    no_deps = ["NO_DEPS=1", "GO=%s" % go_bin]
+    run_logged(
+        ["make"] + no_deps + ["package/giwifi-portal/openwrt/compile"] + common,
+        cwd=sdk_dir,
+        log_path=log_dir / "build-backend.log",
+        env=env,
+    )
+    run_logged(
+        ["make"] + no_deps + ["package/luci-app-giwifi-portal/compile"] + common,
+        cwd=sdk_dir,
+        log_path=log_dir / "build-luci.log",
+        env=env,
+    )
+    log("OpenWrt 软件包构建成功: backend + luci-app + luci-i18n (版本 %s-r%s，Go %s)" % (
+        version, release, required_go_version(sdk_dir)))
+    return version, release
+
+def choose_package(sdk_dir, extension, version, release, pattern):
+    """在 SDK 的输出目录唯一匹配目标软件包，避免误用旧版本或依赖包。"""
+    root = sdk_dir / "bin" / "packages" / TARGET
+    candidates = sorted(path for path in root.rglob(pattern) if path.is_file())
+    if len(candidates) != 1:
+        listing = "\n".join("  " + str(path.relative_to(sdk_dir)) for path in sorted(root.rglob("*")) if path.is_file() and "giwifi" in path.name)
+        raise BuildFailure(
+            "期望唯一匹配 %s（扩展名 %s），实际 %d 个:\n%s\n--- 相关输出 ---\n%s"
+            % (pattern, extension, len(candidates), "\n".join(str(p) for p in candidates), listing)
+        )
+    return candidates[0]
+
+
+def normalize_member(name):
+    """把包内路径归一化为无前导 ./ 的相对路径。"""
+    while name.startswith("./"):
+        name = name[2:]
+    return name
+
+
+def read_ipk(path):
+    """读取 OpenWrt ipk（gzip 外层 tar，内含 control.tar.gz 与 data.tar.gz）。"""
+    result = {"format": "ipk", "control_fields": {}, "control_files": {}, "payload": {}}
+    with tarfile.open(path, "r:*") as outer:
+        names = {normalize_member(member.name): member for member in outer.getmembers() if member.isfile()}
+        for required in ("control.tar.gz", "data.tar.gz"):
+            if required not in names:
+                raise BuildFailure("ipk 缺少 %s: %s" % (required, path))
+            blob = outer.extractfile(names[required]).read()
+            with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as inner:
+                for member in inner.getmembers():
+                    if not member.isfile():
+                        continue
+                    key = normalize_member(member.name)
+                    data = inner.extractfile(member).read()
+                    if required == "control.tar.gz":
+                        result["control_files"][key] = (member, data)
+                    else:
+                        result["payload"][key] = (member, data)
+        control_blob = result["control_files"].get("control", (None, b""))[1]
+    for line in control_blob.decode("utf-8", "replace").splitlines():
+        if line.startswith(" ") or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        result["control_fields"][key.strip()] = value.strip()
+    return result
+
+
+def _run_apk_tool(args, what):
+    """运行 apk-tools 并检查退出码，返回解码后的标准输出。"""
+    proc = subprocess.run([str(arg) for arg in args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    if proc.returncode != 0:
+        raise BuildFailure("%s失败（退出码 %d）: %s\n%s" % (what, proc.returncode, " ".join(str(arg) for arg in args), proc.stderr[-2000:]))
+    return proc.stdout
+
+
+def read_apk_packages(paths, apk_tool):
+    """用 SDK 自带 apk-tools 3 校验并读取真实 APK v3 软件包。
+
+    APK v3 是带签名与压缩控制段的二进制 ADBd 容器，不是普通 tar。
+    这里用临时空根 + 空依赖桩安装原始包，再从已安装数据库读取元数据与脚本；
+    所有操作均在临时目录内完成，不触碰真实系统或 OpenWrt rootfs。
+    """
+    apk_tool = Path(apk_tool)
+    if not apk_tool.is_file():
+        raise BuildFailure("SDK 缺少 apk-tools: %s" % apk_tool)
+    paths = [Path(path) for path in paths]
+    results = {}
+    with tempfile.TemporaryDirectory(prefix="giwifi-apk-inspect-") as temp_dir:
+        temp = Path(temp_dir)
+        for path in paths:
+            _run_apk_tool([apk_tool, "verify", "--allow-untrusted", path], "apk verify")
+        empty = temp / "empty"
+        empty.mkdir()
+        dummy_files = []
+        for name in ("libc", "ip-full", "ca-bundle", "luci-base", "luci-mod-network"):
+            dummy = temp / ("stub-%s.apk" % name)
+            _run_apk_tool(
+                [apk_tool, "mkpkg", "--info", "name:" + name, "--info", "version:0", "--info", "arch:x86_64",
+                 "--info", "description:temporary dependency stub for package verification", "--info", "license:MIT",
+                 "--files", empty, "--output", dummy],
+                "apk mkpkg",
+            )
+            dummy_files.append(dummy)
+        root = temp / "root"
+        _run_apk_tool(
+            [apk_tool, "add", "--root", root, "--initdb", "--usermode", "--allow-untrusted", "--no-network",
+             "--no-cache", "--arch", TARGET, "--no-scripts"] + dummy_files + paths,
+            "apk add 到临时校验根",
+        )
+        names = ["giwifi-portal", "luci-app-giwifi-portal", "luci-i18n-giwifi-portal-zh-cn"]
+        info_raw = _run_apk_tool(
+            [apk_tool, "--root", root, "--allow-untrusted", "--no-network", "--no-cache", "--arch", TARGET,
+             "info", "--installed", "--all", "--format", "json"] + names,
+            "apk info 查询包元数据",
+        )
+        infos = json.loads(info_raw)
+        scripts = {}
+        scripts_archive = root / "lib" / "apk" / "db" / "scripts.tar.gz"
+        if scripts_archive.is_file():
+            with tarfile.open(scripts_archive, "r:gz") as archive:
+                for member in archive.getmembers():
+                    if not member.isfile():
+                        continue
+                    match = re.match(r"^(giwifi-portal|luci-app-giwifi-portal|luci-i18n-giwifi-portal-zh-cn)-.*\.(post-install|pre-deinstall|post-upgrade|pre-upgrade)$", member.name)
+                    if match:
+                        scripts.setdefault(match.group(1), {})[match.group(2)] = archive.extractfile(member).read().decode("utf-8", "replace")
+        for index, path in enumerate(paths):
+            info = next((item for item in infos if item.get("name") == names[index]), None)
+            if info is None:
+                raise BuildFailure("apk 元数据中找不到包 %s" % names[index])
+            destination = temp / ("extract-%d" % index)
+            destination.mkdir()
+            _run_apk_tool([apk_tool, "extract", "--allow-untrusted", "--destination", destination, path], "apk extract")
+            payload = {}
+            for file_path in sorted(destination.rglob("*")):
+                if file_path.is_file():
+                    payload[file_path.relative_to(destination).as_posix()] = (None, file_path.read_bytes())
+            results[info["name"]] = {
+                "format": "apk",
+                "control_fields": {
+                    "Package": info.get("name", ""),
+                    "Version": info.get("version", ""),
+                    "Architecture": info.get("arch", ""),
+                    "Depends": ", ".join(info.get("depends", [])),
+                    "License": info.get("license", ""),
+                },
+                "control_files": {},
+                "payload": payload,
+                "scripts": scripts.get(info["name"], {}),
+            }
+    return results
+
+def load_package(path):
+    """解析 ipk 容器；APK v3 统一由 read_apk_packages 通过 SDK apk-tools 读取。"""
+    if path.suffix == ".ipk":
+        return read_ipk(path)
+    raise BuildFailure("不支持的独立解析格式: %s" % path)
+
+
+def require(condition, message):
+    """断言式校验，失败时抛出 BuildFailure。"""
+    if not condition:
+        raise BuildFailure(message)
+
+
+def verify_packages(sdk_dir, extension, version, release, output_dir):
+    """校验三份真实软件包的格式、元数据、载荷与后端可执行版本，并导出到输出目录。"""
+    if extension == "ipk":
+        backend = choose_package(sdk_dir, extension, version, release, "giwifi-portal_%s-r%s_%s.ipk" % (version, release, TARGET))
+        luci = choose_package(sdk_dir, extension, version, release, "luci-app-giwifi-portal_%s-r%s_all.ipk" % (version, release))
+        i18n = choose_package(sdk_dir, extension, version, release, "luci-i18n-giwifi-portal-zh-cn_*_all.ipk")
+    else:
+        backend = choose_package(sdk_dir, extension, version, release, "giwifi-portal-%s-r%s.apk" % (version, release))
+        luci = choose_package(sdk_dir, extension, version, release, "luci-app-giwifi-portal-%s-r%s.apk" % (version, release))
+        i18n = choose_package(sdk_dir, extension, version, release, "luci-i18n-giwifi-portal-zh-cn-*.apk")
+
+    packages = [("backend", backend), ("luci", luci), ("i18n", i18n)]
+    parsed = {}
+    if extension == "apk":
+        apk_results = read_apk_packages([backend, luci, i18n], sdk_dir / "staging_dir" / "host" / "bin" / "apk")
+        parsed["backend"] = apk_results["giwifi-portal"]
+        parsed["luci"] = apk_results["luci-app-giwifi-portal"]
+        parsed["i18n"] = apk_results["luci-i18n-giwifi-portal-zh-cn"]
+    for label, path in packages:
+        info = parsed.get(label)
+        if info is None:
+            info = load_package(path)
+            parsed[label] = info
+        fields = info["control_fields"]
+        log("已解析 %s: %s (%d bytes, Package=%s, Version=%s, Arch=%s)" % (
+            label, path.name, path.stat().st_size, fields.get("Package"), fields.get("Version"), fields.get("Architecture")))
+
+    backend_info = parsed["backend"]
+    fields = backend_info["control_fields"]
+    require(fields.get("Package") == "giwifi-portal", "后端包名不符: %r" % fields.get("Package"))
+    require(fields.get("Version") == "%s-r%s" % (version, release), "后端包版本不符: %r" % fields.get("Version"))
+    require(fields.get("Architecture") == TARGET, "后端包架构应为 %s: %r" % (TARGET, fields.get("Architecture")))
+    depends = fields.get("Depends", "")
+    for dependency in ("ip-full", "ca-bundle"):
+        require(dependency in [item.strip().split(" ")[0] for item in depends.split(",")], "后端包 Depends 缺少 %s: %r" % (dependency, depends))
+    payload = backend_info["payload"]
+    expected_backend_files = {
+        "usr/bin/giwifi-portal",
+        "usr/sbin/giwifi-policy",
+        "etc/init.d/giwifi-portal",
+        "etc/hotplug.d/iface/90-giwifi-policy",
+        "etc/sysctl.d/99-giwifi-ecmp.conf",
+        "etc/config/giwifi-portal",
+    }
+    require(expected_backend_files.issubset(payload.keys()), "后端包载荷缺少文件: %s" % sorted(expected_backend_files - set(payload.keys())))
+    require(not any(name.startswith("usr/lib/python") or name.endswith(".py") for name in payload), "后端包不应包含 Python 运行时或脚本")
+    control_files = backend_info["control_files"]
+    if extension == "ipk":
+        require("conffiles" in control_files, "后端包缺少 conffiles")
+        conffiles = control_files["conffiles"][1].decode("utf-8", "replace").splitlines()
+        for hook in ("postinst", "prerm"):
+            require(hook in control_files, "后端包缺少维护脚本 %s" % hook)
+        postinst = control_files["postinst"][1].decode("utf-8", "replace") + control_files.get("postinst-pkg", (None, b""))[1].decode("utf-8", "replace")
+    else:
+        conffiles_name = "lib/apk/packages/giwifi-portal.conffiles"
+        require(conffiles_name in payload, "后端 APK 缺少 conffiles 记录: %s" % conffiles_name)
+        conffiles = payload[conffiles_name][1].decode("utf-8", "replace").splitlines()
+        scripts = backend_info.get("scripts", {})
+        for hook in ("post-install", "pre-deinstall", "post-upgrade"):
+            require(hook in scripts, "后端 APK 缺少维护脚本 %s" % hook)
+        postinst = scripts["post-install"] + scripts["post-upgrade"]
+    require("/etc/config/giwifi-portal" in [item.strip() for item in conffiles], "conffiles 未保护 /etc/config/giwifi-portal")
+    require("PKG_UPGRADE" in postinst and "IPKG_UPGRADE" in postinst, "postinst 未同时识别 PKG_UPGRADE 与 IPKG_UPGRADE")
+
+    # 直接执行从真实 OpenWrt 包中解出的 x86_64 静态二进制，验证构建产物可用且注入版本正确。
+    binary_bytes = payload["usr/bin/giwifi-portal"][1]
+    require(binary_bytes[:4] == b"\x7fELF", "后端 /usr/bin/giwifi-portal 不是 ELF")
+    require(binary_bytes[4] == 2, "后端 ELF 不是 64 位")
+    require(int.from_bytes(binary_bytes[18:20], "little") == 62, "后端 ELF 目标架构不是 x86_64")
+    with tempfile.TemporaryDirectory(prefix="giwifi-pkg-run-") as temp_dir:
+        binary = Path(temp_dir) / "giwifi-portal"
+        binary.write_bytes(binary_bytes)
+        binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+        file_output = subprocess.run(["file", str(binary)], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        require("statically linked" in file_output, "后端二进制不是静态链接: %s" % file_output.strip())
+        version_run = subprocess.run([str(binary), "--version"], capture_output=True, text=True, encoding="utf-8", timeout=15)
+        require(version_run.returncode == 0, "包内二进制 --version 返回 %d: %s" % (version_run.returncode, version_run.stderr))
+        require(version_run.stdout.strip() == "giwifi-portal %s" % version, "包内二进制版本输出不符: %r" % version_run.stdout)
+
+    luci_info = parsed["luci"]
+    fields = luci_info["control_fields"]
+    require(fields.get("Package") == "luci-app-giwifi-portal", "LuCI 包名不符: %r" % fields.get("Package"))
+    require(fields.get("Version") == "%s-r%s" % (version, release), "LuCI 包版本不符: %r" % fields.get("Version"))
+    arch_all = "all" if extension == "ipk" else "noarch"
+    require(fields.get("Architecture") == arch_all, "LuCI 包架构应为 %s: %r" % (arch_all, fields.get("Architecture")))
+    luci_depends = [item.strip().split(" ")[0] for item in fields.get("Depends", "").split(",")]
+    for dependency in ("giwifi-portal", "luci-base", "luci-mod-network"):
+        require(dependency in luci_depends, "LuCI 包 Depends 缺少 %s: %r" % (dependency, fields.get("Depends")))
+    expected_luci_files = {
+        "www/luci-static/resources/view/network/giwifi.js",
+        "www/luci-static/resources/icons/giwifi.svg",
+        "usr/share/luci/menu.d/luci-app-giwifi-portal.json",
+        "usr/share/rpcd/acl.d/luci-app-giwifi-portal.json",
+    }
+    require(expected_luci_files.issubset(luci_info["payload"].keys()), "LuCI 包载荷缺少文件: %s" % sorted(expected_luci_files - set(luci_info["payload"].keys())))
+
+    i18n_info = parsed["i18n"]
+    fields = i18n_info["control_fields"]
+    require(fields.get("Package") == "luci-i18n-giwifi-portal-zh-cn", "i18n 包名不符: %r" % fields.get("Package"))
+    require(fields.get("Architecture") == arch_all, "i18n 包架构应为 %s: %r" % (arch_all, fields.get("Architecture")))
+    require(any("giwifi.zh-cn.lmo" in name for name in i18n_info["payload"]), "i18n 包缺少 giwifi.zh-cn.lmo 翻译载荷: %s" % sorted(i18n_info["payload"]))
+
+    output_dir = Path(output_dir)
+    if output_dir.exists():
+        shutil.rmtree(output_dir)
+    output_dir.mkdir(parents=True)
+    exported = []
+    for path in (backend, luci, i18n):
+        target = output_dir / path.name
+        shutil.copy2(path, target)
+        exported.append(target)
+        log("导出软件包: %s（%.1f KiB）" % (target, target.stat().st_size / 1024.0))
+    log("软件包校验全部通过: 格式=%s, 后端=%s, LuCI=%s, i18n=%s" % (extension, backend.name, luci.name, i18n.name))
+    return exported
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="基于官方 OpenWrt SDK 完整构建并校验 giwifi-portal 软件包（24.10 ipk / 25.12 apk）。")
+    parser.add_argument("--version", default=os.environ.get("OPENWRT_SDK_VERSION", ""), help="OpenWrt SDK 版本（如 24.10.8、25.12.7），默认读取 OPENWRT_SDK_VERSION")
+    parser.add_argument("--sdk-base-url", default=os.environ.get("OPENWRT_SDK_BASE_URL", DEFAULT_SDK_BASE_URL), help="SDK 下载镜像根地址，例如北大镜像 https://mirrors.pku.edu.cn/openwrt/releases")
+    parser.add_argument("--git-mirror", default=os.environ.get("OPENWRT_GIT_MIRROR", ""), help="GitHub 官方仓库的加速前缀（如 https://gh-proxy.com/），留空则直连 GitHub")
+    parser.add_argument("--go-mirror", default=os.environ.get("OPENWRT_GO_MIRROR", DEFAULT_GO_MIRROR), help="Go 源码包下载镜像，例如 https://mirrors.aliyun.com/golang")
+    parser.add_argument("--cache-dir", default=os.environ.get("OPENWRT_SDK_CACHE_DIR", str(Path.home() / ".cache" / "giwifi-openwrt-sdk")), help="SDK 下载、解压与构建缓存目录")
+    parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parent.parent.parent), help="项目仓库根目录")
+    parser.add_argument("--output-dir", default=os.environ.get("OPENWRT_PACKAGE_OUTPUT_DIR", ""), help="导出已校验软件包的目录，默认 dist/openwrt-packages/<version>")
+    parser.add_argument("--jobs", type=int, default=int(os.environ.get("OPENWRT_BUILD_JOBS", "0") or "0"), help="并行构建任务数，默认 CPU 核数")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    version = args.version.strip()
+    if not version:
+        raise SystemExit("错误: 必须通过 --version 或 OPENWRT_SDK_VERSION 指定 OpenWrt SDK 版本")
+    if version not in KNOWN_SDKS:
+        raise SystemExit("错误: 未知 OpenWrt SDK 版本 %s，支持: %s" % (version, "、".join(KNOWN_SDKS)))
+    image = KNOWN_SDKS[version]
+    cache_dir = Path(args.cache_dir).expanduser().resolve()
+    repo_root = Path(args.repo_root).expanduser().resolve()
+    output_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else repo_root / "dist" / "openwrt-packages" / version
+    jobs = args.jobs if args.jobs > 0 else (os.cpu_count() or 2)
+    log("开始 OpenWrt %s 软件包构建测试（jobs=%d，缓存 %s）" % (version, jobs, cache_dir))
+    log("下载镜像: SDK=%s；GitHub 加速=%s；Go=%s" % (args.sdk_base_url, args.git_mirror or "直连", args.go_mirror))
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = cache_dir / "logs" / version
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    sdk_file = image["file"]
+    sdk_url = "%s/%s/targets/x86/64/%s" % (args.sdk_base_url.rstrip("/"), version, sdk_file)
+    archive = download_file(sdk_url, cache_dir / "downloads" / sdk_file, image["sha256"])
+    sdk_dir = extract_sdk(archive, cache_dir / ("sdk-" + version), sdk_file, log_dir / "extract-sdk.log")
+    write_feeds_conf(sdk_dir, args.git_mirror)
+    env = build_env(args.git_mirror)
+    prepare_feeds(sdk_dir, log_dir, env)
+    go_bin = prefetch_go_toolchain(sdk_dir, args.go_mirror, cache_dir, log_dir)
+    stage_sources(repo_root, sdk_dir)
+    prepare_build_config(sdk_dir, log_dir, env)
+    version_in_makefile, release = build_packages(sdk_dir, repo_root, log_dir, jobs, env, go_bin)
+    if version_in_makefile != version:
+        # OpenWrt SDK 版本与项目版本号是不同概念；这里仅确保与仓库元数据一致即可。
+        log("项目版本 %s-r%s 在 OpenWrt SDK %s 上构建" % (version_in_makefile, release, version))
+    extension = "ipk" if version.startswith("24.10.") else "apk"
+    exported = verify_packages(sdk_dir, extension, version_in_makefile, release, output_dir)
+    log("全部完成: %d 个 %s 软件包已通过构建与内容校验，输出目录 %s" % (len(exported), extension, output_dir))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except BuildFailure as error:
+        print("[openwrt-test] 失败: %s" % error, file=sys.stderr, flush=True)
+        raise SystemExit(1)

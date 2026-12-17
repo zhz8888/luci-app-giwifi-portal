@@ -1,0 +1,286 @@
+# 构建、测试与发布
+
+本文面向本地开发和发布维护者，说明 Go 后端的本机/交叉构建、自动化测试、OpenWrt SDK 打包与 GitHub Release 流程。运行与配置说明见 [CONFIGURATION.md](CONFIGURATION.md)，架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+## 1. 前置条件
+
+- **Go 1.23 或更高版本**：`go.mod` 声明 `go 1.23`。OpenWrt 24.10.x packages feed 提供 Go 1.23（分支当前为 1.23.12），OpenWrt 25.12.x 默认使用 Go 1.26；CI 同时验证 Go 1.23 与 Go 1.26。模块仅依赖 Go 标准库（`go.sum` 为空）。构建命令显式使用 `GOTOOLCHAIN=local`，不自动联网下载工具链。
+- **POSIX sh 或 PowerShell 7+**：本地/交叉构建与质量检查由行为等价的 `scripts/build.sh` 与 `scripts/build.ps1` 提供，任选其一即可；不再使用根 `Makefile`。OpenWrt SDK 打包仍由 `openwrt/Makefile` 与 LuCI 包内 `Makefile` 配方完成。
+- **Python 3**（用于回归测试、仓库质量检查与本地生成 Release 发布说明）：回归测试与发布说明生成脚本只依赖标准库，`pytest` 为可选的测试运行器；YAML、拼写等仓库质量检查的第三方工具固定于 `requirements-dev.txt`，仅用于开发与 CI，不进入运行时。
+- **OpenWrt 24.10.x 或 25.12.x SDK / buildroot**（仅打包 `.ipk` / `.apk` 时需要）：目标版本、目标架构的 SDK，以及 `luci`、`packages` feed；Windows 原生环境无法运行 SDK，需在 Linux 或 WSL 中完成 SDK 构建。
+
+## 2. 本机构建与交叉编译
+
+仓库不再提供根 `Makefile`，本地/交叉构建与质量检查统一由两个行为等价的脚本完成：
+
+- `scripts/build.sh`：POSIX shell，适用于 Linux、macOS、WSL、Git Bash 等；
+- `scripts/build.ps1`：PowerShell 7+，适用于 Windows、Linux、macOS（`pwsh`）。
+
+两者均支持 `build`、`fmt`、`vet`、`test`、`check`、`clean` 动作，可组合执行（例如 `fmt vet test`）；未指定动作默认执行 `build`。`fmt` 会执行 `gofmt -w` 修改源码，`check` 为只读检查（`gofmt -l` 无输出 + `go vet` + `go test`）。
+
+在仓库根目录执行（任选一种脚本）：
+
+```sh
+# POSIX shell
+sh scripts/build.sh build
+sh scripts/build.sh fmt vet test
+sh scripts/build.sh check
+sh scripts/build.sh clean
+
+# PowerShell 7+
+pwsh scripts/build.ps1 build
+pwsh scripts/build.ps1 fmt vet test
+pwsh scripts/build.ps1 check
+pwsh scripts/build.ps1 clean
+```
+
+默认按本机 `GOOS/GOARCH` 构建到 `dist/giwifi-portal`（Windows 下为 `dist/giwifi-portal.exe`）。交叉编译 Linux 静态 ELF 时通过同名环境变量覆盖目标；`OUT` 建议显式指定，避免覆盖本机产物：
+
+```sh
+# POSIX shell：amd64
+GOOS=linux GOARCH=amd64 OUT=dist/giwifi-portal-linux-amd64 sh scripts/build.sh build
+
+# arm64
+GOOS=linux GOARCH=arm64 OUT=dist/giwifi-portal-linux-arm64 sh scripts/build.sh build
+
+# 32 位 ARMv7
+GOOS=linux GOARCH=arm GOARM=7 OUT=dist/giwifi-portal-linux-arm sh scripts/build.sh build
+
+# MIPS 24Kc 小端（软浮点）
+GOOS=linux GOARCH=mipsle GOMIPS=softfloat OUT=dist/giwifi-portal-linux-mipsle sh scripts/build.sh build
+
+# MIPS64r2 小端（硬浮点）
+GOOS=linux GOARCH=mips64le GOMIPS64=hardfloat OUT=dist/giwifi-portal-linux-mips64le sh scripts/build.sh build
+```
+
+PowerShell 7 使用相同的环境变量，例如交叉编译 ARM64 静态 ELF：
+
+```powershell
+$env:GOOS = 'linux'
+$env:GOARCH = 'arm64'
+$env:OUT = 'dist/giwifi-portal-linux-arm64'
+pwsh scripts/build.ps1 build
+Remove-Item Env:GOOS, Env:GOARCH, Env:OUT -ErrorAction SilentlyContinue
+```
+
+两个构建脚本支持的主要环境变量：
+
+| 变量 | 默认值 | 说明 |
+|:---|:---|:---|
+| `PKG_NAME` | `giwifi-portal` | 可执行文件名与默认输出名 |
+| `PKG_VERSION` | `1.0.0` | 注入到 `internal/version.Version` 的版本号 |
+| `GO` / `GOFMT` | `go` / `gofmt` | Go 与格式化工具命令或路径 |
+| `GO_PKG` | `github.com/zhz8888/luci-app-giwifi-portal` | 模块路径，用于拼接默认 `LDFLAGS` |
+| `GOOS` / `GOARCH` | 本机 `go env` | Go 目标平台；发布目标为 `linux` 及支持的架构 |
+| `GOARM` / `GOMIPS` / `GOMIPS64` | 空 | ARM/MIPS 浮点与指令集变体，按架构矩阵填写 |
+| `OUT` | `dist/giwifi-portal[.exe]` | 输出文件路径；交叉编译建议显式传入 |
+| `CGO_ENABLED` | `0` | 发布必须为 `0`，生成不依赖 libc/musl 的静态 ELF |
+| `GOTOOLCHAIN` | `local` | 禁止自动下载工具链 |
+| `GOPROXY` | `off` | 不访问模块代理（零第三方依赖） |
+| `GOWORK` | `off` | 忽略上层 `go.work` |
+| `TAGS` | `netgo osusergo` | 纯 Go 的 DNS 与用户解析实现 |
+| `LDFLAGS` | `-s -w -X <GO_PKG>/internal/version.Version=<PKG_VERSION>` | 去符号并注入版本 |
+
+构建命令使用 `-trimpath -buildvcs=false` 以保证可复现并避免把本机 VCS 信息编入二进制。`--version` 应输出 `giwifi-portal <PKG_VERSION>`。不要提交 `dist/` 下的本机构建产物。
+
+`race` 检查需要 CGO，不影响 `CGO_ENABLED=0` 发布构建；CI 在 Ubuntu 上运行该检查，本地具备 C 编译器时也可执行：
+
+```sh
+go test -race ./... -count=1
+```
+
+## 3. 测试
+
+### Go 单元与集成测试
+
+```sh
+sh scripts/build.sh check                   # 格式检查 + go vet ./... + go test ./... -count=1
+# 也可分开执行：
+gofmt -l .                                  # 期望无输出
+sh scripts/build.sh vet
+sh scripts/build.sh test
+```
+
+Go 测试按内部包组织：`cmd` 与 `internal/version`（入口分发、退出码与默认版本）、`internal/config`（UCI 解析/账号投影/接口冲突）、`internal/portal`（HTML/表单/AES/编码/响应/会话及 35 份差分夹具）、`internal/transport`（HTTP 语义、TLS、超时、绑定错误等）、`internal/netstate`（接口状态与恢复）、`internal/logfile`（日志并发/裁剪/脱敏）、`internal/daemon`（CLI、认证流程、调度、恢复与生命周期）。新增边界测试覆盖 nil/零值接收者、错误格式化与分类、JSON 数值类型与非法输入、默认接口 IPv4 查询、日志裁剪阈值及上下文等待等场景。`internal/portal/testdata/diff/` 下的 HTML 是合成边界夹具，期望值固化在 `differential_test.go` 中，Go 解析器必须与 Python 参考实现一致。
+
+### Python 回归、仓库质量检查与发布说明
+
+```sh
+# 首次运行质量检查前安装固定版本的开发依赖（PyYAML、yamllint、codespell）
+python -m pip install -r requirements-dev.txt
+
+# 先在仓库根构建 Go 后端（PowerShell 7 可改用 pwsh scripts/build.ps1 build）
+sh scripts/build.sh build
+
+# LuCI 包结构、版本、i18n、打包标记与前端静态约束
+python test/test_luci_ui.py
+
+# 仓库质量：YAML 语法/重复键/yamllint、codespell 拼写、工作流结构与工具接入
+python test/test_repository_quality.py
+
+python -m yamllint -f parsable .github/workflows .yamllint.yml .golangci.yml
+python -m codespell_lib
+
+# Python 白盒回归 + 调用 Go 二进制的 mock Portal 端到端回归
+GIWIFI_PORTAL_BIN="$PWD/dist/giwifi-portal" python test/test_openwrt_auth.py
+
+# 语法检查
+python -m py_compile .github/scripts/generate_release_notes.py .github/scripts/test_openwrt_packages.py test/test_luci_ui.py test/test_openwrt_auth.py test/test_repository_quality.py
+```
+
+- Windows 下将 `GIWIFI_PORTAL_BIN` 设为 `dist\giwifi-portal.exe`；未设置时默认查找 `dist/giwifi-portal`（Windows 为 `.exe`）。
+- `test/test_openwrt_auth.py` 会启动本地 mock Portal（临时端口）并调用 Go 二进制；白盒/密码学用例加载 `test/reference/giwifi-portal-legacy.py`，后者来自上游原始参考项目 [shihao618/openwrt-giwifi](https://github.com/shihao618/openwrt-giwifi) 的历史 Python 实现，仅作为协议回归测试夹具保留，不会打包或安装到路由器，也不作为旧版本回退方案。
+- `test/test_repository_quality.py` 使用 PyYAML 严格加载器校验全部 YAML 文件（拒绝重复键，并保持工作流的 `on` 为字符串键），通过 `yamllint` 检查语法与格式，通过 `codespell` 检查业务源码、脚本、工作流和文档的英文拼写；同时还校验工作流作业/步骤/纯英文步骤名/Action 引用以及开发依赖与 CI 接入是否一致。
+- `.yamllint.yml` 针对 GitHub Actions 保留 `on` 触发器写法并放宽内嵌命令的行长限制；`.codespellrc` 仅忽略代码中合法且易误报的短标识符（`ot`、`te`、`ser`、`notin`）及构建目录，不跳过业务源码。
+- 设置 `PYTHONDONTWRITEBYTECODE=1` 可避免生成 `__pycache__`；如安装 pytest，也可运行 `python -m pytest test -q`。
+
+## 4. 持续集成（GitHub Actions）
+
+`.github/workflows/ci.yml` 在以下事件运行：
+
+- `push` 到 `main`、`develop`、`master`；
+- 针对这些分支的 `pull_request`；
+- 手动 `workflow_dispatch`。
+
+包含四个独立作业（`openwrt-packages` 只把构建出的测试包作为 Actions artifact 上传供检查，不创建 Release）：
+
+1. **go-test**：在 Go **1.23.x** 与 **1.26.x** 两个矩阵版本上分别执行：检出 → 安装对应 Go → `sh scripts/build.sh check`（gofmt、vet、单测）→ `CGO_ENABLED=1 go test -race ./... -count=1` → `sh scripts/build.sh build` 并验证 `--version` 与包版本一致 → `pwsh scripts/build.ps1 build` 验证 PowerShell 7 构建脚本同样生成可执行二进制 → `test_luci_ui.py`、`test_openwrt_auth.py`、`py_compile`；1.23 覆盖 OpenWrt 24.10.x 的 Go 基线，1.26 覆盖 25.12.x 默认工具链；
+2. **quality**：在 Python 3.12 上安装 `requirements-dev.txt`，执行 `yamllint`、`codespell` 与 `test/test_repository_quality.py`，校验全部 YAML、拼写、工作流结构、开发依赖固定版本及 CI 接入；
+3. **openwrt-packages**：在 Ubuntu x86_64 运行完整的 OpenWrt SDK 打包校验，矩阵为 **24.10.8（opkg/ipk）** 与 **25.12.7（apk）**；下载并校验官方 SDK、更新并安装 `base/packages/luci` feeds、构建后端 `giwifi-portal`、LuCI 应用与简体中文语言包，校验真实包的格式、元数据、载荷并运行包内静态后端；通过后上传 `openwrt-packages-<版本>` artifact；
+4. **cross-build**：使用 Go 1.23 基线，矩阵覆盖 `amd64`、`arm64`、`arm`（`GOARM=7`）、`mipsle`（`GOMIPS=softfloat`）、`mips64le`（`GOMIPS64=hardfloat`），逐架构设置 `GOOS/GOARCH/GOARM/GOMIPS/GOMIPS64/OUT` 并执行 `sh scripts/build.sh build`，确认静态 ELF 产物存在。
+
+GitHub Release 由独立的 `.github/workflows/release.yml` 在推送 `v*` 标签时处理，见第 6 节。
+
+### 4.1 OpenWrt 软件包完整构建校验
+
+[.github/scripts/test_openwrt_packages.py](../.github/scripts/test_openwrt_packages.py) 在真实官方 SDK 中完成全链路打包（需要 Linux x86_64、GNU make、C 编译器、`tar`+`zstd`、Python 3、网络与数 GB 缓存空间）：
+
+1. 按内置的版本/SHA256 表下载并校验 x86_64 SDK，解压到 `~/.cache/giwifi-openwrt-sdk/`；支持用 `--sdk-base-url` 或 `OPENWRT_SDK_BASE_URL` 指向国内镜像（例如北京大学 `https://mirrors.pku.edu.cn/openwrt/releases`、清华 TUNA `https://mirrors.tuna.tsinghua.edu.cn/openwrt/releases`）；
+2. 只保留 `base`、`packages`、`luci` 三个 feed 并固定到 SDK 默认提交；默认走 GitHub 官方镜像，可用 `--git-mirror` 或 `OPENWRT_GIT_MIRROR` 指定国内加速前缀（例如 `https://gh-proxy.com/`）；
+3. 按 `packages` feed 的 golang 元数据解析当前 SDK 默认 Go 版本（24.10 为 1.23.12、25.12 为 1.26.12），从官方或国内镜像下载对应的**预编译 Linux amd64 Go 工具链**并做 SHA256 校验；跳过 OpenWrt feed 中耗时十几分钟的 Go 源码级联编译。默认官方 Go 源，可用 `--go-mirror` 或 `OPENWRT_GO_MIRROR` 切换国内镜像（例如 `https://mirrors.aliyun.com/golang`）；
+4. 将后端源码与 LuCI 包分别暂存到 SDK 的 `package/giwifi-portal` 与 `package/luci-app-giwifi-portal`（避免嵌套重复包定义），从 SDK 默认配置派生最小项目配置：只选中 `giwifi-portal`、`luci-app-giwifi-portal`、`luci-i18n-giwifi-portal-zh-cn` 与必需依赖，并关闭全量包/内核模块构建；
+5. 仅预构建项目包编译真正需要的主机工具（`lua/host`、`luci-base/host`、`csstidy/host`），再以 `NO_DEPS=1` 与显式预编译 Go 路径执行 `make package/giwifi-portal/openwrt/compile` 与 `make package/luci-app-giwifi-portal/compile`；不拉起 `iproute2 → kernel/linux` 等与 SDK 单包测试无关的 OpenWrt 运行时依赖树，原始 Makefile 的依赖元数据仍照常写入软件包。后者同时产出应用包和简体中文语言包；
+6. 校验真实软件包：`.ipk` 直接解析 gzip 外层与控制/数据 tar；`.apk`（OpenWrt 25.12 的 APK v3 二进制容器）由 SDK 自带 `apk-tools` 执行 `verify`，在临时空根中以空依赖桩安装后读取 `info --format json` 元数据与安装脚本数据库，再用 `apk extract` 取出载荷。两种格式统一校验包名、版本、架构、依赖、`conffiles`、安装/卸载脚本和全部载荷文件；直接从后端包中提取 `usr/bin/giwifi-portal`，确认其为静态 x86-64 ELF 并运行 `--version` 验证输出与包版本一致；
+7. 将三份通过校验的原生产物复制到 `dist/openwrt-packages/<SDK版本>/`（被 `.gitignore` 忽略），CI 将其作为测试 artifact 上传。这里保留 SDK 原生命名（如 `_1.0.0-r1_x86_64.ipk`、`-1.0.0-r1.apk` 等，i18n 版本由 LuCI 生成日期版本号），与发布前统一重命名的 `artifacts/` 资产区分。
+
+本地执行（首次会从源码构建 SDK 的 Go 主机工具链及基础依赖，较耗时）：
+
+```sh
+python3 .github/scripts/test_openwrt_packages.py --version 24.10.8
+python3 .github/scripts/test_openwrt_packages.py --version 25.12.7
+```
+
+在国内网络环境下切换到国内镜像示例：
+
+```sh
+python3 .github/scripts/test_openwrt_packages.py --version 24.10.8 \
+  --sdk-base-url https://mirrors.pku.edu.cn/openwrt/releases \
+  --git-mirror https://gh-proxy.com/ \
+  --go-mirror https://mirrors.aliyun.com/golang
+```
+
+SDK 下载缓存、feeds、构建日志与源码位于 `~/.cache/giwifi-openwrt-sdk/`（可用 `--cache-dir` 修改），不写入仓库受跟踪文件；脚本以 `V=s` 运行 `make`，完整构建日志保存在 `<cache-dir>/logs/<版本>/`。
+
+## 5. OpenWrt SDK 打包
+
+后端 `openwrt/Makefile` 与 LuCI `openwrt/luci-app-giwifi-portal/Makefile` 同时适用于 OpenWrt 24.10.x（opkg，生成 `.ipk`）与 OpenWrt 25.12.x（apk，生成 `.apk`）SDK。**每个目标版本、每个目标架构使用对应的 SDK 单独构建**，不能用一个架构或一种包格式的产物替代其他架构/格式。
+
+两代 SDK 的关键差异与兼容处理：
+
+| 项目 | OpenWrt 24.10.x | OpenWrt 25.12.x |
+|:---|:---|:---|
+| 包管理器 / 产物格式 | `opkg` / `.ipk` | `apk` / `.apk` |
+| packages feed 默认 Go | Go 1.23.x（分支当前 1.23.12） | Go 1.26.x（另有其他版本变体可选） |
+| host Go 定位 | `staging_dir/hostpkg/bin/go` 符号链接 | `GO_PKG_VARS` 内的 `GO_BIN_PATH`（指向默认版本） |
+| 后端兼容方式 | `openwrt/Makefile` 检测 `GO_BIN_PATH` 为空时使用 `$(STAGING_DIR_HOSTPKG)/bin/go` | 保留 `GO_PKG_VARS` 的 `GO_BIN_PATH`，调用 `go` |
+| 安装命令 | `opkg install` | `apk add --allow-untrusted` |
+
+`go.mod` 基线为 Go 1.23，因此同一份 Go 源码可直接在两代 SDK 的默认 Go 工具链上编译。
+
+### 5.1 准备 feed 与包目录
+
+在 **目标版本（24.10.x 或 25.12.x）的** SDK 根目录准备 feeds，然后按 UA3F 风格布局放置本仓库（后端 Makefile 需要从父目录读取 Go 模块根）：
+
+```sh
+./scripts/feeds update luci packages
+./scripts/feeds install -a -p luci
+./scripts/feeds install -a -p packages
+
+# 后端：仓库根克隆/复制为 package/giwifi-portal（其中 openwrt/ 下为后端 Makefile 与 files/）
+# LuCI：把 openwrt/luci-app-giwifi-portal/ 的内容放到 package/luci-app-giwifi-portal/
+```
+
+在 SDK 中后端包目录为 `package/giwifi-portal/openwrt/`（Makefile 所在目录）；它通过 `../go.mod`、`../go.sum`、`../main.go`、`../cmd`、`../internal` 访问仓库根。保持这个相对层级，尤其不要只单独复制 `openwrt/Makefile` 而丢失根模块。
+
+### 5.2 编译
+
+```sh
+make package/giwifi-portal/openwrt/compile \
+     package/luci-app-giwifi-portal/compile V=s
+```
+
+后端 `openwrt/Makefile` 的关键行为（两代版本共用）：
+
+- `PKG_BUILD_DEPENDS:=golang/host`：Go 编译器来自 packages feed 的 `lang/golang`，只安装到构建主机，不进入路由器包；24.10 与 25.12 均提供该 host 依赖；
+- `Build/Prepare`：复制根 Go 模块到 `$(PKG_BUILD_DIR)`，构建不写源码树；`Build/Configure` 与 `Build/InstallDev` 置空，直接在模块目录构建且不导出库；
+- `Build/Compile`：使用 `$(GO_PKG_VARS)`（由 `golang-values.mk`/`golang-package.mk` 提供目标架构映射）、`CGO_ENABLED=0`、`GOOS=linux`、`GOTOOLCHAIN=local`、`GOPROXY=off`、`GOWORK=off`，参数与本地构建脚本（`scripts/build.sh` / `scripts/build.ps1`）对齐（`-trimpath -buildvcs=false -tags 'netgo osusergo'`，`-ldflags '-s -w -X ...Version=$(PKG_VERSION)'`）；`GO` 变量在 24.10 回退到 hostpkg 的 `bin/go`、在 25.12 使用 `GO_PKG_VARS` 注入 PATH 的 `go`；
+- 安装内容（两代格式一致）：`/usr/bin/giwifi-portal`、`/usr/sbin/giwifi-policy`、`/etc/init.d/giwifi-portal`、`/etc/hotplug.d/iface/90-giwifi-policy`、`/etc/sysctl.d/99-giwifi-ecmp.conf`、`/etc/config/giwifi-portal`（conffile，apk/ipk 升级均保留）；`postinst` 同时识别 `PKG_UPGRADE` 与 `IPKG_UPGRADE` 升级标志；包中不含 Python 运行时或测试/夹具文件；
+- 软件包元数据：`DEPENDS:=+ip-full +ca-bundle`，无 Python 依赖。
+
+LuCI 包由官方 `luci.mk` 构建，从 `htdocs/`、`root/` 与 `po/` 生成 `luci-app-giwifi-portal` 界面包及 `luci-i18n-giwifi-*` 翻译包（`noarch`）：在 24.10.x SDK 中输出 `.ipk`，在 25.12.x SDK 中输出 `.apk`。需要系统语言包时确认对应 SDK 构建输出中有对应格式的 i18n 包。
+
+### 5.3 产物命名
+
+SDK 原始输出位于 `bin/packages/<ARCH_PACKAGES>/`：24.10.x 输出 `.ipk`（通常采用 `giwifi-portal_1.0.0-r1_<ARCH>.ipk` 原生命名），25.12.x 输出 `.apk`。发布前将两代 SDK 的产物按下列统一规范命名并收集到仓库根 `artifacts/`（脚本与发布工作流按该规范读取）：
+
+- 后端（每版本、每架构一个）：
+  - OpenWrt 25.12.x（apk）：`artifacts/giwifi-portal-1.0.0-r1-<ARCH_PACKAGES>.apk`
+  - OpenWrt 24.10.x（opkg）：`artifacts/giwifi-portal-1.0.0-r1-<ARCH_PACKAGES>.ipk`
+- LuCI 界面（两代格式各一个）：
+  - `artifacts/luci-app-giwifi-portal-1.0.0-r1.apk`（25.12）
+  - `artifacts/luci-app-giwifi-portal-1.0.0-r1.ipk`（24.10；SDK 原生名通常为 `luci-app-giwifi-portal_1.0.0-r1_all.ipk`）
+- 中文翻译（两代格式各至少一个）：`artifacts/luci-i18n-giwifi-*.apk` 与 `artifacts/luci-i18n-giwifi-*.ipk`（以对应 SDK 实际生成的版本/文件名为准；在线安装脚本默认按 `luci-i18n-giwifi-zh-cn-<I18N_VERSION>.<ext>` 查找，可用 `GIWIFI_I18N_VERSION` 覆盖）；
+- 源码包（共用）：`artifacts/luci-app-giwifi-portal-1.0.0.zip`。
+
+说明：部分统一文件名使用连字符，而 24.10 SDK 原生 `.ipk` 使用下划线（如 `giwifi-portal_1.0.0-r1_<ARCH>.ipk`）；发布前请将它们重命名为上述统一规范，在线安装脚本按该规范读取。支持的 `<ARCH_PACKAGES>` 见 [CONFIGURATION.md](CONFIGURATION.md#支持架构)。不要生成 `giwifi-portal-*-all.apk` 或 `giwifi-portal-*-all.ipk`：1.0.0 后端是架构相关 ELF，不存在 `all`/`noarch` 后端包。
+
+## 6. 发布流程
+
+`.github/workflows/release.yml` 由推送 `v*` 标签触发（例如 `v1.0.0`），流程**只校验和发布已存在的产物，不负责编译 apk/ipk**：
+
+1. 校验标签名等于 `v$PKG_VERSION`，并校验后端 Makefile、LuCI Makefile 与前端视图的 `VERSION` 三者一致且等于工作流中的 `PKG_VERSION`；同时校验 `go.mod` 的 Go 版本基线不高于 1.23；
+2. 校验后端 Makefile 不含 `PKGARCH:=all` / `+python3-*` 依赖，包含 Go 打包标记；
+3. 检查 `artifacts/` 中五个架构各自的后端 `.apk` 与 `.ipk`（共 10 个后端包）、两代格式的 LuCI 包、两代格式至少各一个 i18n 包，以及源码 zip 均存在；禁止 `-all.apk` / `-all.ipk` 后端包；
+4. 生成并校验 `artifacts/SHA256SUMS`（仅覆盖全部 1.0.0 的 apk/ipk 发布资产）；
+5. 运行 `.github/scripts/generate_release_notes.py` 生成中文 `release-notes.md`（UTF-8、LF），再由 `softprops/action-gh-release@v3.1.0` 创建 GitHub Release：使用中文发布标题，通过 `body_path` 读取该发布说明，并上传上述全部产物与 `SHA256SUMS`（`fail_on_unmatched_files: true` 确保清单中的附件全部存在）。
+
+发布说明生成脚本仅使用 Python 标准库，正文包含版本亮点、发布包清单、架构对应关系、OpenWrt 24.10.x 与 25.12.x 安装命令、安装前校验及文档链接。脚本优先读取 `PKG_VERSION`、`PKG_RELEASE`、`ARCH_LIST` 环境变量（与工作流共享同一组设置），未设置时版本与发布号回退到 `openwrt/Makefile`，架构列表回退到内置的受支持架构表。本地可直接运行以下命令预览：
+
+```sh
+python3 .github/scripts/generate_release_notes.py
+```
+
+传入 `--output dist/release-notes.md` 可将说明写入文件（自动创建父目录，输出 UTF-8 与 LF）。
+
+因此正式发布前应在 24.10.x 与 25.12.x 两套 SDK 中按第 5 节分别构建对应架构的 `.ipk` 与 `.apk`，把产物按第 5.3 节命名并确保它们位于标签对应的 `artifacts/` 中，再推送版本标签。源码树本身不应提交 `dist/` 或本机临时构建文件。
+
+### 版本同步清单
+
+发版时同步检查以下位置（`test/test_luci_ui.py` 会检查多处一致性，发布工作流也会再次校验）：
+
+| 位置 | 字段 |
+|:---|:---|
+| `scripts/build.sh`、`scripts/build.ps1` | 默认 `PKG_VERSION`（可由同名环境变量覆盖） |
+| `openwrt/Makefile` | `PKG_VERSION`、`PKG_RELEASE` |
+| `openwrt/luci-app-giwifi-portal/Makefile` | `PKG_VERSION`、`PKG_RELEASE` |
+| `openwrt/luci-app-giwifi-portal/htdocs/luci-static/resources/view/network/giwifi.js` | `const VERSION` |
+| `scripts/install.sh` | `VERSION`、`RELEASE`、`I18N_VERSION`（按需） |
+| `.github/workflows/release.yml` | `PKG_VERSION`、`PKG_RELEASE` |
+
+## 7. 开发约定
+
+- 后端仅使用 Go 标准库，并保持 Go **1.23** 语言/标准库兼容（不要使用 1.24+ 才新增的 API）；CI 会分别以 Go 1.23 与 Go 1.26 运行测试。如需新增依赖需先评估静态构建、体积与 OpenWrt 可维护性；
+- 修改协议/解析/调度行为前先补充或更新对应 Go 单测与 Python 端到端回归；`test/test_luci_ui.py` 负责版本、布局与 LuCI 静态约束，`test/test_repository_quality.py` 负责 YAML、拼写与工作流结构约束；
+- 保持 CLI 子命令、返回码与 UCI 配置字段向后兼容；变更安装/构建/发布相关文件时同步更新 `docs/`；
+- 仓库文本文件统一使用 UTF-8 无 BOM 与 **LF** 换行（由 `.gitattributes` 与 `.editorconfig` 强制；二进制资产在 `.gitattributes` 中标记为 `binary`）；
+- 代码注释、文档与提交信息使用简体中文；提交前至少通过 `sh scripts/build.sh check`（或 `pwsh scripts/build.ps1 check`）、相关 Python 回归与 `python test/test_repository_quality.py`。

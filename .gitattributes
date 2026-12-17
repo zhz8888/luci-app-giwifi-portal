@@ -1,0 +1,26 @@
+# 统一文本文件换行为 LF，Windows/macOS/Linux 检出与提交均保持一致。
+# 二进制资产明确标记为 binary，避免被换行转换或按文本合并。
+* text=auto eol=lf
+
+# 二进制与归档资产
+*.apk binary
+*.ipk binary
+*.zip binary
+*.gz binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.a binary
+*.o binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.pdf binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary

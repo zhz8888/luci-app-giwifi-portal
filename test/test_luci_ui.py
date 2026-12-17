@@ -1,0 +1,436 @@
+# -*- coding: utf-8 -*-
+"""LuCI 软件包的静态检查。
+
+这些测试不需要路由器或 JavaScript 运行时，用于保护目录布局、
+构建入口约束以及视图依赖的官方 LuCI API 用法。
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+# 采用 UA3F 风格布局：Go 源码在仓库根，OpenWrt 打包资产在 openwrt/ 下。
+BACKEND_MAKEFILE = ROOT / "openwrt" / "Makefile"
+UI = ROOT / "openwrt" / "luci-app-giwifi-portal"
+CONFIG = ROOT / "configs" / "giwifi-portal"
+BUILD_SH = ROOT / "scripts" / "build.sh"
+BUILD_PS1 = ROOT / "scripts" / "build.ps1"
+INSTALL_ONLINE = ROOT / "scripts" / "install.sh"
+RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
+RELEASE_NOTES_SCRIPT = ROOT / ".github" / "scripts" / "generate_release_notes.py"
+VIEW = UI / "htdocs" / "luci-static" / "resources" / "view" / "network" / "giwifi.js"
+MENU = UI / "root" / "usr" / "share" / "luci" / "menu.d" / "luci-app-giwifi-portal.json"
+ACL = UI / "root" / "usr" / "share" / "rpcd" / "acl.d" / "luci-app-giwifi-portal.json"
+
+
+def pkg_version(path):
+    """从 Makefile 读取 PKG_VERSION 字段。"""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"\s*PKG_VERSION\s*:?=\s*(\S+)", line)
+        if m:
+            return m.group(1)
+    raise AssertionError("PKG_VERSION not found in %s" % path)
+
+
+class LuCIPackageTest(unittest.TestCase):
+    def test_package_layout(self):
+        """验证仓库布局、构建入口与 OpenWrt/LuCI 资产齐全。"""
+        for required in ("go.mod", "go.sum", "main.go", "LICENSE", "README.md"):
+            self.assertTrue((ROOT / required).is_file(), required)
+        for folder in ("cmd", "configs", "docs", "internal", "openwrt", "scripts"):
+            self.assertTrue((ROOT / folder).is_dir(), folder)
+        # scripts/ 仅保留双构建脚本与一个在线安装脚本；根 Makefile 不再作为构建入口。
+        script_files = sorted(p.name for p in (ROOT / "scripts").iterdir() if p.is_file())
+        self.assertEqual(script_files, ["build.ps1", "build.sh", "install.sh"])
+        self.assertFalse((ROOT / "scripts" / "install-online.sh").exists())
+        self.assertFalse((ROOT / "Makefile").exists())
+        self.assertTrue((ROOT / "cmd" / "root.go").is_file())
+        for retired in ("build_release.py",):
+            self.assertFalse((ROOT / "scripts" / retired).exists(), retired)
+        ci_workflow = ROOT / ".github" / "workflows" / "ci.yml"
+        self.assertTrue(ci_workflow.is_file())
+        ci_text = ci_workflow.read_text(encoding="utf-8")
+        for marker in ("workflow_dispatch:", "pull_request:", "sh scripts/build.sh check",
+                       "sh scripts/build.sh build",
+                       "pwsh -NoLogo -NoProfile -File scripts/build.ps1 build",
+                       "test/test_luci_ui.py", "test/test_openwrt_auth.py", "matrix:"):
+            self.assertIn(marker, ci_text)
+        self.assertNotIn("make -f Makefile", ci_text)
+        self.assertNotIn("gh release", ci_text)
+        self.assertTrue(BACKEND_MAKEFILE.is_file())
+        self.assertTrue((ROOT / "openwrt" / "files" / "giwifi-policy").is_file())
+        self.assertTrue((ROOT / "openwrt" / "files" / "giwifi-portal.init").is_file())
+        self.assertTrue((ROOT / "configs" / "giwifi-portal").is_file())
+        self.assertFalse((ROOT / "giwifi-portal").exists())
+        self.assertFalse((ROOT / "luci-app-giwifi-portal").exists())
+        self.assertTrue((UI / "Makefile").is_file())
+        self.assertTrue((UI / "htdocs").is_dir())
+        self.assertTrue((UI / "root").is_dir())
+        self.assertTrue((UI / "po" / "templates" / "giwifi.pot").is_file())
+        self.assertTrue((UI / "po" / "zh_Hans" / "giwifi.po").is_file())
+        self.assertTrue((UI / "htdocs" / "luci-static" / "resources" / "icons" / "giwifi.svg").is_file())
+        self.assertIn("luci.mk", (UI / "Makefile").read_text(encoding="utf-8"))
+        config = CONFIG.read_text(encoding="utf-8")
+        self.assertIn("config status 'status'", config)
+        self.assertIn("config log 'log'", config)
+
+    def test_versions_are_consistent(self):
+        """验证后端 Makefile、LuCI Makefile 与前端视图版本一致。"""
+        backend = pkg_version(BACKEND_MAKEFILE)
+        ui = pkg_version(UI / "Makefile")
+        view = re.search(r"const VERSION = '([^']+)'", VIEW.read_text(encoding="utf-8")).group(1)
+        self.assertEqual(backend, ui)
+        self.assertEqual(ui, view)
+
+    def test_official_makefile_markers(self):
+        """验证两个 OpenWrt Makefile 的包名、依赖与静态构建标记。"""
+        ui_makefile = (UI / "Makefile").read_text(encoding="utf-8")
+        backend_makefile = BACKEND_MAKEFILE.read_text(encoding="utf-8")
+        # OpenWrt 包扫描器只识别包含指定标记的 Makefile；LuCI feed 模板在
+        # luci.mk 引入下方带有注释形式的 BuildPackage 标记。
+        self.assertIn("call BuildPackage", ui_makefile)
+        self.assertIn("include $(TOPDIR)/feeds/luci/luci.mk", ui_makefile)
+        self.assertIn("PKG_NAME:=luci-app-giwifi-portal", ui_makefile)
+        self.assertIn("LUCI_DEPENDS:=+giwifi-portal", ui_makefile)
+
+        # 后端自 1.0.0 起是静态 Go 二进制：不得再声明为架构无关，也不得引入 Python 依赖。
+        self.assertIn("call BuildPackage", backend_makefile)
+        self.assertIn("PKG_NAME:=giwifi-portal", backend_makefile)
+        self.assertNotRegex(
+            backend_makefile,
+            r"(?m)^\s*PKGARCH\s*:?=\s*all\s*$",
+            "giwifi-portal is a Go binary and must not be PKGARCH:=all")
+        self.assertNotIn("+python3-", backend_makefile)
+        self.assertNotIn("python3-light", backend_makefile)
+        # 由 packages feed 提供 Go 构建支持，并采用无 CGO 的静态构建。
+        self.assertIn("golang-package.mk", backend_makefile)
+        self.assertIn("golang/host", backend_makefile)
+        self.assertIn("CGO_ENABLED=0", backend_makefile)
+        self.assertIn("GOOS=linux", backend_makefile)
+        self.assertIn("GOTOOLCHAIN=local", backend_makefile)
+        self.assertIn("GOWORK=off", backend_makefile)
+        # 同时兼容 25.12 的 GO_BIN_PATH 与 24.10 的 staging_dir/hostpkg/bin/go。
+        self.assertIn("GO_BIN_PATH", backend_makefile)
+        self.assertIn("$(GO) build", backend_makefile)
+        self.assertIn("+ip-full", backend_makefile)
+        self.assertIn("+ca-bundle", backend_makefile)
+        # 版本号通过 -ldflags 从 PKG_VERSION 注入二进制。
+        self.assertIn("internal/version.Version=$(PKG_VERSION)", backend_makefile)
+        # 不再安装解释型入口，但仍需安装策略/init/hotplug/sysctl/配置模板。
+        self.assertNotIn("files/usr/bin/giwifi-portal", backend_makefile)
+        self.assertIn("/usr/bin/giwifi-portal", backend_makefile)
+        self.assertIn("luci-app-giwifi-portal", backend_makefile)
+        # UA3F 风格根模块快照：Build/Prepare 复制 ../go.mod、../main.go 等。
+        self.assertIn("../go.mod", backend_makefile)
+        self.assertIn("../go.sum", backend_makefile)
+        self.assertIn("../main.go", backend_makefile)
+        self.assertIn("../cmd", backend_makefile)
+        self.assertIn("../internal", backend_makefile)
+        for path in ("files/giwifi-policy",
+                     "files/giwifi-portal.init",
+                     "files/90-giwifi-policy",
+                     "files/99-giwifi-ecmp.conf",
+                     "../configs/giwifi-portal"):
+            self.assertIn(path, backend_makefile)
+
+    def test_build_scripts(self):
+        """验证 shell 与 PowerShell 7 双构建脚本存在且构建参数一致。"""
+        self.assertFalse((ROOT / "Makefile").exists(), "根 Makefile 已停用")
+        self.assertTrue(BUILD_SH.is_file())
+        self.assertTrue(BUILD_PS1.is_file())
+        sh_text = BUILD_SH.read_text(encoding="utf-8")
+        ps_text = BUILD_PS1.read_text(encoding="utf-8")
+        for marker in ("build", "fmt", "vet", "test", "check", "clean", "PKG_VERSION",
+                       "CGO_ENABLED", "GOTOOLCHAIN", "GOPROXY", "GOWORK",
+                       "internal/version.Version", "netgo osusergo", "trimpath", "buildvcs=false"):
+            self.assertIn(marker, sh_text)
+            self.assertIn(marker, ps_text)
+    def test_versions_are_1_0_0_everywhere(self):
+        """验证 1.0.0 版本号在安装与构建脚本及文档资产引用中一致。"""
+        # 版本防漂移检查：三个包/视图版本与安装、构建脚本必须一致，否则发布资产会错配。
+        backend = pkg_version(BACKEND_MAKEFILE)
+        ui = pkg_version(UI / "Makefile")
+        view = re.search(r"const VERSION = '([^']+)'",
+                         VIEW.read_text(encoding="utf-8")).group(1)
+        self.assertEqual(backend, "1.0.0")
+        self.assertEqual(ui, "1.0.0")
+        self.assertEqual(view, "1.0.0")
+        for script in (INSTALL_ONLINE, BUILD_SH, BUILD_PS1):
+            text = script.read_text(encoding="utf-8")
+            self.assertIn("1.0.0", text, "%s must reference 1.0.0" % script)
+            # 安装与构建脚本不得引用上游历史 2.1.20 资产；历史 Python 实现仅作为测试夹具存在。
+            offending = [line for line in text.splitlines() if "2.1.20" in line]
+            self.assertEqual(offending, [],
+                             "%s must not reference upstream legacy 2.1.20 assets" % script)
+
+    def test_online_install_script_is_go_only(self):
+        """验证仅保留的在线安装脚本不依赖 Python 运行时并支持双版本包管理器。"""
+        text = INSTALL_ONLINE.read_text(encoding="utf-8")
+        for forbidden in ("python3-light", "python3-urllib", "python3-openssl", "GIWIFI_LOCAL_PKG", "GIWIFI_LOCAL_IPK", "--binary"):
+            self.assertNotIn(forbidden, text)
+        for marker in ("opkg", "PKG_MGR", "PKG_EXT", "DISTRIB_ARCH", "opkg print-architecture",
+                       "opkg install", "apk add --allow-untrusted", "arch_normalize"):
+            self.assertIn(marker, text)
+        self.assertIn('PKG_MGR="apk"', text)
+        self.assertIn('PKG_EXT="apk"', text)
+        self.assertIn('PKG_MGR="opkg"', text)
+        self.assertIn('PKG_EXT="ipk"', text)
+        self.assertIn("giwifi-portal-$VERSION-r$RELEASE-$ARCH.$PKG_EXT", text)
+        self.assertIn("luci-app-giwifi-portal-$VERSION-r$RELEASE.$PKG_EXT", text)
+        self.assertNotIn("-all.apk", text)
+        self.assertNotIn("-all.ipk", text)
+        self.assertIn("https://gh-proxy.com/", text)
+        self.assertNotIn("ghproxy.net", text)
+        self.assertIn("scripts/install.sh", text)
+
+    def test_openwrt_dual_version_support(self):
+        """验证 Go 版本基线、CI 与发布流程同时覆盖 24.10.x（opkg/ipk）与 25.12.x（apk）。"""
+        go_mod = (ROOT / "go.mod").read_text(encoding="utf-8")
+        self.assertRegex(go_mod, r"(?m)^go 1\.23$")
+        ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("1.23.x", ci_text)
+        self.assertIn("1.26.x", ci_text)
+        release_text = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        for marker in ("APK_EXT: 'apk'", "IPK_EXT: 'ipk'", ".ipk", "24.10", "25.12"):
+            self.assertIn(marker, release_text)
+        notes_script = RELEASE_NOTES_SCRIPT.read_text(encoding="utf-8")
+        for marker in ("apk add --allow-untrusted", "opkg install", "SHA256SUMS"):
+            self.assertIn(marker, notes_script)
+        for rel_path in ("README.md", "docs/CONFIGURATION.md", "docs/BUILDING.md",
+                         "docs/ARCHITECTURE.md", "docs/TROUBLESHOOTING.md"):
+            doc = (ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIn("24.10", doc, rel_path)
+            self.assertIn("25.12", doc, rel_path)
+
+    def test_release_workflow_uses_python_notes_and_action(self):
+        """验证 Release 说明由独立 Python 脚本生成，并由 softprops/action-gh-release 最新版本发布。"""
+        self.assertTrue(RELEASE_NOTES_SCRIPT.is_file())
+        release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        for marker in (
+            "python3 .github/scripts/generate_release_notes.py --output release-notes.md",
+            "uses: softprops/action-gh-release@v3.1.0",
+            "body_path: release-notes.md",
+            "files: ${{ steps.release_assets.outputs.files }}",
+            "fail_on_unmatched_files: true",
+        ):
+            self.assertIn(marker, release_text)
+        self.assertNotIn("gh release create", release_text)
+        self.assertNotIn("GH_TOKEN", release_text)
+        self.assertNotIn("Write release notes", release_text)
+
+    def test_release_notes_generator_outputs_chinese_notes(self):
+        """验证发布说明生成脚本输出完整的中文 Markdown，并严格使用 UTF-8 与 LF。"""
+        arches = [
+            "x86_64",
+            "aarch64_generic",
+            "arm_cortex-a7_neon-vfpv4",
+            "mipsel_24kc",
+            "mips64el_mips64r2",
+        ]
+        env = os.environ.copy()
+        for name in ("PKG_VERSION", "PKG_RELEASE", "ARCH_LIST"):
+            env.pop(name, None)
+        env.update({
+            "PKG_VERSION": "1.0.0",
+            "PKG_RELEASE": "1",
+            "ARCH_LIST": " ".join(arches),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "nested" / "release-notes.md"
+            proc = subprocess.run(
+                [sys.executable, str(RELEASE_NOTES_SCRIPT), "--output", str(output)],
+                env=env, capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+            raw = output.read_bytes()
+        notes = raw.decode("utf-8")
+        self.assertEqual(proc.stdout.decode("utf-8"), notes)
+        self.assertTrue(notes.endswith("\n"))
+        self.assertNotIn("\r", notes)
+        for marker in (
+            "# GiWiFi LuCI v1.0.0 发布说明",
+            "当前发布号为 **1.0.0-r1**",
+            "## 版本亮点",
+            "## 发布包清单",
+            "## 架构对应关系",
+            "## 安装方法",
+            "## 文档",
+            "## 安装前校验",
+            "OpenWrt 24.10.x（opkg/ipk）",
+            "OpenWrt 25.12.x（apk）",
+            "apk add --allow-untrusted",
+            "opkg install",
+            "scripts/install.sh",
+            "scripts/build.sh",
+            "scripts/build.ps1",
+            "sha256sum -c SHA256SUMS",
+            "docs/CONFIGURATION.md",
+            "docs/BUILDING.md",
+            "docs/TROUBLESHOOTING.md",
+            "`GOARM=7`",
+            "`GOMIPS=softfloat`",
+            "`GOMIPS64=hardfloat`",
+        ):
+            self.assertIn(marker, notes)
+        for arch in arches:
+            self.assertIn("`giwifi-portal-1.0.0-r1-%s.apk`" % arch, notes)
+            self.assertIn("`giwifi-portal-1.0.0-r1-%s.ipk`" % arch, notes)
+        for marker in (
+            "`luci-app-giwifi-portal-1.0.0-r1.apk`",
+            "`luci-app-giwifi-portal-1.0.0-r1.ipk`",
+            "`luci-i18n-giwifi-*.apk`",
+            "`luci-i18n-giwifi-*.ipk`",
+            "`luci-app-giwifi-portal-1.0.0.zip`",
+            "`SHA256SUMS`",
+        ):
+            self.assertIn(marker, notes)
+        self.assertNotIn("{{SECRET_", notes)
+        for english in (
+            "release for GiWiFi",
+            "The backend is",
+            "Packages:",
+            "Install on OpenWrt",
+            "Architecture mapping",
+            "Verify downloaded files",
+        ):
+            self.assertNotIn(english, notes)
+
+    def test_release_notes_generator_defaults_and_validation(self):
+        """验证脚本可从 Makefile 读取默认版本，并拒绝未知架构。"""
+        env = os.environ.copy()
+        for name in ("PKG_VERSION", "PKG_RELEASE", "ARCH_LIST"):
+            env.pop(name, None)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.run(
+            [sys.executable, str(RELEASE_NOTES_SCRIPT)],
+            env=env, capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        notes = proc.stdout.decode("utf-8")
+        self.assertIn("# GiWiFi LuCI v1.0.0 发布说明", notes)
+        self.assertEqual(notes.count("| `arm_cortex-a7_neon-vfpv4` |"), 1)
+
+        invalid_env = env.copy()
+        invalid_env["ARCH_LIST"] = "unknown_arch"
+        invalid = subprocess.run(
+            [sys.executable, str(RELEASE_NOTES_SCRIPT)],
+            env=invalid_env, capture_output=True, timeout=30)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, b"")
+        self.assertIn("不支持的架构", invalid.stderr.decode("utf-8", "replace"))
+        self.assertIn("unknown_arch", invalid.stderr.decode("utf-8", "replace"))
+
+    def test_text_files_use_lf_line_endings(self):
+        """验证 .gitattributes 强制 LF，且仓库文本文件均使用 LF 换行。"""
+        attrs = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("* text=auto eol=lf", attrs)
+        for pattern in ("*.apk binary", "*.ipk binary", "*.zip binary", "*.exe binary"):
+            self.assertIn(pattern, attrs)
+        self.assertTrue((ROOT / ".editorconfig").is_file())
+        ignored_dirs = {".git", "dist", ".gocache", ".gotmp", "__pycache__", ".pytest_cache"}
+        binary_suffixes = {".apk", ".ipk", ".zip", ".exe", ".dll", ".so", ".dylib", ".a", ".o",
+                           ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".pdf",
+                           ".woff", ".woff2", ".ttf", ".otf"}
+        bad = []
+        for path in ROOT.rglob("*"):
+            if not path.is_file():
+                continue
+            rel_parts = path.relative_to(ROOT).parts
+            if any(part in ignored_dirs or part.startswith("pytest-cache-") for part in rel_parts):
+                continue
+            if path.suffix.lower() in binary_suffixes:
+                continue
+            data = path.read_bytes()
+            if b"\x00" in data:
+                continue
+            if b"\r" in data:
+                bad.append(str(path.relative_to(ROOT)))
+        self.assertEqual(bad, [], "text files must use LF line endings: %r" % bad)
+
+    def test_menu_action_path_exists(self):
+        """验证 LuCI 菜单指向的视图文件存在且 ACL 依赖正确。"""
+        menu = json.loads(MENU.read_text(encoding="utf-8"))
+        entry = menu["admin/network/giwifi"]
+        self.assertEqual(entry["action"], {"type": "view", "path": "network/giwifi"})
+        self.assertTrue((UI / "htdocs" / "luci-static" / "resources" / "view" /
+                         (entry["action"]["path"] + ".js")).is_file())
+        self.assertEqual(entry["depends"]["acl"], ["luci-app-giwifi-portal"])
+
+    def test_acl_covers_used_rpcs(self):
+        """验证 ACL 覆盖前端使用的 UCI、ubus 与二进制执行权限。"""
+        acl = json.loads(ACL.read_text(encoding="utf-8"))["luci-app-giwifi-portal"]
+        self.assertIn("giwifi-portal", acl["read"]["uci"])
+        self.assertIn("network", acl["read"]["uci"])
+        self.assertIn("firewall", acl["read"]["uci"])
+        self.assertIn("giwifi-portal", acl["write"]["uci"])
+        self.assertIn("list", acl["read"]["ubus"]["file"])
+        self.assertIn("list", acl["read"]["ubus"]["service"])
+        self.assertIn("exec", acl["write"]["file"]["/usr/bin/giwifi-portal"])
+        self.assertIn("exec", acl["write"]["ubus"]["file"])
+
+    def test_single_named_section_and_cfgvalue(self):
+        """验证 LuCI 视图只使用单个命名段与标准 cfgvalue 读取方式。"""
+        text = VIEW.read_text(encoding="utf-8")
+        self.assertEqual(text.count("form.NamedSection, 'main'"), 1)
+        self.assertEqual(text.count("o.textvalue"), 2)  # two GridSection preview cells
+        self.assertIn("o.cfgvalue = function()", text)
+        self.assertIn("this.super('renderRowActions', [ section_id, _('Edit') ])", text)
+        for option in ("_version", "_daemon", "_switch", "_status", "_log"):
+            self.assertIn("form.DummyValue, '%s'" % option, text)
+
+    def test_dynamic_strings_are_text_nodes(self):
+        """验证动态文本通过文本节点渲染，避免 innerHTML 注入。"""
+        text = VIEW.read_text(encoding="utf-8")
+        self.assertIn("dom.content(body, [ _('Detecting…') ])", text)
+        self.assertIn("dom.content(body, [ text ])", text)
+        self.assertIn("E('pre', {}, [ logText ])", text)
+        self.assertIn("E('pre', {}, [ out ])", text)
+        self.assertIn("E('span', {}, [ _('Login result'), ' - ', target ])", text)
+        self.assertNotIn("dom.content(body, text)", text)
+        self.assertNotIn("E('pre', {}, logText)", text)
+        self.assertNotIn("E('pre', {}, out)", text)
+
+    def test_no_custom_css_or_theme_overrides(self):
+        """验证视图不引入自定义 CSS、主题选择器或内联样式。"""
+        text = VIEW.read_text(encoding="utf-8")
+        self.assertEqual(list(ROOT.rglob("*.css")), [])
+        self.assertNotIn("<style", text)
+        self.assertNotIn("stylesheet", text)
+        self.assertNotIn("innerHTML", text)
+        self.assertNotIn("'style':", text)
+
+        # 只使用 LuCI/Bootstrap 自带类名，视图不引入主题专属选择器或自定义类名。
+        allowed = {
+            "btn", "cbi-button", "cbi-button-action", "cbi-button-apply",
+            "cbi-button-neutral", "cbi-button-edit", "button-row", "cbi-modal",
+            "ifacebox", "ifacebox-head", "ifacebox-body",
+            "ifacebadge", "middle"
+        }
+        used = set()
+        for value in re.findall(r"'class':\s*'([^']+)'", text):
+            used.update(value.split())
+        if "'cbi-modal'" in text:
+            used.add("cbi-modal")
+        self.assertEqual(used - allowed, set())
+
+    def test_po_catalog_covers_view_strings(self):
+        """验证翻译目录覆盖视图中的全部可翻译字符串。"""
+        text = VIEW.read_text(encoding="utf-8")
+        msgs = []
+        for m in re.findall(r"_\('((?:[^'\\]|\\.)*)'\)", text):
+            s = m.replace("\\'", "'")
+            if s not in msgs:
+                msgs.append(s)
+
+        po = (UI / "po" / "zh_Hans" / "giwifi.po").read_text(encoding="utf-8")
+        raw = re.findall(r'^msgid "((?:[^"\\]|\\.)*)"$', po, re.M)
+        po_msgs = [m.replace('\\"', '"').replace("\\\\", "\\") for m in raw if m]
+        self.assertEqual([m for m in msgs if m not in po_msgs], [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

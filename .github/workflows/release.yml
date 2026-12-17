@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  # 版本与发布号必须与 openwrt/Makefile、openwrt/luci-app-giwifi-portal/Makefile、
+  # LuCI 视图 VERSION 与安装脚本保持一致（test/test_luci_ui.py 会校验）。
+  PKG_VERSION: '1.0.0'
+  PKG_RELEASE: '1'
+  # 与 README 架构表、scripts/install.sh 的架构映射一致。
+  # 每项为 OpenWrt ARCH_PACKAGES（= 包文件名的架构后缀）。
+  ARCH_LIST: 'x86_64 aarch64_generic arm_cortex-a7_neon-vfpv4 mipsel_24kc mips64el_mips64r2'
+  # OpenWrt 25.12.x 使用 apk；OpenWrt 24.10.x 使用 opkg（.ipk）。
+  APK_EXT: 'apk'
+  IPK_EXT: 'ipk'
+  I18N_GLOB: 'luci-i18n-giwifi-*'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify version consistency
+        run: |
+          set -euo pipefail
+          backend=$(tr -d '\r' < openwrt/Makefile \
+            | sed -n 's/^PKG_VERSION:=\(.*\)$/\1/p' | head -n1)
+          luci=$(tr -d '\r' < openwrt/luci-app-giwifi-portal/Makefile \
+            | sed -n 's/^PKG_VERSION:=\(.*\)$/\1/p' | head -n1)
+          view=$(tr -d '\r' < \
+            openwrt/luci-app-giwifi-portal/htdocs/luci-static/resources/view/network/giwifi.js \
+            | sed -n "s/^const VERSION = '\(.*\)';$/\1/p" | head -n1)
+          echo "backend=$backend luci=$luci view=$view tag=$GITHUB_REF_NAME"
+          test "$backend" = "$PKG_VERSION"
+          test "$luci" = "$PKG_VERSION"
+          test "$view" = "$PKG_VERSION"
+          test "$GITHUB_REF_NAME" = "v$PKG_VERSION"
+          # 后端 Go 版本基线必须兼容 24.10（Go 1.23）；同时兼容 25.12 默认 Go 1.26。
+          awk '/^go 1\./ { split($2, v, "."); if (v[1] + 0 != 1 || v[2] + 0 > 23) { print "go.mod requires Go newer than 1.23: " $0 > "/dev/stderr"; exit 1 } }' go.mod
+
+      - name: Verify backend Makefile is a multi-format Go package
+        run: |
+          set -euo pipefail
+          if grep -Eq '^[[:space:]]*PKGARCH[[:space:]]*:?=[[:space:]]*all[[:space:]]*$' openwrt/Makefile; then
+            echo '::error::openwrt/Makefile must not declare PKGARCH:=all (Go binaries are per-architecture)'
+            exit 1
+          fi
+          if grep -q '+python3-' openwrt/Makefile; then
+            echo '::error::openwrt/Makefile must not depend on python3-* packages'
+            exit 1
+          fi
+          grep -q 'golang-package.mk' openwrt/Makefile
+          grep -q 'CGO_ENABLED=0' openwrt/Makefile
+          grep -q 'PKG_NAME:=giwifi-portal' openwrt/Makefile
+          grep -q '/usr/bin/giwifi-portal' openwrt/Makefile
+          grep -q 'PKG_NAME:=luci-app-giwifi-portal' openwrt/luci-app-giwifi-portal/Makefile
+
+      - name: Verify per-architecture apk and ipk artifacts exist
+        run: |
+          set -euo pipefail
+          missing=0
+          for arch in $ARCH_LIST; do
+            for ext in $APK_EXT $IPK_EXT; do
+              f="artifacts/giwifi-portal-$PKG_VERSION-r$PKG_RELEASE-$arch.$ext"
+              if [ -f "$f" ]; then
+                echo "[OK] $f ($(stat -c%s "$f") bytes)"
+              else
+                echo "::error::missing $f"
+                missing=1
+              fi
+            done
+          done
+          for ext in $APK_EXT $IPK_EXT; do
+            f="artifacts/luci-app-giwifi-portal-$PKG_VERSION-r$PKG_RELEASE.$ext"
+            if [ -f "$f" ]; then echo "[OK] $f"; else echo "::error::missing $f"; missing=1; fi
+            i18n_count=$(ls artifacts/${I18N_GLOB}*.$ext 2>/dev/null | wc -l || true)
+            if [ "$i18n_count" -lt 1 ]; then
+              echo "::error::missing luci-i18n-giwifi-*.$ext"
+              missing=1
+            fi
+          done
+          f="artifacts/luci-app-giwifi-portal-$PKG_VERSION.zip"
+          if [ -f "$f" ]; then echo "[OK] $f"; else echo "::error::missing $f"; missing=1; fi
+          # 不允许把 noarch/all 的旧式后端包当作 1.0.0 的发布资产（Go 后端必须按架构）。
+          for ext in apk ipk; do
+            if ls artifacts/giwifi-portal-$PKG_VERSION-r$PKG_RELEASE-all.$ext >/dev/null 2>&1; then
+              echo "::error::giwifi-portal-*-all.$ext must not be published for $PKG_VERSION (static Go binary is per-architecture)"
+              missing=1
+            fi
+          done
+          exit $missing
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd artifacts
+          # 覆盖 1.0.0 的 apk 与 ipk 全套发布资产。
+          rm -f SHA256SUMS
+          for ext in $APK_EXT $IPK_EXT; do
+            for arch in $ARCH_LIST; do
+              sha256sum "giwifi-portal-$PKG_VERSION-r$PKG_RELEASE-$arch.$ext"
+            done >> SHA256SUMS
+            sha256sum "luci-app-giwifi-portal-$PKG_VERSION-r$PKG_RELEASE.$ext" >> SHA256SUMS
+            for f in ${I18N_GLOB}*.$ext; do
+              [ -f "$f" ] && sha256sum "$f"
+            done >> SHA256SUMS
+          done
+          sha256sum "luci-app-giwifi-portal-$PKG_VERSION.zip" >> SHA256SUMS
+          echo '--- SHA256SUMS ---'
+          cat SHA256SUMS
+          # 自校验：清单里每个文件都必须真实存在。
+          sha256sum -c SHA256SUMS
+
+      - name: Generate release notes with Python
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/generate_release_notes.py --output release-notes.md
+
+      - name: Prepare release asset list
+        id: release_assets
+        run: |
+          set -euo pipefail
+          {
+            echo 'files<<__RELEASE_ASSETS__'
+            for ext in "$APK_EXT" "$IPK_EXT"; do
+              for arch in $ARCH_LIST; do
+                printf 'artifacts/giwifi-portal-%s-r%s-%s.%s\n' "$PKG_VERSION" "$PKG_RELEASE" "$arch" "$ext"
+              done
+              printf 'artifacts/luci-app-giwifi-portal-%s-r%s.%s\n' "$PKG_VERSION" "$PKG_RELEASE" "$ext"
+              for f in artifacts/${I18N_GLOB}*.${ext}; do
+                if [ -f "$f" ]; then
+                  printf '%s\n' "$f"
+                fi
+              done
+            done
+            printf 'artifacts/luci-app-giwifi-portal-%s.zip\n' "$PKG_VERSION"
+            printf '%s\n' 'artifacts/SHA256SUMS'
+            echo '__RELEASE_ASSETS__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v3.1.0
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: GiWiFi LuCI ${{ github.ref_name }} 发布说明
+          body_path: release-notes.md
+          files: ${{ steps.release_assets.outputs.files }}
+          fail_on_unmatched_files: true

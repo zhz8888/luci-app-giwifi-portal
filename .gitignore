@@ -1,0 +1,53 @@
+# giwifi-portal / luci-app-giwifi-portal 仓库忽略规则
+#
+# 明确保留（不得忽略）：
+#   go.mod、go.sum、main.go、cmd/、internal/       Go 源码
+#   scripts/build.sh、scripts/build.ps1         本地/交叉构建脚本（shell 与 PowerShell 7 双入口）
+#   openwrt/、configs/                           OpenWrt 打包资产、服务文件与默认 UCI 配置
+#   scripts/、docs/、README.md、LICENSE         构建/安装脚本、文档与许可证
+#   test/                                       Go 单测随包提交；Python 回归与参考夹具在 test/
+#   .github/workflows/、.golangci.yml、.gitignore
+#   artifacts/                                  apk/ipk 发布产物与历史回退资产（属于仓库资产，不是构建输出）
+
+# 本地构建产物：scripts/build.sh 与 scripts/build.ps1 默认输出到 dist/；
+# 旧式直接 go build 也可能在仓库根生成 giwifi-portal* 可执行文件。
+dist/
+bin/
+/giwifi-portal
+/giwifi-portal.exe
+/giwifi-portal-linux-*
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.o
+*.a
+*.out
+*.test
+
+# Go 构建缓存、探针与工具链临时目录
+.gocache/
+.gotmp/
+go.work
+go-build/
+go-mod-cache/
+
+# Python 字节码与 pytest 缓存（__pycache__ 会出现在 test/reference/ 等子目录）
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+pytest-cache-*/
+
+# 日志、编辑器交换文件、OS 与 DSH 工作区元数据
+*.log
+.DS_Store
+Tumbs.db
+*.swp
+*.swt
+.vscode/
+.idea/
+.work/
+.merkle-snapshot.json
