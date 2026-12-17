@@ -1,0 +1,10 @@
+# GitHub Actions 工作流的 YAML 语法与格式检查规则。
+extends: default
+
+rules:
+  # GitHub Actions 工作流以 on 作为触发器键，不要求文档起始标记。
+  document-start: disable
+  # 工作流内嵌 shell、URL 与校验命令较长，行长由人工审查而不是硬性截断。
+  line-length: disable
+  truthy:
+    allowed-values: ['true', 'false', 'on']

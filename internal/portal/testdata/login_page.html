@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>GiWiFi</title></head>
+<body>
+<form id="frmLogin" role="form" action="">
+<input type="hidden" name="nasName" value="LITBAS1"/>
+<input type="hidden" name="nasIp" value=""/>
+<input type="hidden" name="userIp" value="10.50.240.101"/>
+<input type="hidden" name="userMac" value=""/>
+<input type="hidden" name="ssid" value=""/>
+<input type="hidden" name="apMac" value=""/>
+<input type="hidden" name="pid" value="23"/>
+<input type="hidden" name="vlan" value=""/>
+<input type="hidden" name="sign" value="a1b2c3%2Fd4e5%2Bf6%3D%3D"/>
+<input type="hidden" name="iv" id="iv" value="2b1df7114d9ea781"/>
+<input type="hidden" name="redirectUrl" id="redirectUrl" value="http://1.2.3.4"/>
+<input type="hidden" name="portalTemplateId" value="23"/>
+<input type="hidden" name="account_type" value="">
+<input name="name" type="text" value=""/>
+<input name="password" type="password" value=""/>
+<input id="remember" name="remember" type="checkbox" value="0">
+<input name="keep" type="checkbox" value="1" checked>
+<input type="submit" name="go" value="登录">
+</form>
+<script>function login(){var msg=cryptoEncode($("#frmLogin").serialize());$.ajax({url:"/gportal/web/authLogin?round=1",data:msg,type:"post"});}</script>
+</body></html>

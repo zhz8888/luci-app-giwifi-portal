@@ -1,0 +1,5 @@
+# 仅用于本地与 CI 的仓库质量检查，不进入 Go 后端、LuCI 包或路由器。
+# 安装：python -m pip install -r requirements-dev.txt
+PyYAML==6.0.3
+codespell==2.4.3
+yamllint==1.38.0

@@ -1,0 +1,12 @@
+#!/bin/sh
+# WAN 接口状态变化后重建 GiWiFi 策略路由与原生 ECMP。
+
+[ -x /usr/sbin/giwifi-policy ] || exit 0
+
+case "$ACTION" in
+    ifup|ifdown|ifupdate|connected)
+        /usr/sbin/giwifi-policy apply >/dev/null 2>&1 &
+        ;;
+esac
+
+exit 0

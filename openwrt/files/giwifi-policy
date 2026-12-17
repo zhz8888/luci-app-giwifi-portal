@@ -1,0 +1,224 @@
+#!/bin/sh
+# GiWiFi 原生 ECMP 负载均衡。
+#
+# 账号认证套接字通过 SO_BINDTODEVICE 直接绑定各自的 WAN 源地址，
+# 因此不需要每账号路由表或源地址 ip 规则。LAN 流量（包括 UA3F 代理套接字）
+# 直接使用健康账号接口构建的原生 ECMP 默认路由。
+#
+# 本脚本刻意与 mwan3 独立：使用原生 ECMP 模式时必须停用 mwan3。
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+STATE_DIR=/tmp/giwifi-policy
+STATE_FILE=$STATE_DIR/state
+DESIRED_FILE=$STATE_DIR/desired
+LOG_TAG=giwifi-policy
+POLICY_LOCK=/var/run/giwifi-policy.lock
+
+# 串行化执行 apply/cleanup：两个账号线程可能同时改变就绪状态（例如 ARP 恢复后），
+# 并发生成重写否则可能让 ECMP 默认路由只剩一个 nexthop（100M，无法聚合带宽）。
+exec 9>"$POLICY_LOCK"
+if ! flock -n 9; then
+    logger -t "$LOG_TAG" "another policy generation is running; skip" 2>/dev/null || true
+    exit 0
+fi
+
+log() {
+    logger -t "$LOG_TAG" "$*" 2>/dev/null || true
+}
+
+cleanup_ecmp() {
+    # 只移除本插件安装的 multipath 默认路由，保留 netifd 的普通默认路由。
+    if ip route show default 2>/dev/null | grep -q 'nexthop'; then
+        ip route del default 2>/dev/null || true
+    fi
+}
+
+cleanup_all() {
+    # 清理 2.1.11 之前旧代产生的源规则/路由表；当前代不再创建它们。
+    if [ -f "$STATE_FILE" ]; then
+        while IFS='|' read -r dev table src gw weight; do
+            [ -n "$dev" ] || continue
+            if [ -n "$src" ] && [ -n "$table" ]; then
+                ip rule del from "$src" lookup "$table" priority 1000 2>/dev/null || true
+            fi
+            if [ -n "$table" ]; then
+                ip route flush table "$table" 2>/dev/null || true
+            fi
+        done < "$STATE_FILE"
+    fi
+    # 清理 2.1.11 之前旧代的 UA3F 标记旁路规则。
+    ip rule del fwmark 0xc9 lookup main priority 500 2>/dev/null || true
+    cleanup_ecmp
+    rm -rf "$STATE_DIR"
+}
+
+# 解析指定设备当前使用的 IPv4 网关。
+iface_gateway() {
+    local dev="$1"
+    ip -4 route show default 2>/dev/null \
+        | grep -E " dev $dev( |$)" \
+        | awk '{ for (i = 1; i <= NF; i++) if ($i == "via") { print $(i + 1); exit } }' \
+        | head -n 1
+}
+
+# 当接口的网关邻居不可用时返回 0。
+gateway_neighbor_bad() {
+    local dev="$1" gw="$2" state
+    [ -n "$gw" ] || return 0
+    state=$(ip -4 neigh show dev "$dev" 2>/dev/null \
+        | awk -v gw="$gw" '$1 == gw { for (i = 1; i <= NF; i++) if ($i == "INCOMPLETE" || $i == "FAILED") { print $i; exit } }')
+    [ -n "$state" ]
+}
+
+# 解析设备的首个全局 IPv4 前缀。
+iface_cidr() {
+    local dev="$1"
+    ip -4 -o addr show dev "$dev" scope global 2>/dev/null \
+        | awk '{ print $4; exit }'
+}
+
+_collect_account() {
+    local cfg="$1" enabled iface username password weight cidr gw
+
+    config_get_bool enabled "$cfg" enabled 1
+    [ "$enabled" = "1" ] || return 0
+
+    config_get username "$cfg" username ''
+    config_get password "$cfg" password ''
+    [ -n "$username" ] && [ -n "$password" ] || return 0
+
+    config_get iface "$cfg" interface ''
+    [ -n "$iface" ] || return 0
+    case "$iface" in
+        -*|*[!A-Za-z0-9_.:-]*) return 0 ;;
+    esac
+    [ -e "/sys/class/net/$iface" ] || return 0
+
+    # 每个接口在 ECMP 中最多只计为一个 nexthop。
+    case " $desired_devs " in
+        *" $iface "*) return 0 ;;
+    esac
+
+    cidr=$(iface_cidr "$iface")
+    [ -n "$cidr" ] || return 0
+
+    gw=$(iface_gateway "$iface")
+    [ -n "$gw" ] || return 0
+
+    # 网关 ARP 已标记为异常时不要把这个 WAN 加入 ECMP：
+    # 否则 LAN/UA3F 流量会被哈希到失效 nexthop 并报 EHOSTUNREACH。
+    # 先用一次短 ping 刷新陈旧的 INCOMPLETE 邻居表项。
+    if gateway_neighbor_bad "$iface" "$gw"; then
+        ping -c 1 -W 1 -I "$iface" "$gw" >/dev/null 2>&1 || true
+    fi
+    if gateway_neighbor_bad "$iface" "$gw"; then
+        log "skip $iface: gateway $gw ARP is unusable"
+        return 0
+    fi
+
+    config_get weight "$cfg" weight 1
+    case "$weight" in
+        ''|*[!0-9]*) weight=1 ;;
+    esac
+    [ "$weight" -gt 0 ] 2>/dev/null || weight=1
+    [ "$weight" -gt 100 ] 2>/dev/null && weight=100
+
+    desired_devs="$desired_devs $iface"
+    desired_count=$((desired_count + 1))
+    # 保持历史五字段状态格式；当前代的 table/src 为空，仅用于清理旧代状态。
+    printf '%s|||%s|%s\n' "$iface" "$gw" "$weight" >> "$DESIRED_FILE"
+}
+
+apply_all() {
+    local main_enabled ecmp_enabled count dev table src gw weight
+
+    mkdir -p "$STATE_DIR" || exit 1
+
+    # 在 multipath 哈希中包含 L4 端口；默认只按 L3 哈希时，
+    # 到同一服务器的并发连接会全部落到同一个 WAN。
+    if [ -w /proc/sys/net/ipv4/fib_multipath_hash_policy ]; then
+        echo 1 > /proc/sys/net/ipv4/fib_multipath_hash_policy 2>/dev/null || true
+    fi
+
+    # 删除 2.1.11 之前旧代的 UA3F 标记旁路。认证套接字使用
+    # SO_BINDTODEVICE + 源地址绑定；LAN/UA3F 流量走普通 ECMP 默认路由，
+    # 因此不再需要 fwmark 规则。
+    ip rule del fwmark 0xc9 lookup main priority 500 2>/dev/null || true
+
+    # 原生 ECMP 与 mwan3 策略路由无法安全共存。
+    # 不要只匹配裸 "mwan3"：udhcpc -i mwan3 也包含接口名，若账号名恰好为 mwan3
+    # 会误判并停用 ECMP；应改为匹配 mwan3 辅助进程路径。
+    if pgrep -f '/usr/sbin/mwan3' >/dev/null 2>&1; then
+        log 'mwan3 is running; native ECMP is disabled until mwan3 is stopped'
+        cleanup_all
+        return 0
+    fi
+
+    . /lib/functions.sh 2>/dev/null || true
+    config_load 'giwifi-portal' 2>/dev/null || {
+        cleanup_all
+        return 0
+    }
+
+    config_get_bool main_enabled 'main' enabled 0
+    config_get_bool ecmp_enabled 'main' ecmp_enabled 1
+
+    if [ "$main_enabled" != "1" ]; then
+        cleanup_all
+        return 0
+    fi
+
+    : > "$DESIRED_FILE"
+    desired_devs=''
+    desired_count=0
+
+    config_foreach _collect_account account
+
+    # 移除上一代的源规则/路由表；当前代只安装 ECMP 默认路由，不再安装每账号策略规则。
+    if [ -f "$STATE_FILE" ]; then
+        while IFS='|' read -r dev table src gw weight; do
+            [ -n "$dev" ] || continue
+            if [ -n "$src" ] && [ -n "$table" ]; then
+                ip rule del from "$src" lookup "$table" priority 1000 2>/dev/null || true
+            fi
+            if [ -n "$table" ]; then
+                ip route flush table "$table" 2>/dev/null || true
+            fi
+        done < "$STATE_FILE"
+    fi
+
+    cp "$DESIRED_FILE" "$STATE_FILE"
+
+    count=$(grep -c '|' "$STATE_FILE" 2>/dev/null)
+    [ -n "$count" ] || count=0
+    if [ "$ecmp_enabled" = "1" ] && [ "$count" -ge 2 ]; then
+        set --
+        while IFS='|' read -r dev table src gw weight; do
+            [ -n "$dev" ] || continue
+            set -- "$@" nexthop via "$gw" dev "$dev" weight "$weight"
+        done < "$STATE_FILE"
+        ip route replace default "$@" 2>/dev/null || {
+            log 'failed to install ECMP default route'
+            cleanup_ecmp
+        }
+    else
+        cleanup_ecmp
+    fi
+
+    rm -f "$DESIRED_FILE"
+}
+
+case "$1" in
+    apply|sync)
+        apply_all
+        ;;
+    cleanup)
+        cleanup_all
+        ;;
+    *)
+        echo "usage: $0 apply|cleanup" >&2
+        exit 1
+        ;;
+esac

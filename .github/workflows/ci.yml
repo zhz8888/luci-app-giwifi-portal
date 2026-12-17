@@ -1,0 +1,200 @@
+name: CI 测试
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - develop
+      - master
+  pull_request:
+    branches:
+      - main
+      - develop
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-test:
+    name: Go 测试与 Python 回归（Go ${{ matrix.go-version }}）
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.23 对应 OpenWrt 24.10.x packages feed 的 Go 工具链；1.26 对应 25.12.x 默认版本。
+        go-version: ['1.23.x', '1.26.x']
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go ${{ matrix.go-version }}
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache-dependency-path: go.sum
+
+      - name: Format check, vet and unit tests (scripts/build.sh check)
+        run: |
+          set -euo pipefail
+          sh scripts/build.sh check
+
+      - name: Run Go race detector
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=1 go test -race ./... -count=1
+
+      - name: Build native binary with the shell build script
+        run: |
+          set -euo pipefail
+          sh scripts/build.sh build
+          test -x dist/giwifi-portal
+          pkg_version=$(tr -d '\r' < openwrt/Makefile \
+            | sed -n 's/^PKG_VERSION:=\(.*\)$/\1/p' | head -n 1)
+          got=$(dist/giwifi-portal --version)
+          echo "version: $got"
+          test "$got" = "giwifi-portal $pkg_version"
+          test -n "$(dist/giwifi-portal 2>&1 || true)"
+
+      - name: Verify with the PowerShell 7 build script
+        run: |
+          set -euo pipefail
+          rm -f dist/giwifi-portal
+          pwsh -NoLogo -NoProfile -File scripts/build.ps1 build
+          test -x dist/giwifi-portal
+          pkg_version=$(tr -d '\r' < openwrt/Makefile \
+            | sed -n 's/^PKG_VERSION:=\(.*\)$/\1/p' | head -n 1)
+          got=$(dist/giwifi-portal --version)
+          echo "pwsh version: $got"
+          test "$got" = "giwifi-portal $pkg_version"
+
+      - name: Python static checks and backend regression tests
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          python3 test/test_luci_ui.py
+          GIWIFI_PORTAL_BIN="$PWD/dist/giwifi-portal" python3 test/test_openwrt_auth.py
+          python3 -m py_compile .github/scripts/generate_release_notes.py .github/scripts/test_openwrt_packages.py test/test_luci_ui.py test/test_openwrt_auth.py test/test_repository_quality.py
+
+  quality:
+    name: Repository quality checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install Python quality dependencies
+        run: |
+          set -euo pipefail
+          python3 -m pip install -r requirements-dev.txt
+
+      - name: Validate YAML syntax and formatting
+        run: |
+          set -euo pipefail
+          python3 -m yamllint -f parsable .github/workflows .yamllint.yml .golangci.yml
+
+      - name: Check spelling
+        run: |
+          set -euo pipefail
+          python3 -m codespell_lib
+
+      - name: Run repository quality tests
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          python3 test/test_repository_quality.py
+
+  openwrt-packages:
+    name: OpenWrt packages (${{ matrix.version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '24.10.8'
+          - '25.12.7'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Build and verify OpenWrt packages
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/test_openwrt_packages.py --version "${{ matrix.version }}"
+
+      - name: Upload OpenWrt packages
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: openwrt-packages-${{ matrix.version }}
+          path: dist/openwrt-packages/${{ matrix.version }}/*
+          if-no-files-found: error
+
+  cross-build:
+    name: shell 脚本交叉构建 ${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - goarch: amd64
+            goarm: ''
+            gomips: ''
+            gomips64: ''
+            out: dist/giwifi-portal-linux-amd64
+          - goarch: arm64
+            goarm: ''
+            gomips: ''
+            gomips64: ''
+            out: dist/giwifi-portal-linux-arm64
+          - goarch: arm
+            goarm: '7'
+            gomips: ''
+            gomips64: ''
+            out: dist/giwifi-portal-linux-arm
+          - goarch: mipsle
+            goarm: ''
+            gomips: softfloat
+            gomips64: ''
+            out: dist/giwifi-portal-linux-mipsle
+          - goarch: mips64le
+            goarm: ''
+            gomips: ''
+            gomips64: hardfloat
+            out: dist/giwifi-portal-linux-mips64le
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.23 (OpenWrt 24.10 minimum baseline)
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.23.x"
+          cache-dependency-path: go.sum
+
+      - name: Cross-compile static ELF with scripts/build.sh
+        run: |
+          set -euo pipefail
+          GOOS=linux GOARCH="${{ matrix.goarch }}" \
+            GOARM="${{ matrix.goarm }}" GOMIPS="${{ matrix.gomips }}" \
+            GOMIPS64="${{ matrix.gomips64 }}" OUT="${{ matrix.out }}" \
+            sh scripts/build.sh build
+          test -x "${{ matrix.out }}"
+          echo "[OK] 已构建 ${{ matrix.out }} ($(stat -c%s "${{ matrix.out }}") bytes)"
