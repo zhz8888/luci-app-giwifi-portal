@@ -224,6 +224,48 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         self.assertIn(".github/scripts/test_openwrt_packages.py",
                       next(line for line in doc["jobs"]["go-test"]["steps"] if "py_compile" in str(line.get("run", "")))["run"])
 
+    def test_signing_workflow_consumes_actions_secrets_on_main(self):
+        """确认主分支 CI 从仓库 Actions 密钥导入对应私钥、签名并上传已签制品。"""
+        doc = load_yaml_text((WORKFLOW_DIR / "ci.yml").read_text(encoding="utf-8"))
+        job = doc["jobs"]["openwrt-packages"]
+        steps = {step["name"]: step for step in job["steps"]}
+        for name, secret, version in (
+            ("Import APK signing key from Actions secrets", "GIWIFI_APK_PRIVATE_KEY_B64", "25.12.7"),
+            ("Import opkg signing key from Actions secrets", "GIWIFI_OPKG_PRIVATE_KEY_B64", "24.10.8"),
+        ):
+            step = steps[name]
+            with self.subTest(step=name):
+                self.assertEqual(step["env"]["SIGNING_KEY_B64"], "${{ secrets.%s }}" % secret)
+                self.assertIn("github.event_name != 'pull_request'", step["if"])
+                self.assertIn("github.ref == 'refs/heads/main'", step["if"])
+                self.assertIn("matrix.version == '%s'" % version, step["if"])
+                self.assertIn("umask 077", step["run"])
+                self.assertIn("base64 --decode", step["run"])
+                self.assertIn("chmod 600", step["run"])
+        sign = steps["Sign OpenWrt packages with project keys"]
+        self.assertIn("github.event_name != 'pull_request'", sign["if"])
+        self.assertIn("github.ref == 'refs/heads/main'", sign["if"])
+        for marker in (
+            "python3 scripts/sign_openwrt.py sign",
+            "--input-dir \"dist/openwrt-packages/${{ matrix.version }}\"",
+            "--output-dir \"dist/signed-packages/${{ matrix.version }}\"",
+            "--apk-key \"$RUNNER_TEMP/giwifi-signing/apk/private-key.pem\"",
+            "--opkg-key \"$RUNNER_TEMP/giwifi-signing/opkg/key-build\"",
+        ):
+            self.assertIn(marker, sign["run"])
+        upload = steps["Upload signed OpenWrt packages"]
+        self.assertEqual(upload["if"], sign["if"])
+        self.assertEqual(upload["uses"], "actions/upload-artifact@v7.0.2")
+        self.assertEqual(upload["with"]["name"], "openwrt-signed-packages-${{ matrix.version }}")
+        self.assertEqual(upload["with"]["path"], "dist/signed-packages/${{ matrix.version }}/*")
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        self.assertIn("always()", steps["Remove temporary package signing keys"]["if"])
+        self.assertIn("rm -rf \"$RUNNER_TEMP/giwifi-signing\"", steps["Remove temporary package signing keys"]["run"])
+        # 私钥只能从 Actions Secrets 注入临时目录，不得把实际密钥字面量写进工作流。
+        workflow_text = (WORKFLOW_DIR / "ci.yml").read_text(encoding="utf-8")
+        for forbidden in ("BEGIN EC PRIVATE KEY", "BEGIN PRIVATE KEY", "untrusted comment: secret"):
+            self.assertNotIn(forbidden, workflow_text)
+
     def test_feeds_conf_switches_to_mirror_and_shallow_clone(self):
         """验证国内 GitHub 加速前缀、浅克隆与 25.12 的 --root=package 选项均被保留。"""
         builder = self.load_builder()

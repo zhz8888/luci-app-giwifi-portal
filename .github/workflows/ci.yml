@@ -79,7 +79,8 @@ jobs:
           export PYTHONDONTWRITEBYTECODE=1
           python3 test/test_luci_ui.py
           GIWIFI_PORTAL_BIN="$PWD/dist/giwifi-portal" python3 test/test_openwrt_auth.py
-          python3 -m py_compile .github/scripts/generate_release_notes.py .github/scripts/test_openwrt_packages.py test/test_luci_ui.py test/test_openwrt_auth.py test/test_repository_quality.py
+          python3 test/test_openwrt_signing.py
+          python3 -m py_compile .github/scripts/generate_release_notes.py .github/scripts/test_openwrt_packages.py scripts/sign_openwrt.py test/test_luci_ui.py test/test_openwrt_auth.py test/test_openwrt_signing.py test/test_repository_quality.py
 
   quality:
     name: Repository quality checks
@@ -140,11 +141,82 @@ jobs:
           set -euo pipefail
           python3 .github/scripts/test_openwrt_packages.py --version "${{ matrix.version }}"
 
+      - name: Exercise OpenWrt package signing with ephemeral keys
+        run: |
+          set -euo pipefail
+          export GIWIFI_SIGNING_TEST_DIR="$PWD/dist/openwrt-packages/${{ matrix.version }}"
+          export GIWIFI_SIGNING_TEST_APK_TOOL="$HOME/.cache/giwifi-openwrt-sdk/sdk-25.12.7/staging_dir/host/bin/apk"
+          export GIWIFI_SIGNING_TEST_USIGN="$HOME/.cache/giwifi-openwrt-sdk/sdk-24.10.8/staging_dir/host/bin/usign"
+          python3 test/test_openwrt_signing.py RealArtifactSigningTest -v
+
+      - name: Import APK signing key from Actions secrets
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && matrix.version == '25.12.7'
+        env:
+          SIGNING_KEY_B64: ${{ secrets.GIWIFI_APK_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SIGNING_KEY_B64" ]; then
+            echo '::error::missing Actions secret GIWIFI_APK_PRIVATE_KEY_B64'
+            exit 1
+          fi
+          umask 077
+          key_dir="$RUNNER_TEMP/giwifi-signing/apk"
+          mkdir -p "$key_dir"
+          printf '%s' "$SIGNING_KEY_B64" | base64 --decode > "$key_dir/private-key.pem"
+          chmod 600 "$key_dir/private-key.pem"
+          test -s "$key_dir/private-key.pem"
+          openssl pkey -in "$key_dir/private-key.pem" -noout >/dev/null
+
+      - name: Import opkg signing key from Actions secrets
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && matrix.version == '24.10.8'
+        env:
+          SIGNING_KEY_B64: ${{ secrets.GIWIFI_OPKG_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SIGNING_KEY_B64" ]; then
+            echo '::error::missing Actions secret GIWIFI_OPKG_PRIVATE_KEY_B64'
+            exit 1
+          fi
+          umask 077
+          key_dir="$RUNNER_TEMP/giwifi-signing/opkg"
+          mkdir -p "$key_dir"
+          printf '%s' "$SIGNING_KEY_B64" | base64 --decode > "$key_dir/key-build"
+          chmod 600 "$key_dir/key-build"
+          test -s "$key_dir/key-build"
+          "$HOME/.cache/giwifi-openwrt-sdk/sdk-24.10.8/staging_dir/host/bin/usign" -F -s "$key_dir/key-build" >/dev/null
+
+      - name: Sign OpenWrt packages with project keys
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          python3 scripts/sign_openwrt.py sign \
+            --input-dir "dist/openwrt-packages/${{ matrix.version }}" \
+            --output-dir "dist/signed-packages/${{ matrix.version }}" \
+            --apk-key "$RUNNER_TEMP/giwifi-signing/apk/private-key.pem" \
+            --opkg-key "$RUNNER_TEMP/giwifi-signing/opkg/key-build" \
+            --apk-tool "$HOME/.cache/giwifi-openwrt-sdk/sdk-25.12.7/staging_dir/host/bin/apk" \
+            --usign "$HOME/.cache/giwifi-openwrt-sdk/sdk-24.10.8/staging_dir/host/bin/usign"
+
+      - name: Remove temporary package signing keys
+        if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/giwifi-signing"
+
       - name: Upload OpenWrt packages
         uses: actions/upload-artifact@v7.0.2
         with:
           name: openwrt-packages-${{ matrix.version }}
           path: dist/openwrt-packages/${{ matrix.version }}/*
+          if-no-files-found: error
+
+      - name: Upload signed OpenWrt packages
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: openwrt-signed-packages-${{ matrix.version }}
+          path: dist/signed-packages/${{ matrix.version }}/*
           if-no-files-found: error
 
   cross-build:
