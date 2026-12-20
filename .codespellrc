@@ -1,5 +1,5 @@
 [codespell]
 # Keep this file ASCII: codespell reads it with the platform locale on Windows.
 # Ignore legitimate short identifiers, fixture field names, and generated directories.
-ignore-words-list = ot,te,ser,notin
+ignore-words-list = ot,te,ser,notin,usign
 skip = .git,dist,artifacts,.gotmp,go.sum,__pycache__,*.pyc

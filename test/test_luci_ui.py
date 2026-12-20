@@ -44,9 +44,9 @@ class LuCIPackageTest(unittest.TestCase):
             self.assertTrue((ROOT / required).is_file(), required)
         for folder in ("cmd", "configs", "docs", "internal", "openwrt", "scripts"):
             self.assertTrue((ROOT / folder).is_dir(), folder)
-        # scripts/ 仅保留双构建脚本与一个在线安装脚本；根 Makefile 不再作为构建入口。
+        # scripts/ 仅保留双构建脚本、在线安装脚本与 OpenWrt 软件包签名工具；根 Makefile 不再作为构建入口。
         script_files = sorted(p.name for p in (ROOT / "scripts").iterdir() if p.is_file())
-        self.assertEqual(script_files, ["build.ps1", "build.sh", "install.sh"])
+        self.assertEqual(script_files, ["build.ps1", "build.sh", "install.sh", "sign_openwrt.py"])
         self.assertFalse((ROOT / "scripts" / "install-online.sh").exists())
         self.assertFalse((ROOT / "Makefile").exists())
         self.assertTrue((ROOT / "cmd" / "root.go").is_file())

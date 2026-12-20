@@ -51,3 +51,8 @@ Tumbs.db
 .idea/
 .work/
 .merkle-snapshot.json
+
+# 发布签名密钥：私钥仅保存在本地/WSL，绝不提交；keys/ 下仅跟踪可分发公钥
+/keys/apk/private-key*.pem
+/keys/opkg/key-build
+/keys/opkg/key-build.ucert

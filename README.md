@@ -10,7 +10,7 @@
 - **终端标识控制**：支持 Windows / iPad / iPhone / Android 预设 UA 或自定义 UA，并可同步给 UA3F。
 - **定时任务**：可按天定时强制重登（账号间随机抖动）或定时重启接口。
 - **LuCI 图形管理**：运行状态、账号管理、在线登录/停止、定时设置与认证日志，保存并应用后由 procd 自动重载配置。
-- **轻量部署**：后端仅使用 Go 标准库，不依赖 Python/OpenSSL；兼容 OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk），每个目标架构提供独立的 `.ipk` / `.apk` 包，本地/交叉构建由 `scripts/build.sh` 与 `scripts/build.ps1` 双脚本完成（OpenWrt SDK 打包仍使用包内 `Makefile` 配方）。
+- **轻量部署**：后端仅使用 Go 标准库，不依赖 Python/OpenSSL；兼容 OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk），每个目标架构提供独立的 `.ipk` / `.apk` 包，本地/交叉构建由 `scripts/build.sh` 与 `scripts/build.ps1` 双脚本完成（OpenWrt SDK 打包仍使用包内 `Makefile` 配方）。发布维护者可用 `scripts/sign_openwrt.py` 与仓库外私钥完成 APK v3 重签、opkg 索引签名和公钥验签，详见 [构建文档](docs/BUILDING.md#54-软件包签名)。
 
 ## 支持环境
 
@@ -126,7 +126,7 @@ ECMP 按连接做哈希，因此多连接下载可以叠加总带宽，但单个
 
 ## 开发与测试
 
-环境要求：Go 1.23+（CI 同时验证 Go 1.23 与 1.26，对应 OpenWrt 24.10 与 25.12 的工具链基线）；POSIX `sh` 或 PowerShell 7+（两套构建脚本行为等价，任选其一）；Python 3 用于回归测试、仓库质量检查与发布说明生成；完整的 OpenWrt 软件包构建校验需要 Linux x86_64 SDK 环境。
+环境要求：Go 1.23+（CI 同时验证 Go 1.23 与 1.26，对应 OpenWrt 24.10 与 25.12 的工具链基线）；POSIX `sh` 或 PowerShell 7+（两套构建脚本行为等价，任选其一）；Python 3 用于回归测试、仓库质量检查、发布说明生成与 OpenWrt 软件包签名；完整的 OpenWrt 软件包构建校验需要 Linux x86_64 SDK 环境，软件包签名另需 SDK 主机工具 apk-tools 3.x（APK）和 usign（opkg）。
 
 ```sh
 python -m pip install -r requirements-dev.txt   # YAML、拼写等质量检查的开发依赖（仅开发/CI）
@@ -136,6 +136,7 @@ pwsh scripts/build.ps1 check               # PowerShell 7 等价脚本（Windows
 pwsh scripts/build.ps1 build
 python test/test_luci_ui.py                # LuCI 布局/版本/i18n/双版本兼容静态检查
 python test/test_repository_quality.py    # YAML 语法/格式、拼写、工作流结构与开发依赖检查
+python test/test_openwrt_signing.py        # 软件包签名工具单元测试（真实产物集成测试按环境变量启用）
 GIWIFI_PORTAL_BIN="$PWD/dist/giwifi-portal" python test/test_openwrt_auth.py
 # Linux x86_64 可选：在真实官方 SDK 中完整构建并校验 ipk/apk（首次较慢，详见构建文档）
 python3 .github/scripts/test_openwrt_packages.py --version 24.10.8

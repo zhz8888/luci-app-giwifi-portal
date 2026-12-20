@@ -244,6 +244,83 @@ SDK 原始输出位于 `bin/packages/<ARCH_PACKAGES>/`：24.10.x 输出 `.ipk`�
 
 说明：部分统一文件名使用连字符，而 24.10 SDK 原生 `.ipk` 使用下划线（如 `giwifi-portal_1.0.0-r1_<ARCH>.ipk`）；发布前请将它们重命名为上述统一规范，在线安装脚本按该规范读取。支持的 `<ARCH_PACKAGES>` 见 [CONFIGURATION.md](CONFIGURATION.md#支持架构)。不要生成 `giwifi-portal-*-all.apk` 或 `giwifi-portal-*-all.ipk`：1.0.0 后端是架构相关 ELF，不存在 `all`/`noarch` 后端包。
 
+### 5.4 软件包签名
+
+[scripts/sign_openwrt.py](../scripts/sign_openwrt.py) 将发布前的原生签名步骤固化为可复用命令，适用于 Linux/WSL 中由官方 SDK 或 CI 产出的真实 `.apk` / `.ipk` 软件包。它只用于构建/发布主机，不进入路由器运行时。两代包管理器采用不同的原生信任链：
+
+- **OpenWrt 25.12.x（APK v3）**：使用 SDK 的 apk-tools 3.x 对每个 APK 副本执行 `adbsign --reset-signatures --sign-key`，以 ECDSA P-256 重新嵌入签名；`--allow-untrusted` 只用于读取并替换产物原有不可信临时签名。签后脚本比较 `adbdump --format json` 确认元数据与内容哈希未改变，再强制用项目公钥 `apk verify --keys-dir` 验签，失败立即中止。
+- **OpenWrt 24.10.x（IPK/opkg）**：opkg 不支持在单个 IPK 中嵌入签名，脚本保持每个 IPK 的原始字节，生成与官方 `ipkg-make-index.sh` 格式一致的 `Packages`（钉住每个包的 `Filename`、`Size`、`SHA256sum`）和确定性 `Packages.gz`，再用 OpenWrt `usign` 的 Ed25519 签名生成 `Packages.sig`，并核对签名指纹与项目公钥一致。
+
+#### 密钥边界
+
+| 用途 | 私钥（仅保存在仓库外，权限 0600） | 公钥（可分发，已入库） | 私钥环境变量 |
+| :--- | :--- | :--- | :--- |
+| APK v3 | `$HOME/.config/giwifi-portal/signing/apk/private-key.pem` | [keys/apk/public-key.pem](../keys/apk/public-key.pem) | `GIWIFI_APK_SIGNING_KEY` |
+| opkg 索引 | `$HOME/.config/giwifi-portal/signing/opkg/key-build` | [keys/opkg/key-build.pub](../keys/opkg/key-build.pub) | `GIWIFI_OPKG_SIGNING_KEY` |
+
+`.gitignore` 只忽略本地私钥文件，公钥随仓库分发；`sign` 从不复制私钥到输出目录或打印私钥内容。生产私钥必须离线备份，不能作为参数写入脚本或提交。需要为新的维护周期生成密钥时，在可信环境执行：
+
+```sh
+umask 077
+mkdir -p "$HOME/.config/giwifi-portal/signing/apk" "$HOME/.config/giwifi-portal/signing/opkg"
+# APK：与 OpenWrt 构建系统相同的 ECDSA P-256 密钥格式
+openssl ecparam -name prime256v1 -genkey -noout -out "$HOME/.config/giwifi-portal/signing/apk/private-key.pem"
+openssl ec -in "$HOME/.config/giwifi-portal/signing/apk/private-key.pem" -pubout -out keys/apk/public-key.pem
+# opkg：OpenWrt usign 密钥（需先准备 SDK 中的 usign）
+usign -G -s "$HOME/.config/giwifi-portal/signing/opkg/key-build" -p keys/opkg/key-build.pub -c "GiWiFi Portal OpenWrt opkg feed signing key"
+usign -F -p keys/opkg/key-build.pub   # 记录/核对稳定指纹
+```
+
+> 生成命令会写入或覆盖对应密钥文件；已有生产密钥时不要重新生成，否则已分发的公钥身份失效。
+
+#### 签名与验签
+
+`GIWIFI_APK_TOOL` 指向 apk-tools 3.x（如 SDK 的 `staging_dir/host/bin/apk`），`GIWIFI_USIGN` 指向 OpenWrt `usign`（如 24.10 SDK 的 `staging_dir/host/bin/usign`）。输入目录只读，输出目录必须尚不存在；工具先在输出父目录的临时目录完成签名与验签，全部成功后才发布，不会留下半成品。
+
+```sh
+export GIWIFI_APK_TOOL="$HOME/.cache/giwifi-openwrt-sdk/sdk-25.12.7/staging_dir/host/bin/apk"
+export GIWIFI_USIGN="$HOME/.cache/giwifi-openwrt-sdk/sdk-24.10.8/staging_dir/host/bin/usign"
+
+# OpenWrt 25.12.7：逐个重签并验签 APK，输出到新的目录
+python3 scripts/sign_openwrt.py sign \
+  --input-dir dist/openwrt-packages/25.12.7 \
+  --output-dir dist/signed/25.12.7
+
+# OpenWrt 24.10.8：复制 IPK 原字节并生成已签 opkg 软件源
+python3 scripts/sign_openwrt.py sign \
+  --input-dir dist/openwrt-packages/24.10.8 \
+  --output-dir dist/signed/24.10.8
+
+# 仅用公钥独立复验（不需要、也不会读取任何私钥）
+python3 scripts/sign_openwrt.py verify --dir dist/signed/25.12.7
+python3 scripts/sign_openwrt.py verify --dir dist/signed/24.10.8
+```
+
+若密钥不在默认目录，使用 `--apk-key` / `--opkg-key` 指定私钥，使用 `--apk-public-key` / `--opkg-public-key` 指定公钥；工具路径也可用 `--apk-tool` / `--usign` 覆盖。`verify` 对 APK 执行项目公钥信任验证，对 opkg 检查 `Packages.sig`、`Packages.gz` 与 `Packages` 一致性并逐一核对每个 IPK 的大小与 SHA-256。任何签名、索引或负载被替换都会返回非零退出码。
+
+路由器信任与安装方式：OpenWrt 25.12 将 [APK 公钥](../keys/apk/public-key.pem) 放到 `/etc/apk/keys/` 后，匹配架构的已签 APK 可由 `apk add` 按原生信任链校验；OpenWrt 24.10 将 [usign 公钥](../keys/opkg/key-build.pub) 内容安装为 `/etc/opkg/keys/<usign 指纹>`，并让 opkg 使用包含 `Packages.sig` 的软件源。`dist/signed/` 是本地输出（被忽略），签名后的发布资产需按发布流程放入 `artifacts/`；不要提交私钥或本机构建目录。
+
+#### 自动化验证与 GitHub Actions 注入
+
+`python test/test_openwrt_signing.py` 默认运行合成 IPK 的格式与安全边界测试；CI 的 `openwrt-packages` 作业在真实 24.10.8 / 25.12.7 构建产物上，先用每次临时生成的测试密钥执行 `sign → verify → 篡改拒绝` 集成测试（`RealArtifactSigningTest`）。该测试在所有 PR 与分支运行，不读取仓库 Secrets。
+
+正式签名由同一作业在主分支上通过 GitHub Actions 仓库级 Secrets 调用。密钥只保存 Base64 文本：
+
+| Actions Secret 名称 | 内容 | 使用场景 |
+| :--- | :--- | :--- |
+| `GIWIFI_APK_PRIVATE_KEY_B64` | `base64 -w0` 编码的 APK ECDSA P-256 私钥（默认路径 `apk/private-key.pem`），不含换行 | 仅 `matrix.version == '25.12.7'` 作业 |
+| `GIWIFI_OPKG_PRIVATE_KEY_B64` | `base64 -w0` 编码的 usign Ed25519 私钥（默认路径 `opkg/key-build`），逐字节还原 204 字节文件 | 仅 `matrix.version == '24.10.8'` 作业 |
+
+当事件为 `push`（`main`）或针对 `main` 的 `workflow_dispatch` 时，`openwrt-packages` 作业会：
+
+1. 仅将对应格式的 Secret 经 `base64 --decode` 解码到 `$RUNNER_TEMP/giwifi-signing/<格式>/` 下权限为 `0600` 的私钥文件（目录以 `umask 077` 创建），并用 OpenSSL 或 usign 检查密钥可解析；
+2. 调用 `python3 scripts/sign_openwrt.py sign --input-dir dist/openwrt-packages/<SDK版本> --output-dir dist/signed-packages/<SDK版本>`，使用 SDK 自带 apk-tools / usign 完成生产签名及项目公钥强制验签；
+3. 上传 `openwrt-signed-packages-25.12.7`（三份已签 APK）或 `openwrt-signed-packages-24.10.8`（三份 IPK 与 `Packages`、`Packages.gz`、`Packages.sig`）Actions 制品；上传前已先验证签名的正确性；
+4. 在 `always()` 清理步骤删除临时私钥目录。PR 不导入生产私钥、不执行正式签名，也不上传已签制品。
+
+轮换生产密钥时，同时更新本地仓库外私钥、[公钥文件](../keys)、本文档中的指纹与 GitHub Actions Secrets。可用 `base64 -w0 <私钥文件> | gh secret set GIWIFI_APK_PRIVATE_KEY_B64`（opkg 同理）从可信主机更新；不要把私钥内容粘贴到 Issue、提交信息或命令行历史。
+
+
 ## 6. 发布流程
 
 `.github/workflows/release.yml` 由推送 `v*` 标签触发（例如 `v1.0.0`），流程**只校验和发布已存在的产物，不负责编译 apk/ipk**：
