@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -714,5 +716,106 @@ func TestDoSourceIPv4BindFailureIsKindBind(t *testing.T) {
 	var be *BindError
 	if !errors.As(err, &be) || be.Interface != "mwan2" {
 		t.Fatalf("应保留 *BindError 及接口名: %v", err)
+	}
+}
+
+// newIPv6LoopbackServer 在 [::1] 启动测试 HTTP 服务；环境无 IPv6 环回时跳过用例。
+func newIPv6LoopbackServer(t *testing.T, h http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("当前环境无法监听 IPv6 环回: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(h)
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// ipv6OnlyTestClient 构造接口有 IPv4 源地址但目标解析为 IPv6 的客户端；Control 为空操作避免 root 依赖。
+func ipv6OnlyTestClient(lookup func(context.Context, string) ([]net.IPAddr, error)) *Client {
+	return New(Options{
+		InterfaceIPv4: func(string) string { return "127.0.0.1" },
+		Control:       func(string, string, syscall.RawConn) error { return nil },
+		LookupIPAddr:  lookup,
+		Timeout:       3 * time.Second,
+	})
+}
+
+// TestDoIPv6LiteralWithIPv4Interface 校验接口有 IPv4 时 IPv6 字面量 URL 仍可经 IPv6 拨号。
+func TestDoIPv6LiteralWithIPv4Interface(t *testing.T) {
+	var reached bool
+	srv := newIPv6LoopbackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		_, _ = io.WriteString(w, "v6-ok")
+	})
+	c := ipv6OnlyTestClient(func(context.Context, string) ([]net.IPAddr, error) {
+		t.Error("IPv6 字面量不应触发域名解析回调")
+		return nil, errors.New("unexpected lookup")
+	})
+	resp := doRequest(t, c, Request{URL: srv.URL, Interface: "mwan2"})
+	if !reached || string(resp.Body) != "v6-ok" {
+		t.Fatalf("IPv6 字面量请求失败: reached=%v body=%q", reached, resp.Body)
+	}
+}
+
+// TestDoAAAAOnlyHostnameFallsBackToIPv6 校验仅有 AAAA 记录的域名不被强制 tcp4 拦截。
+func TestDoAAAAOnlyHostnameFallsBackToIPv6(t *testing.T) {
+	var reached bool
+	srv := newIPv6LoopbackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		_, _ = io.WriteString(w, "aaaa-ok")
+	})
+	parsed, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("解析 IPv6 测试地址失败: %v", err)
+	}
+	const host = "portal.ipv6-only.test"
+	target := "http://" + net.JoinHostPort(host, parsed.Port()) + "/"
+	var lookedUp string
+	c := ipv6OnlyTestClient(func(_ context.Context, name string) ([]net.IPAddr, error) {
+		lookedUp = name
+		return []net.IPAddr{{IP: net.IPv6loopback}}, nil
+	})
+	resp := doRequest(t, c, Request{URL: target, Interface: "mwan2"})
+	if !reached || string(resp.Body) != "aaaa-ok" {
+		t.Fatalf("仅 AAAA 域名请求失败: reached=%v body=%q", reached, resp.Body)
+	}
+	if lookedUp != host {
+		t.Fatalf("解析主机名 = %q，期望 %q", lookedUp, host)
+	}
+}
+
+// TestDoDualStackHostnameKeepsIPv4Binding 校验存在 A 记录时仍走带 IPv4 源地址的 tcp4 路径。
+func TestDoDualStackHostnameKeepsIPv4Binding(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("无法监听 IPv4 环回: %v", err)
+	}
+	var reached bool
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		_, _ = io.WriteString(w, "a-ok")
+	}))
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Skip("IPv4 监听地址类型异常")
+	}
+	var lookedUp string
+	c := ipv6OnlyTestClient(func(_ context.Context, name string) ([]net.IPAddr, error) {
+		lookedUp = name
+		return []net.IPAddr{{IP: net.IPv4(127, 0, 0, 1)}, {IP: net.IPv6loopback}}, nil
+	})
+	target := "http://" + net.JoinHostPort("localhost", strconv.Itoa(addr.Port)) + "/"
+	resp := doRequest(t, c, Request{URL: target, Interface: "mwan2"})
+	if !reached || string(resp.Body) != "a-ok" {
+		t.Fatalf("双栈主机名应继续通过 IPv4 成功: reached=%v body=%q", reached, resp.Body)
+	}
+	if lookedUp != "localhost" {
+		t.Fatalf("解析主机名 = %q，期望 localhost", lookedUp)
 	}
 }

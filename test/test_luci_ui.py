@@ -440,6 +440,32 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertNotIn("E('pre', {}, logText)", text)
         self.assertNotIn("E('pre', {}, out)", text)
 
+    def test_exec_failures_are_reported_explicitly(self):
+        """验证 fs.exec 的 RPC/权限拒绝不会被伪装成空日志或无输出。"""
+        text = VIEW.read_text(encoding="utf-8")
+        # 捕获拒绝原因，而不是吞掉异常后伪造空 stderr。
+        self.assertIn("stderr: err && err.message ? String(err.message) : String(err || '')", text)
+        self.assertNotIn("return { code: -1, stdout: '', stderr: '' }", text)
+        self.assertIn("function execFailureText(res, fallback)", text)
+        self.assertIn("_('Failed to execute command. Check permissions and try again.')", text)
+        # 状态、日志、登录三个消费点都显式处理 code=-1 或失败退出。
+        status_fn = text[text.index("statusValue: function()"):]
+        status_fn = status_fn[:status_fn.index("render: function(data)")]
+        self.assertIn("res.code === -1", status_fn)
+        self.assertIn("execFailureText(res, _('Failed to retrieve status", status_fn)
+        self.assertIn("res.code !== 0", status_fn)
+
+        render_head = text[text.index("const version = data[2]"):]
+        render_head = render_head[:render_head.index("const self = this;")]
+        self.assertIn("logFailure = logRes.code === -1 || (logRes.code !== 0 && !logOut)", render_head)
+        self.assertIn("logFailure", render_head)
+        self.assertIn("execFailureText(logRes, _('Failed to execute command", render_head)
+
+        login_fn = text[text.index("handleAccountLogin = function"):]
+        login_fn = login_fn[:login_fn.index("handleAccountToggle = function")]
+        self.assertIn("res.code === -1", login_fn)
+        self.assertIn("execFailureText(res, _('Failed to execute command", login_fn)
+
     def test_no_custom_css_or_theme_overrides(self):
         """验证视图不引入自定义 CSS、主题选择器或内联样式。"""
         text = VIEW.read_text(encoding="utf-8")
