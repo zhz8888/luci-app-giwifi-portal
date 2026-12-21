@@ -109,11 +109,11 @@ default
 - 只为已启用、账号/密码完整、绑定合法且当前具备全局 IPv4 与可用网关邻居的接口生成 nexthop；同一接口只计一次；
 - 账号认证套接字通过 `SO_BINDTODEVICE` 和源 IPv4 绑定直接出对应 WAN，不需要每账号路由表或源地址 `ip rule`；
 - LAN 与 UA3F 代理流量走 main 表的原生 ECMP 默认路由；内核对每条新连接做哈希，因此收益是**多连接总带宽叠加**，单条 TCP 连接仍只走一条 WAN；
-- `/etc/sysctl.d/99-giwifi-ecmp.conf` 设置 `net.ipv4.fib_multipath_hash_policy = 1`，让 ECMP 哈希包含 L4 端口，避免同一客户端到同一服务器的多条连接全部落到同一 WAN；
+- `giwifi-policy` 仅在成功安装带 `proto 199` 标记的 ECMP 默认路由后临时设置 `net.ipv4.fib_multipath_hash_policy = 1`，让哈希包含 L4 端口；`/etc/sysctl.d/99-giwifi-ecmp.conf` 不再无条件覆盖全局 sysctl，cleanup/降到单 WAN 时会恢复原值；
 - 接口 up/down、DHCP 租约变化、账号增删改、保存并应用等会触发重建；健康接口少于两个或 `ecmp_enabled=0` 时清理本插件生成的多路径默认路由；
 - 与 mwan3 的策略路由/fwmark 规则不兼容：策略脚本检测到 mwan3 进程时会清理本插件路由并跳过 ECMP 配置。
 
-策略逻辑要求 `ip-full`；脚本内部通过文件锁串行化 apply/cleanup，并兼容旧版本可能留下的规则/路由表清理。
+策略逻辑要求 `ip-full`；脚本内部通过阻塞文件锁串行化 apply/cleanup，并兼容旧版本可能留下的规则/路由表清理。安装前快照原始默认路由，只删除带自有协议标记的路由并在 cleanup 时恢复快照，不接管其它工具的多路径默认路由。
 
 ## 6. 日志与运行文件
 
@@ -124,7 +124,7 @@ default
 | `/etc/init.d/giwifi-portal` | procd 服务脚本 |
 | `/usr/sbin/giwifi-policy` | 原生 ECMP 策略脚本 |
 | `/etc/hotplug.d/iface/90-giwifi-policy` | 接口状态 hotplug，异步触发策略重建 |
-| `/etc/sysctl.d/99-giwifi-ecmp.conf` | L4 ECMP 哈希 sysctl 配置 |
+| `/etc/sysctl.d/99-giwifi-ecmp.conf` | 说明性模板；L4 哈希由策略脚本在自有 ECMP 生效期间动态设置并恢复 |
 | `/var/log/giwifi-portal.log` | 认证日志，固定 UTC+8，账号脱敏、权限 0600；默认保留最近 50 条、超过 100 条裁剪 |
 | `/run/giwifi-portal/relogin` | 手动强制重登触发队列目录（私有运行时目录） |
 | `/tmp/giwifi-policy/` | 策略脚本状态/待应用状态（临时目录） |

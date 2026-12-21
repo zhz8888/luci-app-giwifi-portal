@@ -321,6 +321,29 @@ func TestIfaceReadyNoGateway(t *testing.T) {
 	}
 }
 
+// TestIfaceReadyPointToPointDefaultRoute 验证 PPPoE/WireGuard 等无 via 默认路由的点对点接口视为就绪。
+func TestIfaceReadyPointToPointDefaultRoute(t *testing.T) {
+	n, r, dir := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		if args[0] == "-4" && args[1] == "route" && args[2] == "get" {
+			return []byte("10.189.1.3 dev pppoe-wan src 10.50.0.2\n"), nil
+		}
+		if args[0] == "-4" && args[1] == "route" && args[2] == "show" {
+			return []byte("default dev pppoe-wan scope link\n"), nil
+		}
+		return nil, nil
+	})
+	makeIface(t, dir, "pppoe-wan", "aa:bb:cc:dd:ee:ff")
+	ready, why := n.IfaceReady(context.Background(), "pppoe-wan", "http://10.189.1.3")
+	if !ready || why != "" {
+		t.Fatalf("点对点默认路由应就绪，实际 (%v,%q)", ready, why)
+	}
+	for _, c := range r.snapshot() {
+		if c.name == "ping" || len(c.args) >= 3 && c.args[2] == "neigh" {
+			t.Fatalf("点对点接口不应做 ICMP/ARP 邻居检查: %v", r.snapshot())
+		}
+	}
+}
+
 // TestIfaceReadyARPRefreshThenSuccess 验证接口就绪ARP 刷新然后成功相关行为。
 func TestIfaceReadyARPRefreshThenSuccess(t *testing.T) {
 	var neighCalls int

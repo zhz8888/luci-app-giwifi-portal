@@ -7,6 +7,7 @@
 			},
 			"ubus": {
 				"file": [ "list" ],
+				"network.interface": [ "dump" ],
 				"service": [ "list" ]
 			},
 			"uci": [ "giwifi-portal", "network", "firewall" ]

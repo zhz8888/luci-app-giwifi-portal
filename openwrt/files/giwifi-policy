@@ -13,26 +13,76 @@ export PATH
 STATE_DIR=/tmp/giwifi-policy
 STATE_FILE=$STATE_DIR/state
 DESIRED_FILE=$STATE_DIR/desired
+ORIGINAL_DEFAULTS_FILE=$STATE_DIR/original-defaults
+HASH_POLICY_ORIG_FILE=$STATE_DIR/fib_multipath_hash_policy.orig
 LOG_TAG=giwifi-policy
 POLICY_LOCK=/var/run/giwifi-policy.lock
+ROUTE_PROTO=199
+ROUTE_METRIC=0
 
 # 串行化执行 apply/cleanup：两个账号线程可能同时改变就绪状态（例如 ARP 恢复后），
 # 并发生成重写否则可能让 ECMP 默认路由只剩一个 nexthop（100M，无法聚合带宽）。
 exec 9>"$POLICY_LOCK"
-if ! flock -n 9; then
-    logger -t "$LOG_TAG" "another policy generation is running; skip" 2>/dev/null || true
-    exit 0
-fi
+# 使用阻塞锁而不是 flock -n：持锁期间到达的 hotplug/reload 必须在锁释放后
+# 按最新接口与配置重新执行，不能直接 exit 0 丢失清理或重建请求。
+flock 9
 
 log() {
     logger -t "$LOG_TAG" "$*" 2>/dev/null || true
 }
 
-cleanup_ecmp() {
-    # 只移除本插件安装的 multipath 默认路由，保留 netifd 的普通默认路由。
-    if ip route show default 2>/dev/null | grep -q 'nexthop'; then
-        ip route del default 2>/dev/null || true
+owns_ecmp_route() {
+    ip -4 route show default table main 2>/dev/null | grep -Eq "^default proto $ROUTE_PROTO( |$)"
+}
+
+restore_hash_policy() {
+    [ -f "$HASH_POLICY_ORIG_FILE" ] || return 0
+    local orig
+    orig=$(cat "$HASH_POLICY_ORIG_FILE" 2>/dev/null | tr -dc '0-9')
+    case "$orig" in
+        0|1) printf '%s\n' "$orig" > /proc/sys/net/ipv4/fib_multipath_hash_policy 2>/dev/null || true ;;
+    esac
+    rm -f "$HASH_POLICY_ORIG_FILE"
+}
+
+enable_hash_policy() {
+    [ -w /proc/sys/net/ipv4/fib_multipath_hash_policy ] || return 0
+    if [ ! -f "$HASH_POLICY_ORIG_FILE" ]; then
+        cat /proc/sys/net/ipv4/fib_multipath_hash_policy > "$HASH_POLICY_ORIG_FILE" 2>/dev/null || return 0
     fi
+    printf '1\n' > /proc/sys/net/ipv4/fib_multipath_hash_policy 2>/dev/null || true
+}
+
+restore_original_defaults() {
+    [ -f "$ORIGINAL_DEFAULTS_FILE" ] || return 0
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        # 保存的是安装前的主表默认路由快照，逐条按原属性重建。
+        ip -4 route replace $line 2>/dev/null || true
+    done < "$ORIGINAL_DEFAULTS_FILE"
+    rm -f "$ORIGINAL_DEFAULTS_FILE"
+}
+
+save_original_defaults() {
+    [ -f "$ORIGINAL_DEFAULTS_FILE" ] && return 0
+    # 若已存在本插件的标记路由却没有快照，说明来自旧的覆盖式版本，不能把自身当原始路由保存。
+    owns_ecmp_route && return 1
+    local tmp="$ORIGINAL_DEFAULTS_FILE.tmp"
+    if ! ip -4 route show default table main > "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv "$tmp" "$ORIGINAL_DEFAULTS_FILE"
+}
+
+cleanup_ecmp() {
+    # 只删除带本插件协议标记的 multipath 默认路由，绝不按 nexthop 字样猜测归属。
+    if owns_ecmp_route; then
+        ip -4 route del default proto "$ROUTE_PROTO" metric "$ROUTE_METRIC" 2>/dev/null || true
+    fi
+    restore_original_defaults
+    restore_hash_policy
 }
 
 cleanup_all() {
@@ -136,12 +186,6 @@ apply_all() {
 
     mkdir -p "$STATE_DIR" || exit 1
 
-    # 在 multipath 哈希中包含 L4 端口；默认只按 L3 哈希时，
-    # 到同一服务器的并发连接会全部落到同一个 WAN。
-    if [ -w /proc/sys/net/ipv4/fib_multipath_hash_policy ]; then
-        echo 1 > /proc/sys/net/ipv4/fib_multipath_hash_policy 2>/dev/null || true
-    fi
-
     # 删除 2.1.11 之前旧代的 UA3F 标记旁路。认证套接字使用
     # SO_BINDTODEVICE + 源地址绑定；LAN/UA3F 流量走普通 ECMP 默认路由，
     # 因此不再需要 fwmark 规则。
@@ -194,15 +238,26 @@ apply_all() {
     count=$(grep -c '|' "$STATE_FILE" 2>/dev/null)
     [ -n "$count" ] || count=0
     if [ "$ecmp_enabled" = "1" ] && [ "$count" -ge 2 ]; then
-        set --
-        while IFS='|' read -r dev table src gw weight; do
-            [ -n "$dev" ] || continue
-            set -- "$@" nexthop via "$gw" dev "$dev" weight "$weight"
-        done < "$STATE_FILE"
-        ip route replace default "$@" 2>/dev/null || {
-            log 'failed to install ECMP default route'
+        if ! owns_ecmp_route && ip -4 route show default table main 2>/dev/null | grep -q 'nexthop'; then
+            # 已有非本插件（无 proto 199 标记）的 multipath 默认路由：绝不可覆盖或删除。
+            log 'foreign multipath default route exists; refusing to replace it'
             cleanup_ecmp
-        }
+        elif ! save_original_defaults; then
+            log 'unable to snapshot original default routes; refusing to replace them'
+            cleanup_ecmp
+        else
+            set -- default proto "$ROUTE_PROTO" metric "$ROUTE_METRIC"
+            while IFS='|' read -r dev table src gw weight; do
+                [ -n "$dev" ] || continue
+                set -- "$@" nexthop via "$gw" dev "$dev" weight "$weight"
+            done < "$STATE_FILE"
+            if ip -4 route replace "$@" 2>/dev/null; then
+                enable_hash_policy
+            else
+                log 'failed to install ECMP default route; restoring original routes'
+                cleanup_ecmp
+            fi
+        fi
     else
         cleanup_ecmp
     fi
