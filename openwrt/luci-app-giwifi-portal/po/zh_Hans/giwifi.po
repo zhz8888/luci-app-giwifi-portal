@@ -18,6 +18,9 @@ msgstr "正在检测…"
 msgid "Failed to retrieve status. Check the network and try again."
 msgstr "获取在线状态失败，请检查网络或稍后重试。"
 
+msgid "Failed to execute command. Check permissions and try again."
+msgstr "命令执行失败，请检查权限或稍后重试。"
+
 msgid "No enabled accounts"
 msgstr "无已启用账号"
 

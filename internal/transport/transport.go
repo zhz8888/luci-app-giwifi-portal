@@ -28,6 +28,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -171,6 +172,8 @@ type Options struct {
 	Control func(network, address string, c syscall.RawConn) error
 	// DialContext 覆盖拨号实现（测试桩用）；非 nil 时忽略接口绑定。
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// LookupIPAddr 解析目标主机名（测试可注入）；nil 时使用 net.DefaultResolver。
+	LookupIPAddr func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 // Client 是每账号可复用的请求器；内部无共享连接池，Do 之间互不影响。
@@ -181,6 +184,7 @@ type Client struct {
 	timeout      time.Duration
 	control      func(network, address string, c syscall.RawConn) error
 	dialHook     func(ctx context.Context, network, addr string) (net.Conn, error)
+	lookupIPAddr func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 // New 构造 Client；零值 Options 等价于默认配置。
@@ -192,6 +196,7 @@ func New(opts Options) *Client {
 		timeout:      opts.Timeout,
 		control:      opts.Control,
 		dialHook:     opts.DialContext,
+		lookupIPAddr: opts.LookupIPAddr,
 	}
 	if c.ifaceIPv4 == nil {
 		c.ifaceIPv4 = defaultInterfaceIPv4
@@ -201,6 +206,9 @@ func New(opts Options) *Client {
 	}
 	if c.timeout <= 0 {
 		c.timeout = DefaultTimeout
+	}
+	if c.lookupIPAddr == nil {
+		c.lookupIPAddr = net.DefaultResolver.LookupIPAddr
 	}
 	return c
 }
@@ -336,17 +344,10 @@ func (c *Client) dialContextFor(iface string) func(ctx context.Context, network,
 	d := c.newDialer(iface)
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if d.LocalAddr != nil && strings.HasPrefix(network, "tcp") {
-			// URL 显式为 IPv6 字面量时不能用 tcp4 或 IPv4 源地址；保留出接口控制，
-			// 让内核从该接口选择 IPv6 源地址。
-			if host, _, err := net.SplitHostPort(addr); err == nil {
-				if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
-					d6 := &net.Dialer{Timeout: d.Timeout, KeepAlive: d.KeepAlive, Control: d.Control}
-					conn, derr := d6.DialContext(ctx, network, addr)
-					if derr != nil {
-						return nil, derr
-					}
-					return conn, nil
-				}
+			// 接口虽有 IPv4 源地址，但目标显式为 IPv6 字面量或 DNS 只返回 AAAA 记录时，
+			// 不能强制 tcp4/IPv4 LocalAddr；改用仅保留出接口控制的 IPv6 拨号。
+			if conn, handled, derr := c.dialIPv6Only(ctx, network, addr, d); handled {
+				return conn, derr
 			}
 			// 已绑定 IPv4 源地址时必须显式走 tcp4，避免解析到 IPv6 后绑定失败。
 			network = "tcp4"
@@ -357,6 +358,60 @@ func (c *Client) dialContextFor(iface string) func(ctx context.Context, network,
 		}
 		return conn, err
 	}
+}
+
+// dialIPv6Only 在目标没有可用 IPv4 地址时，使用不带 IPv4 LocalAddr、但仍带
+// 出接口 Control 的 Dialer 拨号。返回值 handled=true 表示已接管本次拨号（无论成败）。
+func (c *Client) dialIPv6Only(ctx context.Context, network, addr string, d *net.Dialer) (conn net.Conn, handled bool, err error) {
+	host, port, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil {
+		return nil, false, nil
+	}
+	d6 := &net.Dialer{Timeout: d.Timeout, KeepAlive: d.KeepAlive, Control: d.Control}
+	if literal, perr := netip.ParseAddr(host); perr == nil {
+		if literal.Unmap().Is4() {
+			return nil, false, nil
+		}
+		conn, err = d6.DialContext(ctx, network, addr)
+		return conn, true, err
+	}
+	addrs, lookupErr := c.lookupIPAddr(ctx, host)
+	if lookupErr != nil {
+		// 保留标准 Dialer 的解析错误与重试行为。
+		return nil, false, nil
+	}
+	var v6 []net.IPAddr
+	for _, item := range addrs {
+		if item.IP == nil {
+			continue
+		}
+		if item.IP.To4() != nil {
+			// 只要存在 A 记录就沿用原有按 IPv4 源地址绑定的 tcp4 路径。
+			return nil, false, nil
+		}
+		if item.IP.To16() != nil {
+			v6 = append(v6, item)
+		}
+	}
+	if len(v6) == 0 {
+		return nil, false, nil
+	}
+	var lastErr error
+	for _, item := range v6 {
+		host := item.IP.String()
+		if item.Zone != "" {
+			host += "%" + item.Zone
+		}
+		target := net.JoinHostPort(host, port)
+		conn, lastErr = d6.DialContext(ctx, network, target)
+		if lastErr == nil {
+			return conn, true, nil
+		}
+		if ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
+	}
+	return nil, true, lastErr
 }
 
 // isLocalBindError 判断拨号错误是否属于本地源地址绑定失败（而非远端连接失败）。

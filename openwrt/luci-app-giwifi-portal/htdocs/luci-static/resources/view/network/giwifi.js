@@ -67,11 +67,22 @@ function listIfaces() {
 	});
 }
 
-/* 执行命令；非零退出码不视为传输层异常。 */
+/* 执行命令；保留 fs.exec 拒绝原因，业务非零退出码仍由调用方按 stdout/stderr 呈现。 */
 function exec(cmd, params) {
-	return fs.exec(cmd, params).catch(function() {
-		return { code: -1, stdout: '', stderr: '' };
+	return fs.exec(cmd, params).catch(function(err) {
+		return {
+			code: -1,
+			stdout: '',
+			stderr: err && err.message ? String(err.message) : String(err || '')
+		};
 	});
+}
+
+/* RPC/权限失败时显示明确的失败说明，并附带可用的底层错误文本。 */
+function execFailureText(res, fallback) {
+	const detail = res && res.stderr != null ? String(res.stderr).trim() : '';
+
+	return detail ? fallback + ' (' + detail + ')' : fallback;
 }
 
 // sid 返回 UCI 段的内部名称，兼容命名段与匿名段。
@@ -322,9 +333,17 @@ return view.extend({
 			dom.content(body, [ _('Detecting…') ]);
 
 			return exec('/usr/bin/giwifi-portal', [ 'status' ]).then(function(res) {
-				const text = (res.code === -1)
-					? _('Failed to retrieve status. Check the network and try again.')
-					: ((res.stdout || '').trim() || _('No enabled accounts'));
+				const stdout = (res.stdout || '').trim();
+				let text;
+
+				if (res.code === -1)
+					text = execFailureText(res, _('Failed to retrieve status. Check the network and try again.'));
+				else if (stdout)
+					text = stdout;
+				else if (res.code !== 0)
+					text = execFailureText(res, _('Failed to execute command. Check permissions and try again.'));
+				else
+					text = _('No enabled accounts');
 
 				dom.content(body, [ text ]);
 			});
@@ -347,10 +366,14 @@ return view.extend({
 		      logRes = data[4] || {},
 		      svcList = data[5] || {},
 		      netifdDump = data[7] || {};
+		const logOut = (logRes.stdout || '').trim();
+		const logFailure = logRes.code === -1 || (logRes.code !== 0 && !logOut);
 
 		const running = serviceRunning(svcList),
 		      mainEnabled = isTruthy(uci.get('giwifi-portal', 'main', 'enabled'), false),
-		      logText = (logRes.stdout || '').trim() || _('No authentication log entries');
+		      logText = logFailure
+				? execFailureText(logRes, _('Failed to execute command. Check permissions and try again.'))
+				: (logOut || _('No authentication log entries'));
 
 		const self = this;
 
@@ -620,7 +643,10 @@ return view.extend({
 			            || section_id;
 
 			return exec('/usr/bin/giwifi-portal', [ 'login', target ]).then(function(res) {
-				const out = ((res.stdout || '') + (res.stderr || '')).trim() || _('(no output)');
+				const raw = ((res.stdout || '') + (res.stderr || '')).trim();
+				const out = (res.code === -1)
+					? execFailureText(res, _('Failed to execute command. Check permissions and try again.'))
+					: (raw || _('(no output)'));
 
 				ui.showModal(E('span', {}, [ _('Login result'), ' - ', target ]), [
 					E('pre', {}, [ out ]),
