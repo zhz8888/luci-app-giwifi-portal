@@ -31,10 +31,10 @@ jobs:
         go-version: ['1.23.x', '1.26.x']
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go ${{ matrix.go-version }}
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
           cache-dependency-path: go.sum
@@ -42,17 +42,23 @@ jobs:
       - name: Format check, vet and unit tests (scripts/build.sh check)
         run: |
           set -euo pipefail
-          sh scripts/build.sh check
+          log_dir="dist/ci-logs/go-test/go${{ matrix.go-version }}"
+          mkdir -p "$log_dir"
+          sh scripts/build.sh check 2>&1 | tee "$log_dir/check.log"
 
       - name: Run Go race detector
         run: |
           set -euo pipefail
-          CGO_ENABLED=1 go test -race ./... -count=1
+          log_dir="dist/ci-logs/go-test/go${{ matrix.go-version }}"
+          mkdir -p "$log_dir"
+          CGO_ENABLED=1 go test -race ./... -count=1 2>&1 | tee "$log_dir/race.log"
 
       - name: Build native binary with the shell build script
         run: |
           set -euo pipefail
-          sh scripts/build.sh build
+          log_dir="dist/ci-logs/go-test/go${{ matrix.go-version }}"
+          mkdir -p "$log_dir"
+          sh scripts/build.sh build 2>&1 | tee "$log_dir/build-shell.log"
           test -x dist/giwifi-portal
           pkg_version=$(tr -d '\r' < openwrt/Makefile \
             | sed -n 's/^PKG_VERSION:=\(.*\)$/\1/p' | head -n 1)
@@ -65,7 +71,9 @@ jobs:
         run: |
           set -euo pipefail
           rm -f dist/giwifi-portal
-          pwsh -NoLogo -NoProfile -File scripts/build.ps1 build
+          log_dir="dist/ci-logs/go-test/go${{ matrix.go-version }}"
+          mkdir -p "$log_dir"
+          pwsh -NoLogo -NoProfile -File scripts/build.ps1 build 2>&1 | tee "$log_dir/build-pwsh.log"
           test -x dist/giwifi-portal
           pkg_version=$(tr -d '\r' < openwrt/Makefile \
             | sed -n 's/^PKG_VERSION:=\(.*\)$/\1/p' | head -n 1)
@@ -83,15 +91,33 @@ jobs:
           python3 test/test_release_packaging.py
           python3 -m py_compile .github/scripts/generate_release_notes.py .github/scripts/test_openwrt_packages.py scripts/sign_openwrt.py test/test_luci_ui.py test/test_openwrt_auth.py test/test_openwrt_signing.py test/test_release_packaging.py test/test_repository_quality.py
 
+      - name: Upload build logs (Go ${{ matrix.go-version }})
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: giwifi-portal-linux-amd64-go${{ matrix.go-version }}-build-logs
+          path: dist/ci-logs/go-test/go${{ matrix.go-version }}
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload native binary (Go ${{ matrix.go-version }})
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: giwifi-portal-linux-amd64-go${{ matrix.go-version }}
+          path: dist/giwifi-portal
+          if-no-files-found: warn
+          retention-days: 7
+
   quality:
     name: Repository quality checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
@@ -130,17 +156,42 @@ jobs:
           - '25.12.7'
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
       - name: Build and verify OpenWrt packages
         run: |
           set -euo pipefail
-          python3 .github/scripts/test_openwrt_packages.py --version "${{ matrix.version }}"
+          log_dir="dist/ci-logs/openwrt-packages/${{ matrix.version }}"
+          mkdir -p "$log_dir"
+          python3 .github/scripts/test_openwrt_packages.py --version "${{ matrix.version }}" 2>&1 | tee "$log_dir/test_openwrt_packages.log"
+
+      - name: Collect OpenWrt SDK build logs
+        if: always()
+        run: |
+          set -euo pipefail
+          source_dir="$HOME/.cache/giwifi-openwrt-sdk/logs/${{ matrix.version }}"
+          target_dir="$PWD/dist/ci-logs/openwrt-packages/${{ matrix.version }}/sdk"
+          if [ -d "$source_dir" ]; then
+            mkdir -p "$target_dir"
+            cp -a "$source_dir/." "$target_dir/"
+            find "$target_dir" -type f -name '*.log' -printf '%P (%s bytes)\n' | sort
+          else
+            echo "::warning::OpenWrt SDK build logs not found at $source_dir"
+          fi
+
+      - name: Upload OpenWrt build logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: openwrt-packages-${{ matrix.version }}-build-logs
+          path: dist/ci-logs/openwrt-packages/${{ matrix.version }}
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Exercise OpenWrt package signing with ephemeral keys
         run: |
@@ -206,7 +257,7 @@ jobs:
           rm -rf "$RUNNER_TEMP/giwifi-signing"
 
       - name: Upload OpenWrt packages
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@v7
         with:
           name: openwrt-packages-${{ matrix.version }}
           path: dist/openwrt-packages/${{ matrix.version }}/*
@@ -214,7 +265,7 @@ jobs:
 
       - name: Upload signed OpenWrt packages
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@v7
         with:
           name: openwrt-signed-packages-${{ matrix.version }}
           path: dist/signed-packages/${{ matrix.version }}/*
@@ -254,10 +305,10 @@ jobs:
             out: dist/giwifi-portal-linux-mips64le
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go 1.23 (OpenWrt 24.10 minimum baseline)
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: "1.23.x"
           cache-dependency-path: go.sum
@@ -265,9 +316,29 @@ jobs:
       - name: Cross-compile static ELF with scripts/build.sh
         run: |
           set -euo pipefail
+          log_dir="dist/ci-logs/cross-build/${{ matrix.goarch }}"
+          mkdir -p "$log_dir"
           GOOS=linux GOARCH="${{ matrix.goarch }}" \
             GOARM="${{ matrix.goarm }}" GOMIPS="${{ matrix.gomips }}" \
             GOMIPS64="${{ matrix.gomips64 }}" OUT="${{ matrix.out }}" \
-            sh scripts/build.sh build
+            sh scripts/build.sh build 2>&1 | tee "$log_dir/build.log"
           test -x "${{ matrix.out }}"
           echo "[OK] 已构建 ${{ matrix.out }} ($(stat -c%s "${{ matrix.out }}") bytes)"
+
+      - name: Upload build logs (${{ matrix.goarch }})
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: giwifi-portal-linux-${{ matrix.goarch }}-build-logs
+          path: dist/ci-logs/cross-build/${{ matrix.goarch }}
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload cross-compiled binary (${{ matrix.goarch }})
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: giwifi-portal-linux-${{ matrix.goarch }}
+          path: ${{ matrix.out }}
+          if-no-files-found: warn
+          retention-days: 7

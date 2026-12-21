@@ -142,12 +142,20 @@ python -m py_compile .github/scripts/generate_release_notes.py .github/scripts/t
 - 针对这些分支的 `pull_request`；
 - 手动 `workflow_dispatch`。
 
-包含四个独立作业（`openwrt-packages` 只把构建出的测试包作为 Actions artifact 上传供检查，不创建 Release）：
+包含四个独立作业（所有构建产物都作为 Actions artifact 上传供检查与下载，不创建 Release）：
 
-1. **go-test**：在 Go **1.23.x** 与 **1.26.x** 两个矩阵版本上分别执行：检出 → 安装对应 Go → `sh scripts/build.sh check`（gofmt、vet、单测）→ `CGO_ENABLED=1 go test -race ./... -count=1` → `sh scripts/build.sh build` 并验证 `--version` 与包版本一致 → `pwsh scripts/build.ps1 build` 验证 PowerShell 7 构建脚本同样生成可执行二进制 → `test_luci_ui.py`、`test_openwrt_auth.py`、`py_compile`；1.23 覆盖 OpenWrt 24.10.x 的 Go 基线，1.26 覆盖 25.12.x 默认工具链；
+1. **go-test**：在 Go **1.23.x** 与 **1.26.x** 两个矩阵版本上分别执行：检出 → 安装对应 Go → `sh scripts/build.sh check`（gofmt、vet、单测）→ `CGO_ENABLED=1 go test -race ./... -count=1` → `sh scripts/build.sh build` 并验证 `--version` 与包版本一致 → `pwsh scripts/build.ps1 build` 验证 PowerShell 7 构建脚本同样生成可执行二进制 → `test_luci_ui.py`、`test_openwrt_auth.py`、`py_compile`；作业末尾以 `always()` 上传最终的 `dist/giwifi-portal` 为 `giwifi-portal-linux-amd64-go<版本>` artifact（保留 7 天，文件缺失仅告警）；1.23 覆盖 OpenWrt 24.10.x 的 Go 基线，1.26 覆盖 25.12.x 默认工具链；
 2. **quality**：在 Python 3.12 上安装 `requirements-dev.txt`，执行 `yamllint`、`codespell` 与 `test/test_repository_quality.py`，校验全部 YAML、拼写、工作流结构、开发依赖固定版本及 CI 接入；
-3. **openwrt-packages**：在 Ubuntu x86_64 运行完整的 OpenWrt SDK 打包校验，矩阵为 **24.10.8（opkg/ipk）** 与 **25.12.7（apk）**；下载并校验官方 SDK、更新并安装 `base/packages/luci` feeds、构建后端 `giwifi-portal`、LuCI 应用与简体中文语言包，校验真实包的格式、元数据、载荷并运行包内静态后端；通过后上传 `openwrt-packages-<版本>` artifact；
-4. **cross-build**：使用 Go 1.23 基线，矩阵覆盖 `amd64`、`arm64`、`arm`（`GOARM=7`）、`mipsle`（`GOMIPS=softfloat`）、`mips64le`（`GOMIPS64=hardfloat`），逐架构设置 `GOOS/GOARCH/GOARM/GOMIPS/GOMIPS64/OUT` 并执行 `sh scripts/build.sh build`，确认静态 ELF 产物存在。
+3. **openwrt-packages**：在 Ubuntu x86_64 运行完整的 OpenWrt SDK 打包校验，矩阵为 **24.10.8（opkg/ipk）** 与 **25.12.7（apk）**；下载并校验官方 SDK、更新并安装 `base/packages/luci` feeds、构建后端 `giwifi-portal`、LuCI 应用与简体中文语言包，校验真实包的格式、元数据、载荷并运行包内静态后端；通过后上传 `openwrt-packages-<版本>` artifact；在 `main` 的非 PR 运行中，使用项目密钥完成签名后还会上传 `openwrt-signed-packages-<版本>` artifact；
+4. **cross-build**：使用 Go 1.23 基线，矩阵覆盖 `amd64`、`arm64`、`arm`（`GOARM=7`）、`mipsle`（`GOMIPS=softfloat`）、`mips64le`（`GOMIPS64=hardfloat`），逐架构设置 `GOOS/GOARCH/GOARM/GOMIPS/GOMIPS64/OUT` 并执行 `sh scripts/build.sh build`，确认静态 ELF 产物存在；随后以 `always()` 将各架构产物上传为独立的 `giwifi-portal-linux-<架构>` artifact（保留 7 天，文件缺失仅告警）。
+
+所有编译任务同时归档完整编译日志（`if: always()`，保留 7 天；日志尚未生成时仅告警），不截断 `make V=s`、Go 测试或构建脚本的输出：
+
+- **go-test**：`sh scripts/build.sh check`、Go race 检测、shell 构建与 PowerShell 构建的输出分别写入 `dist/ci-logs/go-test/go<版本>/` 下的 `check.log`、`race.log`、`build-shell.log`、`build-pwsh.log`，随 `giwifi-portal-linux-amd64-go<版本>-build-logs` artifact 上传；
+- **cross-build**：每个架构的 `sh scripts/build.sh build` 完整输出写入 `dist/ci-logs/cross-build/<架构>/build.log`，随 `giwifi-portal-linux-<架构>-build-logs` artifact 上传；
+- **openwrt-packages**：脚本控制台输出写入 `dist/ci-logs/openwrt-packages/<版本>/test_openwrt_packages.log`，并把 `<cache-dir>/logs/<版本>/` 中的原始 SDK 日志（含 `build-host-tools.log`、`build-backend.log`、`build-luci.log`）完整复制到同目录下的 `sdk/`，随 `openwrt-packages-<版本>-build-logs` artifact 上传；即使编译失败也会收集并上传已生成的日志。
+
+OpenWrt 构建脚本通过 `run_logged` 统一记录每条命令：每份日志首部写入实际命令与工作目录，完整输出之后追加真实退出码与耗时。即使 `tar` 解压成功时没有标准输出，`extract-sdk.log`、`extract-go-toolchain.log` 等静默命令日志也会保留可审计的元数据，不再产生 0 字节文件。
 
 GitHub Release 由独立的 `.github/workflows/release.yml` 在推送 `v*` 标签时处理，见第 6 节。
 
@@ -329,7 +337,7 @@ python3 scripts/sign_openwrt.py verify --dir dist/signed/24.10.8
 2. 校验后端 Makefile 不含 `PKGARCH:=all` / `+python3-*` 依赖，包含 Go 打包标记；
 3. 检查 `artifacts/` 中五个架构各自的后端 `.apk` 与 `.ipk`（共 10 个后端包）、两代格式的 LuCI 包、两代格式至少各一个 i18n 包，以及源码 zip 均存在；禁止 `-all.apk` / `-all.ipk` 后端包；
 4. 生成并校验 `artifacts/SHA256SUMS`（仅覆盖全部 1.0.0 的 apk/ipk 发布资产）；
-5. 运行 `.github/scripts/generate_release_notes.py` 生成中文 `release-notes.md`（UTF-8、LF），再由 `softprops/action-gh-release@v3.1.0` 创建 GitHub Release：使用中文发布标题，通过 `body_path` 读取该发布说明，并上传上述全部产物与 `SHA256SUMS`（`fail_on_unmatched_files: true` 确保清单中的附件全部存在）。
+5. 运行 `.github/scripts/generate_release_notes.py` 生成中文 `release-notes.md`（UTF-8、LF），再由 `softprops/action-gh-release@v3` 创建 GitHub Release：使用中文发布标题，通过 `body_path` 读取该发布说明，并上传上述全部产物与 `SHA256SUMS`（`fail_on_unmatched_files: true` 确保清单中的附件全部存在）。
 
 发布说明生成脚本仅使用 Python 标准库，正文包含版本亮点、发布包清单、架构对应关系、OpenWrt 24.10.x 与 25.12.x 安装命令、安装前校验及文档链接。脚本优先读取 `PKG_VERSION`、`PKG_RELEASE`、`ARCH_LIST` 环境变量（与工作流共享同一组设置），未设置时版本与发布号回退到 `openwrt/Makefile`，架构列表回退到内置的受支持架构表。本地可直接运行以下命令预览：
 
