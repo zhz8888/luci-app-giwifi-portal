@@ -169,7 +169,8 @@ func (a *App) cmdLogoutCommand(ctx context.Context, name string) int {
 	rc := 0
 	for _, acct := range targets {
 		r := a.cmdLogout(ctx, baseURL, acct)
-		if r != 0 {
+		// 退出码优先级 2(异常) > 1(业务失败) > 0(成功)，不能被后续账号的较小码覆盖。
+		if r > rc {
 			rc = r
 		}
 	}

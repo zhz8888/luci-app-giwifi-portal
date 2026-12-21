@@ -336,11 +336,48 @@ func (c *Client) dialContextFor(iface string) func(ctx context.Context, network,
 	d := c.newDialer(iface)
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if d.LocalAddr != nil && strings.HasPrefix(network, "tcp") {
+			// URL 显式为 IPv6 字面量时不能用 tcp4 或 IPv4 源地址；保留出接口控制，
+			// 让内核从该接口选择 IPv6 源地址。
+			if host, _, err := net.SplitHostPort(addr); err == nil {
+				if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+					d6 := &net.Dialer{Timeout: d.Timeout, KeepAlive: d.KeepAlive, Control: d.Control}
+					conn, derr := d6.DialContext(ctx, network, addr)
+					if derr != nil {
+						return nil, derr
+					}
+					return conn, nil
+				}
+			}
 			// 已绑定 IPv4 源地址时必须显式走 tcp4，避免解析到 IPv6 后绑定失败。
 			network = "tcp4"
 		}
-		return d.DialContext(ctx, network, addr)
+		conn, err := d.DialContext(ctx, network, addr)
+		if err != nil && d.LocalAddr != nil && isLocalBindError(err) {
+			return nil, &BindError{Interface: iface, Err: err}
+		}
+		return conn, err
 	}
+}
+
+// isLocalBindError 判断拨号错误是否属于本地源地址绑定失败（而非远端连接失败）。
+// 仅在 Dialer.LocalAddr 已设置时调用，用于把这类错误纳入 KindBind 契约。
+func isLocalBindError(err error) bool {
+	if errors.Is(err, syscall.EADDRNOTAVAIL) ||
+		errors.Is(err, syscall.EADDRINUSE) ||
+		errors.Is(err, syscall.EINVAL) {
+		return true
+	}
+	// Windows 的 syscall 包导出的是虚构的 POSIX 兼容值，而网络栈返回
+	// WSAEADDRNOTAVAIL(10049)/WSAEADDRINUSE(10048)/WSAEINVAL(10022)。
+	// 生产环境仅 Linux，此分支保证跨平台测试与诊断分类一致。
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch uint32(errno) {
+		case 10048, 10049, 10022:
+			return true
+		}
+	}
+	return false
 }
 
 // newDialer 构造按接口绑定的 Dialer。非 Linux 上平台绑定返回 nil，

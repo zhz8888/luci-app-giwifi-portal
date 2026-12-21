@@ -387,11 +387,13 @@ func (a *App) runWatchdog(ctx context.Context, triggers map[string]chan struct{}
 		return
 	}
 	defer q.Close()
-	// 启动时只清理本插件命名格式的陈旧触发与临时文件，保留任何未知条目。
+	// 启动时只清理本插件命名格式的半成品临时文件，保留任何未知条目。
+	// 已原子发布的队列键必须留给下面的 scan 投递：CLI 在新实例启动后可能已看到
+	// 守护进程并成功入队，若无条件删除最终文件会丢失“已提交”的重登请求。
 	if entries, err := q.ReadDir(); err == nil {
 		for _, e := range entries {
 			name := e.Name()
-			if isQueueTempName(name) || (!e.IsDir() && isQueueEntryName(name)) {
+			if !e.IsDir() && isQueueTempName(name) {
 				_ = q.Remove(name)
 			}
 		}
