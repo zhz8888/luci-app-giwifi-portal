@@ -19,7 +19,8 @@ env:
   # OpenWrt 25.12.x 使用 apk；OpenWrt 24.10.x 使用 opkg（.ipk）。
   APK_EXT: 'apk'
   IPK_EXT: 'ipk'
-  I18N_GLOB: 'luci-i18n-giwifi-*'
+  # 与 scripts/install.sh 的 I18N_PREFIX 保持一致：每代格式恰好发布一个简体中文翻译包。
+  I18N_GLOB: 'luci-i18n-giwifi-portal-zh-cn-*'
 
 jobs:
   release:
@@ -82,8 +83,8 @@ jobs:
             f="artifacts/luci-app-giwifi-portal-$PKG_VERSION-r$PKG_RELEASE.$ext"
             if [ -f "$f" ]; then echo "[OK] $f"; else echo "::error::missing $f"; missing=1; fi
             i18n_count=$(ls artifacts/${I18N_GLOB}*.$ext 2>/dev/null | wc -l || true)
-            if [ "$i18n_count" -lt 1 ]; then
-              echo "::error::missing luci-i18n-giwifi-*.$ext"
+            if [ "$i18n_count" -ne 1 ]; then
+              echo "::error::expected exactly one luci-i18n-giwifi-portal-zh-cn-*.$ext, found $i18n_count"
               missing=1
             fi
           done

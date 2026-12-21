@@ -40,9 +40,14 @@ restore_hash_policy() {
     local orig
     orig=$(cat "$HASH_POLICY_ORIG_FILE" 2>/dev/null | tr -dc '0-9')
     case "$orig" in
-        0|1) printf '%s\n' "$orig" > /proc/sys/net/ipv4/fib_multipath_hash_policy 2>/dev/null || true ;;
+        0|1|2|3)
+            # 仅回写成功才删除备份；Linux 允许 0..3，原值 2/3 同样必须恢复。
+            if printf '%s\n' "$orig" > /proc/sys/net/ipv4/fib_multipath_hash_policy 2>/dev/null; then
+                rm -f "$HASH_POLICY_ORIG_FILE"
+            fi
+            ;;
+        *) rm -f "$HASH_POLICY_ORIG_FILE" ;;
     esac
-    rm -f "$HASH_POLICY_ORIG_FILE"
 }
 
 enable_hash_policy() {
@@ -55,11 +60,22 @@ enable_hash_policy() {
 
 restore_original_defaults() {
     [ -f "$ORIGINAL_DEFAULTS_FILE" ] || return 0
-    local line
+    local line dev state
     while IFS= read -r line || [ -n "$line" ]; do
         [ -n "$line" ] || continue
-        # 保存的是安装前的主表默认路由快照，逐条按原属性重建。
-        ip -4 route replace $line 2>/dev/null || true
+        dev=$(printf '%s\n' "$line" | awk '{ for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i+1); exit } }')
+        [ -n "$dev" ] && [ -e "/sys/class/net/$dev" ] || continue
+        state=$(cat "/sys/class/net/$dev/operstate" 2>/dev/null || true)
+        case "$state" in
+            down|lowerlayerdown|notpresent|dormant) continue ;;
+        esac
+        ip -4 -o addr show dev "$dev" scope global 2>/dev/null | grep -q . || continue
+        # 当前 netifd/其它组件已为同一设备安装默认路由时以现行路由为准，不回放旧网关。
+        if ip -4 route show default table main 2>/dev/null | awk -v d="$dev" '{ for (i = 1; i <= NF; i++) if ($i == "dev" && $(i+1) == d) found=1 } END { exit !found }'; then
+            continue
+        fi
+        # 只补回缺失的快照项；add 即使冲突也不会覆盖现行路由。
+        ip -4 route add $line 2>/dev/null || true
     done < "$ORIGINAL_DEFAULTS_FILE"
     rm -f "$ORIGINAL_DEFAULTS_FILE"
 }
@@ -68,11 +84,22 @@ save_original_defaults() {
     [ -f "$ORIGINAL_DEFAULTS_FILE" ] && return 0
     # 若已存在本插件的标记路由却没有快照，说明来自旧的覆盖式版本，不能把自身当原始路由保存。
     owns_ecmp_route && return 1
-    local tmp="$ORIGINAL_DEFAULTS_FILE.tmp"
-    if ! ip -4 route show default table main > "$tmp" 2>/dev/null; then
-        rm -f "$tmp"
+    local raw="$ORIGINAL_DEFAULTS_FILE.raw" tmp="$ORIGINAL_DEFAULTS_FILE.tmp"
+    if ! ip -4 route show default table main > "$raw" 2>/dev/null; then
+        rm -f "$raw"
         return 1
     fi
+    # 本插件用 metric 0 的 proto 199 多路径路由替换主表默认路由，只会挤掉同 metric
+    # 的原始项；metric 非 0 的原路由仍留在内核中，不应写入快照、日后被旧值回放。
+    awk '{
+        metric = ""
+        for (i = 1; i <= NF; i++) if ($i == "metric") metric = $(i+1)
+        if (metric == "" || metric == "0") print
+    }' "$raw" > "$tmp" || {
+        rm -f "$raw" "$tmp"
+        return 1
+    }
+    rm -f "$raw"
     mv "$tmp" "$ORIGINAL_DEFAULTS_FILE"
 }
 

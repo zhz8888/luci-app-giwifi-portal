@@ -21,6 +21,8 @@ uci show giwifi-portal
 
 ## 2. 安装问题
 
+全新安装后 `giwifi-portal` 服务包装脚本已经启用并注册了配置变更触发器，但默认 `main.enabled=0`，因此不会运行守护实例；首次在 LuCI 打开“启用守护”并点击“保存并应用”后实例会自动启动，无需手工执行 `enable`。
+
 ### 提示架构不支持或找不到预编译包
 
 - OpenWrt 24.10.x 使用 `opkg`，可运行 `opkg print-architecture` 或 `cat /etc/openwrt_release`（查看 `DISTRIB_ARCH`）确认 `ARCH_PACKAGES`；OpenWrt 25.12.x 使用 `apk`，可运行 `apk --print-arch` 或 `cat /etc/apk/arch`；当前预编译矩阵仅包含 `x86_64`、`aarch64_generic`、`arm_cortex-a7_neon-vfpv4`、`mipsel_24kc`、`mips64el_mips64r2`；

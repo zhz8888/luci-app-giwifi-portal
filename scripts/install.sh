@@ -35,6 +35,12 @@ DEFAULT_BASE="https://raw.githubusercontent.com/$REPO/$REF/artifacts"
 BASE="${GIWIFI_BASE:-$DEFAULT_BASE}"
 BASE="${BASE%/}"
 
+# 清单与安装包来自同一根地址；仅接受 HTTPS，防止自定义 http 镜像被中间人同时替换。
+case "$BASE" in
+    https://?*) ;;
+    *) fail "GIWIFI_BASE 必须是可信的 HTTPS 根地址: $BASE" ;;
+esac
+
 if [ "$(id -u)" != "0" ]; then
     fail "请用 root 运行。"
 fi
