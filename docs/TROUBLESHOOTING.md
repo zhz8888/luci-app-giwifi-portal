@@ -61,7 +61,7 @@ uci show giwifi-portal
 1. **是否只绑定了一个有效 WAN**：ECMP 需要至少两个已启用账号分别绑定不同的有效接口，且接口处于 up、拥有全局 IPv4 与可用网关；
 2. **mwan3 是否仍在运行**：mwan3 与本插件原生 ECMP 不兼容。检测到 mwan3 进程时 `giwifi-policy` 会清理本插件路由并跳过配置，需停用 mwan3；
 3. **`ip-full` 是否已安装**：BusyBox 的 `ip` 不支持 multipath，`ip route show default` 不会出现带 `nexthop` 的多路径路由；
-4. **L4 哈希策略是否生效**：`sysctl net.ipv4.fib_multipath_hash_policy` 应为 `1`（来自 `/etc/sysctl.d/99-giwifi-ecmp.conf`）；为 `0` 时同一客户端到同一服务器的多条连接会按 L3 哈希到同一 WAN；
+4. **L4 哈希策略是否生效**：插件成功安装自有 ECMP 路由后，`sysctl net.ipv4.fib_multipath_hash_policy` 应为 `1`（由 `giwifi-policy` 动态设置并在 cleanup 时恢复原值）；为 `0` 时同一客户端到同一服务器的多条连接会按 L3 哈希到同一 WAN；
 5. **账号健康状态**：网关 ARP 标记为 `FAILED`/`INCOMPLETE` 或接口未就绪的账号会被策略脚本暂时排除；认证恢复、DHCP/ARP 恢复后再次保存应用或等待策略自动重建；
 6. **单连接不叠加是正常现象**：ECMP 按流/连接哈希，单条 TCP 连接只走一个 nexthop；需要多个并发连接才能分摊到多条 WAN。
 

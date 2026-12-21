@@ -224,7 +224,7 @@ config account 'campus'
 1. 至少两个账号分别绑定不同的 WAN 网络设备，并确保各接口已取得全局 IPv4 地址与可用网关；
 2. 保持 `main.ecmp_enabled=1`；权重通过账号 `weight` 调整（1～100，默认 1）；
 3. **停用 mwan3**：策略路由/fwmark 与原生 ECMP 冲突；检测到 mwan3 进程时本插件会跳过 ECMP；
-4. 确保已安装 `ip-full` 且 `/etc/sysctl.d/99-giwifi-ecmp.conf` 已生效（`net.ipv4.fib_multipath_hash_policy=1`）；
+4. 确保已安装 `ip-full`；`giwifi-policy` 在自有 ECMP 路由生效期间会自动设置 `net.ipv4.fib_multipath_hash_policy=1`，cleanup 或降到单 WAN 时恢复原值；
 5. 保存并应用后由 hotplug/init/policy 脚本自动重建路由。
 
 说明：

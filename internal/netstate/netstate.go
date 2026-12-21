@@ -130,16 +130,29 @@ func (n *NetState) RouteDev(ctx context.Context, host, iface string) (string, bo
 	return parseField(string(out), "dev"), true
 }
 
-// IfaceGateway 返回接口当前默认网关；接口名非法、命令失败或没有网关返回空串。
-func (n *NetState) IfaceGateway(ctx context.Context, iface string) string {
+// ifaceDefaultRoute 返回接口默认路由的 via 地址及是否存在默认路由。
+// 点对点接口（PPPoE/WireGuard 等）的默认路由为 "default dev X"，exists=true 且网关为空。
+func (n *NetState) ifaceDefaultRoute(ctx context.Context, iface string) (gateway string, exists bool) {
 	if n == nil || !ValidIfaceName(iface) {
-		return ""
+		return "", false
 	}
 	out, err := n.runner(ctx, routeTimeout, "ip", "-4", "route", "show", "default", "dev", iface)
 	if err != nil {
-		return ""
+		return "", false
 	}
-	return parseField(string(out), "via")
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && fields[0] == "default" {
+			return parseField(line, "via"), true
+		}
+	}
+	return "", false
+}
+
+// IfaceGateway 返回接口当前默认网关；接口名非法、命令失败、没有网关或点对点默认路由返回空串。
+func (n *NetState) IfaceGateway(ctx context.Context, iface string) string {
+	gateway, _ := n.ifaceDefaultRoute(ctx, iface)
+	return gateway
 }
 
 // NeighborState 返回指定接口上网关邻居项的状态（INCOMPLETE/FAILED/PERMANENT/
@@ -199,9 +212,13 @@ func (n *NetState) IfaceReady(ctx context.Context, iface, portalURL string) (boo
 			return false, fmt.Sprintf("到 Portal %s 的路由出口是 %s，不是绑定接口 %s", host, dev, iface)
 		}
 	}
-	gateway := n.IfaceGateway(ctx, iface)
-	if gateway == "" {
+	gateway, hasDefault := n.ifaceDefaultRoute(ctx, iface)
+	if !hasDefault {
 		return false, fmt.Sprintf("接口 %s 没有默认网关", iface)
+	}
+	if gateway == "" {
+		// PPPoE/WireGuard 等点对点默认路由没有 via，也没有可校验的链路层邻居。
+		return true, ""
 	}
 	// 不对网关做常规 ICMP 探测：校园网关常屏蔽 echo 却正常转发数据。
 	// 只有邻居项处于 INCOMPLETE/FAILED 时才发一次短探测刷新 ARP。

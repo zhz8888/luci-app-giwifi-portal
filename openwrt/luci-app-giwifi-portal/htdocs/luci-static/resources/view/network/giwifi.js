@@ -36,6 +36,12 @@ const callServiceList = rpc.declare({
 	expect: { '': {} }
 });
 
+/* 读取 netifd 运行时状态，补充 PPPoE/WireGuard 等动态 l3_device。 */
+const callNetworkInterfaceDump = rpc.declare({
+	object: 'network.interface',
+	method: 'dump'
+});
+
 // serviceRunning 根据 ubus 的 service.list 结果判断守护进程是否有运行实例。
 function serviceRunning(list) {
 	const s = list && list['giwifi-portal'];
@@ -117,7 +123,8 @@ return view.extend({
 			exec('/usr/bin/giwifi-portal', [ 'log' ]),
 			L.resolveDefault(callServiceList(), {}),
 			/* firewall 配置用于把接口选项限制到 WAN 区域；配置缺失时不得影响页面显示。 */
-			L.resolveDefault(uci.load('firewall'), {})
+			L.resolveDefault(uci.load('firewall'), {}),
+			L.resolveDefault(callNetworkInterfaceDump(), {})
 		]);
 	},
 
@@ -137,9 +144,10 @@ return view.extend({
  * * WAN 区域名不保证叫 "wan"（常见例子是 "wwan"），因此按地址伪装、
  * * 类似 wan 的区域名，或是否属于 "wan"/"wan6" 网络来筛选区域。
  */
-	collectWanDevs: function() {
+	collectWanDevs: function(netifdDump) {
 		const devs = [];
 		const self = this;
+		const runtimeIfaces = netifdDump && Array.isArray(netifdDump.interface) ? netifdDump.interface : [];
 
 		// push 递归展开设备名数组或空白分隔字符串，并按规则去重加入列表。
 		function push(d) {
@@ -164,6 +172,12 @@ return view.extend({
 
 				push(uci.get('network', net, 'device'));
 				push(uci.get('network', net, 'ifname'));
+				runtimeIfaces.forEach(function(it) {
+					if (it && it.interface == net) {
+						push(it.l3_device);
+						push(it.device);
+					}
+				});
 			});
 
 			push(uci.get('firewall', sid(zone), 'device'));
@@ -216,12 +230,13 @@ return view.extend({
 		}
 
 		/* 没有可用的防火墙配置：沿用旧的启发式规则。 */
-		return this.collectNetworkWanDevs();
+		return this.collectNetworkWanDevs(netifdDump);
 	},
 
 	/* 回退方案：从网络配置收集所有非 LAN 接口。 */
-	collectNetworkWanDevs: function() {
+	collectNetworkWanDevs: function(netifdDump) {
 		const devs = [];
+		const runtimeIfaces = netifdDump && Array.isArray(netifdDump.interface) ? netifdDump.interface : [];
 
 		// push 递归展开设备名并过滤回环、网桥与重复项。
 		function push(d) {
@@ -245,6 +260,12 @@ return view.extend({
 
 			push(uci.get('network', name, 'device'));
 			push(uci.get('network', name, 'ifname'));
+			runtimeIfaces.forEach(function(it) {
+				if (it && it.interface == name) {
+					push(it.l3_device);
+					push(it.device);
+				}
+			});
 		});
 
 		return devs;
@@ -290,7 +311,8 @@ return view.extend({
 		const version = data[2],
 		      netdevs = data[3],
 		      logRes = data[4] || {},
-		      svcList = data[5] || {};
+		      svcList = data[5] || {},
+		      netifdDump = data[7] || {};
 
 		const running = serviceRunning(svcList),
 		      mainEnabled = isTruthy(uci.get('giwifi-portal', 'main', 'enabled'), false),
@@ -446,7 +468,7 @@ return view.extend({
 			]);
 		};
 
-		let wanDevs = this.collectWanDevs();
+		let wanDevs = this.collectWanDevs(netifdDump);
 
 		if (!wanDevs.length)
 			wanDevs = netdevs.filter(function(n) {
@@ -455,6 +477,12 @@ return view.extend({
 			});
 
 		const ifaceChoices = wanDevs.slice();
+		/* 已保存值即使当前不在候选（隧道未建立、配置读取失败）也必须保留，避免编辑其它字段时被首项替换。 */
+		accountSections().forEach(function(s) {
+			const cur = uci.get('giwifi-portal', sid(s), 'interface');
+			if (typeof cur === 'string' && cur && ifaceChoices.indexOf(cur) == -1)
+				ifaceChoices.push(cur);
+		});
 
 		o = s3.option(form.ListValue, 'interface', _('Interface'));
 		o.modalonly = true;

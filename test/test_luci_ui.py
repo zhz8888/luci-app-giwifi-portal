@@ -81,6 +81,23 @@ class LuCIPackageTest(unittest.TestCase):
 
     def test_versions_are_consistent(self):
         """验证后端 Makefile、LuCI Makefile 与前端视图版本一致。"""
+    def test_ecmp_policy_ownership_and_nonblocking_safety(self):
+        """验证 ECMP 只管理标记路由、备份恢复原始默认路由且锁不丢事件。"""
+        script = (ROOT / "openwrt" / "files" / "giwifi-policy").read_text(encoding="utf-8")
+        code_lines = [line.strip() for line in script.splitlines() if not line.lstrip().startswith("#")]
+        self.assertNotIn("flock -n", code_lines)
+        self.assertIn("flock 9", code_lines)
+        self.assertIn("ORIGINAL_DEFAULTS_FILE", script)
+        self.assertIn('proto "$ROUTE_PROTO" metric "$ROUTE_METRIC"', script)
+        self.assertIn("restore_original_defaults", script)
+        self.assertIn("restore_hash_policy", script)
+        self.assertNotIn("ip route del default 2>/dev/null", script)
+        sysctl = (ROOT / "openwrt" / "files" / "99-giwifi-ecmp.conf").read_text(encoding="utf-8")
+        active = [line for line in sysctl.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(active, [], "sysctl 模板不得在插件未启用时无条件生效")
+
+    def test_versions_are_consistent(self):
+        """验证后端 Makefile、LuCI Makefile 与前端视图版本一致。"""
         backend = pkg_version(BACKEND_MAKEFILE)
         ui = pkg_version(UI / "Makefile")
         view = re.search(r"const VERSION = '([^']+)'", VIEW.read_text(encoding="utf-8")).group(1)
@@ -369,6 +386,7 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("giwifi-portal", acl["write"]["uci"])
         self.assertIn("list", acl["read"]["ubus"]["file"])
         self.assertIn("list", acl["read"]["ubus"]["service"])
+        self.assertIn("dump", acl["read"]["ubus"]["network.interface"])
         self.assertIn("exec", acl["write"]["file"]["/usr/bin/giwifi-portal"])
         self.assertIn("exec", acl["write"]["ubus"]["file"])
 
@@ -381,6 +399,8 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("this.super('renderRowActions', [ section_id, _('Edit') ])", text)
         for option in ("_version", "_daemon", "_switch", "_status", "_log"):
             self.assertIn("form.DummyValue, '%s'" % option, text)
+        for marker in ("callNetworkInterfaceDump", "it.l3_device", "ifaceChoices.indexOf(cur)"):
+            self.assertIn(marker, text)
 
     def test_dynamic_strings_are_text_nodes(self):
         """验证动态文本通过文本节点渲染，避免 innerHTML 注入。"""
