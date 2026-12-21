@@ -231,7 +231,7 @@ LuCI 包由官方 `luci.mk` 构建，从 `htdocs/`、`root/` 与 `po/` 生成 `l
 
 ### 5.3 产物命名
 
-SDK 原始输出位于 `bin/packages/<ARCH_PACKAGES>/`：24.10.x 输出 `.ipk`（通常采用 `giwifi-portal_1.0.0-r1_<ARCH>.ipk` 原生命名），25.12.x 输出 `.apk`。发布前将两代 SDK 的产物按下列统一规范命名并收集到仓库根 `artifacts/`（脚本与发布工作流按该规范读取）：
+SDK 原始输出位于 `bin/packages/<ARCH_PACKAGES>/`：24.10.x 输出 `.ipk`（原生采用下划线命名，如 `giwifi-portal_1.0.0-r1_<ARCH>.ipk`、`luci-i18n-giwifi-portal-zh-cn_<PO版本>_all.ipk`），25.12.x 输出 `.apk`。`.github/scripts/test_openwrt_packages.py` 校验后会自动归一化为下列统一发布名并原子导出到 `dist/openwrt-packages/<SDK版本>/`，发布前再把两代产物收集到仓库根 `artifacts/`（脚本与发布工作流按该规范读取）：
 
 - 后端（每版本、每架构一个）：
   - OpenWrt 25.12.x（apk）：`artifacts/giwifi-portal-1.0.0-r1-<ARCH_PACKAGES>.apk`
@@ -239,10 +239,10 @@ SDK 原始输出位于 `bin/packages/<ARCH_PACKAGES>/`：24.10.x 输出 `.ipk`�
 - LuCI 界面（两代格式各一个）：
   - `artifacts/luci-app-giwifi-portal-1.0.0-r1.apk`（25.12）
   - `artifacts/luci-app-giwifi-portal-1.0.0-r1.ipk`（24.10；SDK 原生名通常为 `luci-app-giwifi-portal_1.0.0-r1_all.ipk`）
-- 中文翻译（两代格式各至少一个）：`artifacts/luci-i18n-giwifi-*.apk` 与 `artifacts/luci-i18n-giwifi-*.ipk`（以对应 SDK 实际生成的版本/文件名为准；在线安装脚本默认按 `luci-i18n-giwifi-zh-cn-<I18N_VERSION>.<ext>` 查找，可用 `GIWIFI_I18N_VERSION` 覆盖）；
+- 中文翻译（两代格式各至少一个）：`artifacts/luci-i18n-giwifi-portal-zh-cn-<PO版本>.apk` 与 `artifacts/luci-i18n-giwifi-portal-zh-cn-<PO版本>.ipk`（例如 `0.261220.61591`；在线安装脚本从 `SHA256SUMS` 中唯一匹配项读取实际版本，可用 `GIWIFI_I18N_VERSION` 显式覆盖）；
 - 源码包（共用）：`artifacts/luci-app-giwifi-portal-1.0.0.zip`。
 
-说明：部分统一文件名使用连字符，而 24.10 SDK 原生 `.ipk` 使用下划线（如 `giwifi-portal_1.0.0-r1_<ARCH>.ipk`）；发布前请将它们重命名为上述统一规范，在线安装脚本按该规范读取。支持的 `<ARCH_PACKAGES>` 见 [CONFIGURATION.md](CONFIGURATION.md#支持架构)。不要生成 `giwifi-portal-*-all.apk` 或 `giwifi-portal-*-all.ipk`：1.0.0 后端是架构相关 ELF，不存在 `all`/`noarch` 后端包。
+说明：CI/SDK 导出脚本统一处理命名差异，不再依赖人工改名：后端 APK 的原生文件不含架构后缀，导出时加入 `-<ARCH>` 以支持多架构发布；24.10 原生下划线名归一化为连字符发布名；i18n 保留 feed 的实际 PO 版本。在线安装器强制从可信源的 `SHA256SUMS` 获取这组归一化文件名并逐包核对，缺项即中止。支持的 `<ARCH_PACKAGES>` 见 [CONFIGURATION.md](CONFIGURATION.md#支持架构)。不要生成 `giwifi-portal-*-all.apk` 或 `giwifi-portal-*-all.ipk`：1.0.0 后端是架构相关 ELF，不存在 `all`/`noarch` 后端包。
 
 ### 5.4 软件包签名
 

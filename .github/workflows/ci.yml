@@ -80,7 +80,8 @@ jobs:
           python3 test/test_luci_ui.py
           GIWIFI_PORTAL_BIN="$PWD/dist/giwifi-portal" python3 test/test_openwrt_auth.py
           python3 test/test_openwrt_signing.py
-          python3 -m py_compile .github/scripts/generate_release_notes.py .github/scripts/test_openwrt_packages.py scripts/sign_openwrt.py test/test_luci_ui.py test/test_openwrt_auth.py test/test_openwrt_signing.py test/test_repository_quality.py
+          python3 test/test_release_packaging.py
+          python3 -m py_compile .github/scripts/generate_release_notes.py .github/scripts/test_openwrt_packages.py scripts/sign_openwrt.py test/test_luci_ui.py test/test_openwrt_auth.py test/test_openwrt_signing.py test/test_release_packaging.py test/test_repository_quality.py
 
   quality:
     name: Repository quality checks

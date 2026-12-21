@@ -1,44 +1,54 @@
 #!/bin/sh
-# GiWiFi OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk）在线一键安装脚本。
+# GiWiFi OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk）在线安装脚本。
 #
 # 后端自 1.0.0 起是静态 Go 二进制，因此 giwifi-portal 软件包按架构区分：
-# 本脚本自动识别包管理器与设备架构，并从仓库产物目录选择对应格式和架构的
+# 本脚本自动识别包管理器与设备架构，从仓库产物目录选择对应格式和架构的
 # giwifi-portal-<版本>-r<发布号>-<架构>.<apk|ipk>，同时安装 LuCI 与中文翻译包。
 #
-# 用法（可直连 GitHub，或使用 GitHub 加速前缀 https://gh-proxy.com/）：
+# 用法（只从官方 GitHub 仓库或管理员显式指定的可信 HTTPS 源下载）：
 #   wget -qO- https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh | sh
-#   wget -qO- 'https://gh-proxy.com/https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh' | sh
+#
+# 安全约束：
+#   - 不自动回退第三方加速镜像；GIWIFI_BASE 仅用于管理员显式指定可信镜像根；
+#   - 必须先取得 SHA256SUMS，且三个包的清单条目和 sha256sum 工具缺一不可；
+#   - 下载目录通过 mktemp -d 创建为当前 root 私有目录，只安装明确列出的三个文件。
 #
 # 可选覆盖项：
 #   GIWIFI_REF=v1.0.0   指定使用哪个 Git 分支/标签的 artifacts/ 产物目录
-#   GIWIFI_BASE=...     指定包含 apk/ipk 文件的镜像前缀
+#   GIWIFI_BASE=...     显式指定可信的 HTTPS 镜像前缀（不再自动回退第三方）
 #   GIWIFI_ARCH=...     强制指定 OpenWrt ARCH_PACKAGES 值（跳过自动识别）
-#   GIWIFI_I18N_VERSION=... 覆盖中文翻译包版本（默认使用脚本内置版本）
+#   GIWIFI_I18N_VERSION=... 覆盖翻译包版本（默认从 SHA256SUMS 读取实际版本）
 set -eu
-
-REPO="${GIWIFI_REPO:-zhz8888/luci-app-giwifi-portal}"
-REF="${GIWIFI_REF:-main}"
-VERSION="${GIWIFI_VERSION:-1.0.0}"
-RELEASE="${GIWIFI_RELEASE:-1}"
-I18N_VERSION="${GIWIFI_I18N_VERSION:-0.261102.19468}"
-DEFAULT_BASE="https://raw.githubusercontent.com/$REPO/$REF/artifacts"
-MIRROR_BASES="https://gh-proxy.com/https://raw.githubusercontent.com/$REPO/$REF/artifacts"
-if [ -n "${GIWIFI_BASE:-}" ]; then
-    BASES="$GIWIFI_BASE"
-else
-    BASES="$DEFAULT_BASE $MIRROR_BASES"
-fi
-
-TMP="${TMPDIR:-/tmp}/giwifi-install.$$"
-cleanup() {
-    rm -rf "$TMP"
-}
-trap cleanup EXIT INT TERM
 
 fail() {
     echo "[ERROR] $*" >&2
     exit 1
 }
+
+REPO="${GIWIFI_REPO:-zhz8888/luci-app-giwifi-portal}"
+REF="${GIWIFI_REF:-main}"
+VERSION="${GIWIFI_VERSION:-1.0.0}"
+RELEASE="${GIWIFI_RELEASE:-1}"
+I18N_VERSION="${GIWIFI_I18N_VERSION:-}"
+I18N_PREFIX="luci-i18n-giwifi-portal-zh-cn-"
+DEFAULT_BASE="https://raw.githubusercontent.com/$REPO/$REF/artifacts"
+BASE="${GIWIFI_BASE:-$DEFAULT_BASE}"
+BASE="${BASE%/}"
+
+if [ "$(id -u)" != "0" ]; then
+    fail "请用 root 运行。"
+fi
+
+command -v mktemp >/dev/null 2>&1 || fail "缺少 mktemp，无法安全创建安装临时目录。"
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/giwifi-install.XXXXXX") || fail "无法创建私有临时目录。"
+if [ ! -d "$TMP" ] || [ -L "$TMP" ]; then
+    fail "安装临时目录不是受控的普通目录。"
+fi
+chmod 700 "$TMP" || fail "无法设置安装临时目录权限。"
+cleanup() {
+    rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
 
 arch_table() {
     cat >&2 <<'TABLE'
@@ -48,12 +58,13 @@ arch_table() {
   arm_cortex-a7_neon-vfpv4  -> GOARCH=arm   GOARM=7
   mipsel_24kc               -> GOARCH=mipsle GOMIPS=softfloat
   mips64el_mips64r2         -> GOARCH=mips64le GOMIPS64=hardfloat
-不在上表中的架构没有预编译包（.apk/.ipk）；可在该架构的 OpenWrt SDK 中
-可在该架构与版本（24.10.x/25.12.x）的 OpenWrt SDK 中打包，或使用 scripts/build.sh / scripts/build.ps1 交叉编译后，按 docs/CONFIGURATION.md 手动部署。
+不在上表中的架构没有预编译包（.apk/.ipk）；可在该架构与版本（24.10.x/25.12.x）
+的 OpenWrt SDK 中打包，或使用 scripts/build.sh / scripts/build.ps1 交叉编译后，
+按 docs/CONFIGURATION.md 手动部署。
 TABLE
 }
 
-# 把设备报告的架构名归一化到 OpenWrt ARCH_PACKAGES
+# 把设备报告的架构名归一化到 OpenWrt ARCH_PACKAGES。
 arch_normalize() {
     case "$1" in
         x86_64|amd64|x86-64|x64) echo x86_64 ;;
@@ -98,7 +109,17 @@ detect_arch() {
     echo "$arch"
 }
 
-[ "$(id -u)" = "0" ] || fail "请用 root 运行。"
+validate_token() {
+    name="$1"
+    value="$2"
+    if [ -z "$value" ]; then
+        fail "$name 不能为空。"
+    fi
+    case "$value" in
+        *[!A-Za-z0-9._+~-]*) fail "$name 含非法字符: $value" ;;
+    esac
+}
+
 if command -v apk >/dev/null 2>&1; then
     PKG_MGR="apk"
     PKG_EXT="apk"
@@ -115,13 +136,9 @@ if [ -n "${GIWIFI_ARCH:-}" ]; then
 else
     ARCH=$(detect_arch)
 fi
+validate_token GIWIFI_VERSION "$VERSION"
+validate_token GIWIFI_RELEASE "$RELEASE"
 echo "== 设备架构: $ARCH（包管理器: $PKG_MGR，格式: .$PKG_EXT） =="
-
-PACKAGES="
-giwifi-portal-$VERSION-r$RELEASE-$ARCH.$PKG_EXT
-luci-app-giwifi-portal-$VERSION-r$RELEASE.$PKG_EXT
-luci-i18n-giwifi-zh-cn-$I18N_VERSION.$PKG_EXT
-"
 
 fetch() {
     if command -v wget >/dev/null 2>&1; then
@@ -133,52 +150,68 @@ fetch() {
     fi
 }
 
-mkdir -p "$TMP"
+command -v sha256sum >/dev/null 2>&1 || fail "缺少 sha256sum，拒绝在无法校验完整性的情况下安装。"
+SUMS_FILE="$TMP/SHA256SUMS"
+echo "== 从 $BASE 获取 SHA256SUMS =="
+if ! fetch "$BASE/SHA256SUMS" "$SUMS_FILE"; then
+    fail "无法下载 SHA256SUMS，拒绝在未校验的情况下安装。"
+fi
+[ -s "$SUMS_FILE" ] || fail "SHA256SUMS 为空或无效。"
 
-echo "== 从 GitHub 下载 GiWiFi 安装包 ($REF) =="
+if [ -z "$I18N_VERSION" ]; then
+    i18n_names=$(awk -v prefix="$I18N_PREFIX" -v suffix=".$PKG_EXT" '
+        NF >= 2 {
+            n = $2
+            sub(/^\*/, "", n)
+            if (length(n) > length(prefix) + length(suffix) &&
+                substr(n, 1, length(prefix)) == prefix &&
+                substr(n, length(n) - length(suffix) + 1) == suffix)
+                print n
+        }' "$SUMS_FILE")
+    i18n_count=$(printf '%s\n' "$i18n_names" | awk 'NF { n++ } END { print n + 0 }')
+    [ "$i18n_count" = "1" ] || fail "SHA256SUMS 中应恰有一个 ${I18N_PREFIX}*.${PKG_EXT} 翻译包，实际 $i18n_count 个。"
+    I18N_VERSION=${i18n_names#"$I18N_PREFIX"}
+    I18N_VERSION=${I18N_VERSION%".$PKG_EXT"}
+fi
+validate_token GIWIFI_I18N_VERSION "$I18N_VERSION"
+
+BACKEND_PACKAGE="giwifi-portal-$VERSION-r$RELEASE-$ARCH.$PKG_EXT"
+LUCI_PACKAGE="luci-app-giwifi-portal-$VERSION-r$RELEASE.$PKG_EXT"
+I18N_PACKAGE="${I18N_PREFIX}${I18N_VERSION}.$PKG_EXT"
+PACKAGES="$BACKEND_PACKAGE
+$LUCI_PACKAGE
+$I18N_PACKAGE"
+
+manifest_hash() {
+    awk -v n="$1" '$2 == n || $2 == "*" n { print tolower($1); exit }' "$SUMS_FILE"
+}
+
+verify_package() {
+    pkg="$1"
+    [ -f "$TMP/$pkg" ] && [ ! -L "$TMP/$pkg" ] || fail "下载结果不是普通文件: $pkg"
+    want=$(manifest_hash "$pkg")
+    case "$want" in
+        ""|*[!0-9a-f]*) fail "SHA256SUMS 缺少或包含非法校验值: $pkg" ;;
+    esac
+    [ "${#want}" -eq 64 ] || fail "SHA256SUMS 校验值长度错误: $pkg"
+    got=$(sha256sum "$TMP/$pkg" | awk '{ print tolower($1) }')
+    [ "$want" = "$got" ] || fail "校验失败: $pkg（期望 $want，实际 $got）"
+    echo "  [OK] $pkg"
+}
+
+echo "== 从 $BASE 下载并强制校验安装包（$REF） =="
 for pkg in $PACKAGES; do
     echo "  -> $pkg"
-    ok=0
-    for base in $BASES; do
-        if fetch "$base/$pkg" "$TMP/$pkg"; then
-            ok=1
-            break
-        fi
-        echo "     下载失败，尝试下一个镜像..."
-    done
-    [ "$ok" = "1" ] || fail "所有下载源均失败: $pkg（架构 $ARCH，包格式 .$PKG_EXT；若该版本未发布此格式/架构，请见 README 的架构表）"
+    fetch "$BASE/$pkg" "$TMP/$pkg" || fail "下载失败: $pkg（架构 $ARCH，包格式 .$PKG_EXT；请确认发布清单包含该变体）"
+    verify_package "$pkg"
 done
 
-# 可选校验：仓库同时发布 SHA256SUMS 时逐项核对；
-# 未发布校验文件或校验工具缺失时跳过，不阻断正常安装流程。
-sums_ok=0
-for base in $BASES; do
-    if fetch "$base/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
-        sums_ok=1
-        break
-    fi
-done
-if [ "$sums_ok" = "1" ] && command -v sha256sum >/dev/null 2>&1; then
-    echo "== 校验 SHA256SUMS =="
-    for pkg in $PACKAGES; do
-        want=$(awk -v n="$pkg" '$2 == n || $2 == "*" n { print $1; exit }' \
-            "$TMP/SHA256SUMS" 2>/dev/null) || true
-        [ -n "$want" ] || continue
-        got=$(sha256sum "$TMP/$pkg" | awk '{print $1}')
-        if [ "$want" != "$got" ]; then
-            fail "校验失败: $pkg（期望 $want，实际 $got）"
-        fi
-        echo "  [OK] $pkg"
-    done
-else
-    echo "== 跳过 SHA256SUMS 校验（未发布校验文件或无 sha256sum 工具）=="
-fi
-
-echo "== 安装（$PKG_MGR）=="
+echo "== 安装（$PKG_MGR，仅安装已校验的三个明确文件） =="
+set -- "$TMP/$BACKEND_PACKAGE" "$TMP/$LUCI_PACKAGE" "$TMP/$I18N_PACKAGE"
 if [ "$PKG_MGR" = "apk" ]; then
-    apk add --allow-untrusted "$TMP"/*.apk
+    apk add --allow-untrusted "$@"
 else
-    opkg install "$TMP"/*.ipk
+    opkg install "$@"
 fi
 
 rm -f /tmp/luci-indexcache*

@@ -37,9 +37,9 @@ uci show giwifi-portal
 
 出现类似 `SSL error: error:00000005:lib(0)::reason(5)` 时，通常是当前网络的 HTTPS 证书检查或对 `raw.githubusercontent.com` 的访问被阻断，而不是插件本身故障：
 
-- 改用 GitHub Release 中对应格式（25.12 用 `.apk`，24.10 用 `.ipk`）的安装包手动安装；
-- 或使用 GitHub 加速前缀 `https://gh-proxy.com/`（也可通过 `GIWIFI_BASE` 指定加速后的安装包前缀）；脚本内置 `https://gh-proxy.com/` 回退（第三方加速服务的可用性与安全性请自行确认）；
-- 确认 `GIWIFI_REF` 指向的分支/标签的 `artifacts/` 中确实存在对应版本、架构与格式的 `.apk`/`.ipk` 以及 `SHA256SUMS`（若不存在，请从源码构建）。
+- 改用 GitHub Release 中对应格式（25.12 用 `.apk`，24.10 用 `.ipk`）的安装包手动安装，并按 Release 附带的 `SHA256SUMS` 校验；
+- 安装器不再自动回退第三方加速镜像，避免 root 安装经不可信代理下载的包。若内网已有管理员确认可信的 HTTPS 镜像，可在取得可信脚本后显式设置 `GIWIFI_BASE`；脚本仍要求 `SHA256SUMS` 完整覆盖三个包并全部校验通过；
+- 确认 `GIWIFI_REF` 指向的分支/标签的 `artifacts/` 中确实存在对应版本、架构与格式的 `.apk`/`.ipk` 以及 `SHA256SUMS`；清单缺失、缺条目或缺少 `sha256sum` 都会按设计中止安装（若产物不存在，请从源码构建）。
 
 ### LuCI 菜单没有出现
 

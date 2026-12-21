@@ -125,6 +125,16 @@ class SigningUnitTest(unittest.TestCase):
         self.assertEqual(first[4:8], b"\x00\x00\x00\x00")
         self.assertEqual(gzip.decompress(first), sample)
 
+    def test_indexable_filter_matches_index_and_export(self):
+        """签名导出与验证必须复用同一个索引过滤结果，不能复制后又按全量计数失败。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = ["kernel_6.6_all.ipk", "normal_1.0_all.ipk", "libc_1.2_all.ipk", "extra_1.0_all.ipk"]
+            paths = [root / name for name in names]
+            for path in paths:
+                path.write_bytes(b"fixture")
+            self.assertEqual([p.name for p in self.signer.indexable_ipk_paths(paths)], ["normal_1.0_all.ipk", "extra_1.0_all.ipk"])
+
     def test_sign_refuses_existing_output_and_empty_input(self):
         """签名不得覆盖已有目录，空输入必须在读取任何私钥前失败。"""
         with tempfile.TemporaryDirectory() as tmp:

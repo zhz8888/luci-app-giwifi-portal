@@ -59,17 +59,13 @@ opkg install \
 
 **方式 B：在线安装脚本**
 
-`scripts/install.sh` 会自动识别包管理器（24.10 使用 `opkg`/`.ipk`，25.12 使用 `apk`/`.apk`）与设备架构，并从 GitHub 原始内容地址的 `artifacts/` 目录（直连失败时回退到 `https://gh-proxy.com/` 加速链接）下载对应安装包。**使用前请确认目标分支或标签下已有对应版本、架构与包格式的 `artifacts/` 产物**：
+`scripts/install.sh` 会自动识别包管理器（24.10 使用 `opkg`/`.ipk`，25.12 使用 `apk`/`.apk`）与设备架构，仅从官方 GitHub 原始内容地址的 `artifacts/` 目录下载对应安装包。脚本先获取 `SHA256SUMS` 并据此发现翻译包的实际版本，三个包必须全部列于清单且逐个校验通过才会安装；清单、校验工具或任一包缺失都会中止。**使用前请确认目标分支或标签下已有对应版本、架构与包格式的 `artifacts/` 产物**：
 
 ```sh
-# 直连 GitHub
 wget -qO- https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh | sh
-
-# 使用 GitHub 加速前缀 https://gh-proxy.com/
-wget -qO- 'https://gh-proxy.com/https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh' | sh
 ```
 
-可选通过 `GIWIFI_REF`（分支/标签）、`GIWIFI_ARCH`（强制架构）、`GIWIFI_BASE`（镜像前缀）覆盖默认行为；脚本在直连失败时会自动回退到 `https://gh-proxy.com/`；若 `artifacts/SHA256SUMS` 存在会进行校验。
+可选通过 `GIWIFI_REF`（分支/标签）、`GIWIFI_ARCH`（强制架构）、`GIWIFI_I18N_VERSION`（翻译包版本）覆盖默认行为。`GIWIFI_BASE` 只用于管理员显式指定**可信的 HTTPS 镜像根地址**，脚本不再自动回退第三方代理，也不会在缺少 `SHA256SUMS`、缺条目或缺少 `sha256sum` 时跳过校验。
 
 **方式 C：手动安装（离线/自编译）**
 
