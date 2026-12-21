@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/config"
+	"github.com/zhz8888/luci-app-giwifi-portal/internal/logfile"
 )
 
 // TestSleepContextHelpers 验证非正时长、取消、超时与正常计时路径。
@@ -119,6 +120,14 @@ func TestNewAppDefaultsAndInjectedDependencies(t *testing.T) {
 		app.RestartCheckPeriod != 30*time.Second || app.ReloginCheckPeriod != 20*time.Second {
 		t.Fatalf("默认周期错误: watchdog=%v policy=%v restart=%v relogin=%v",
 			app.WatchdogInterval, app.PolicyInterval, app.RestartCheckPeriod, app.ReloginCheckPeriod)
+	}
+	customLogger := logfile.New("custom-injected.log")
+	appWithLogger := NewApp(Options{Logger: customLogger})
+	if appWithLogger.Logger != customLogger {
+		t.Fatal("NewApp 应保留 Options.Logger 注入的实例")
+	}
+	if got := accountLabel(config.Account{Username: "13800001111", Interface: "eth0"}); got != "138******** (eth0)" {
+		t.Fatalf("accountLabel 应脱敏账号，得到 %q", got)
 	}
 
 	ctx := context.Background()

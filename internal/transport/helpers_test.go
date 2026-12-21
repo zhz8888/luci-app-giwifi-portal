@@ -107,7 +107,7 @@ func TestValidIfaceNameBoundaries(t *testing.T) {
 			t.Fatalf("validIfaceName(%q) = false，期望 true", name)
 		}
 	}
-	invalid := []string{"", "-eth0", "eth 0", "a/b", "eth0;id", "eth0$", "中文", "a\tb", "a\nb", strings.Repeat("a", 65)}
+	invalid := []string{"", ".", "..", "-eth0", "eth 0", "a/b", "eth0;id", "eth0$", "中文", "a\tb", "a\nb", strings.Repeat("a", 65)}
 	for _, name := range invalid {
 		if validIfaceName(name) {
 			t.Fatalf("validIfaceName(%q) = true，期望 false", name)

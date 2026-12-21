@@ -462,7 +462,7 @@ func defaultInterfaceIPv4(iface string) string {
 // validIfaceName 校验 Linux 接口名安全字符集（与 netstate.ValidIfaceName 一致）。
 // 该规则同时防止路径穿越与命令行选项注入，因此两个包各自保留一份。
 func validIfaceName(iface string) bool {
-	if iface == "" || strings.HasPrefix(iface, "-") || len(iface) > 64 {
+	if iface == "" || iface == "." || iface == ".." || strings.HasPrefix(iface, "-") || len(iface) > 64 {
 		return false
 	}
 	for _, r := range iface {

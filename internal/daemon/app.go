@@ -37,7 +37,7 @@ type NetAPI interface {
 	IfaceIPv4(iface string) string
 	IfaceReady(ctx context.Context, iface, portalURL string) (bool, string)
 	EnsureDefaultRoute(ctx context.Context, iface string) bool
-	RecoverInterface(ctx context.Context, iface string)
+	RecoverInterface(ctx context.Context, iface string) (executed bool, err error)
 	WaitIfaceReady(ctx context.Context, iface, portalURL string, timeout time.Duration) (bool, string)
 	RestartLink(ctx context.Context, iface string) error
 }
@@ -131,6 +131,7 @@ func NewApp(opts Options) *App {
 	a := &App{
 		UCIPath:            ucipath,
 		Out:                out,
+		Logger:             opts.Logger,
 		Net:                opts.Net,
 		Client:             opts.Client,
 		Now:                opts.Now,
@@ -234,12 +235,13 @@ func (a *App) policyApply(ctx context.Context) {
 	}
 }
 
-// accountLabel 返回状态输出标签：用户名（附绑定接口），不暴露匿名段名。
+// accountLabel 返回脱敏后的账号标签（附绑定接口），不暴露完整手机号/用户名与匿名段名。
 func accountLabel(acc config.Account) string {
 	label := acc.Username
 	if label == "" {
 		label = acc.Name
 	}
+	label = logfile.MaskAccount(label)
 	if acc.Interface != "" {
 		label += " (" + acc.Interface + ")"
 	}

@@ -29,11 +29,14 @@ type fakeRunner struct {
 }
 
 // run 实现 Runner。
-func (f *fakeRunner) run(_ context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
+func (f *fakeRunner) run(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, call{name: name, args: append([]string(nil), args...), timeout: timeout})
 	h := f.h
 	f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if h == nil {
 		return nil, nil
 	}
@@ -88,7 +91,7 @@ func TestValidIfaceName(t *testing.T) {
 			t.Fatalf("%q 应合法", name)
 		}
 	}
-	invalid := []string{"", "-eth0", "eth0;rm", "../etc", "eth 0", "a/b", "$(id)", strings.Repeat("a", 65)}
+	invalid := []string{"", ".", "..", "-eth0", "eth0;rm", "../etc", "eth 0", "a/b", "$(id)", strings.Repeat("a", 65)}
 	for _, name := range invalid {
 		if ValidIfaceName(name) {
 			t.Fatalf("%q 应非法", name)
@@ -636,7 +639,10 @@ func TestRecoverInterfaceMutualExclusion(t *testing.T) {
 	<-entered
 	before := len(r.snapshot())
 	start := time.Now()
-	n.RecoverInterface(context.Background(), "mwan2")
+	executed, err := n.RecoverInterface(context.Background(), "mwan2")
+	if executed || err != nil {
+		t.Fatalf("并发恢复应返回 executed=false,nil，得到 %v,%v", executed, err)
+	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("并发恢复未立即返回: %v", elapsed)
 	}
@@ -907,5 +913,79 @@ func TestLimitedWriter(t *testing.T) {
 	}
 	if buf.String() != "abcd" {
 		t.Fatalf("超限后缓冲被改写: %q", buf.String())
+	}
+}
+
+// TestRestartLinkRestoresUpAfterContextCancel 验证 down 成功后 ctx 取消仍会用独立上下文拉起接口。
+func TestRestartLinkRestoresUpAfterContextCancel(t *testing.T) {
+	n, r, _ := newFakeNetState(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	firstSleep := true
+	n.sleep = func(context.Context, time.Duration) {
+		if firstSleep {
+			firstSleep = false
+			cancel()
+		}
+	}
+	if err := n.RestartLink(ctx, "mwan2"); err != nil {
+		t.Fatalf("取消后仍应恢复 up: %v", err)
+	}
+	got := make([]string, 0, len(r.snapshot()))
+	for _, c := range r.snapshot() {
+		got = append(got, argsOf(c))
+	}
+	if strings.Join(got, " | ") != "ip link set mwan2 down | ip link set mwan2 up" {
+		t.Fatalf("argv = %v", got)
+	}
+}
+
+// TestRestartLinkRetriesFailedUp 验证首次 up 失败会有限重试而不是把接口留在 down。
+func TestRestartLinkRetriesFailedUp(t *testing.T) {
+	upAttempts := 0
+	n, r, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		if name == "ip" && len(args) >= 4 && args[len(args)-1] == "up" {
+			upAttempts++
+			if upAttempts == 1 {
+				return nil, errors.New("transient up failure")
+			}
+		}
+		return nil, nil
+	})
+	n.sleep = func(context.Context, time.Duration) {}
+	if err := n.RestartLink(context.Background(), "mwan2"); err != nil {
+		t.Fatalf("第二次 up 应成功: %v", err)
+	}
+	if upAttempts != 2 || len(r.snapshot()) != 3 {
+		t.Fatalf("upAttempts=%d calls=%v", upAttempts, r.snapshot())
+	}
+}
+
+// TestRecoverInterfaceRestoresUpAfterContextCancel 验证 netifd 分支取消后仍恢复 ifup。
+func TestRecoverInterfaceRestoresUpAfterContextCancel(t *testing.T) {
+	dump := `{"interface":[{"interface":"wan2","device":"mwan2","l3_device":"mwan2"}]}`
+	n, r, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		if name == "ubus" {
+			return []byte(dump), nil
+		}
+		return nil, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	firstSleep := true
+	n.sleep = func(context.Context, time.Duration) {
+		if firstSleep {
+			firstSleep = false
+			cancel()
+		}
+	}
+	executed, err := n.RecoverInterface(ctx, "mwan2")
+	if !executed || err != nil {
+		t.Fatalf("executed=%v err=%v", executed, err)
+	}
+	got := make([]string, 0, len(r.snapshot()))
+	for _, c := range r.snapshot() {
+		got = append(got, argsOf(c))
+	}
+	if !strings.Contains(strings.Join(got, " | "), "ifup wan2") {
+		t.Fatalf("取消后未执行 ifup: %v", got)
 	}
 }

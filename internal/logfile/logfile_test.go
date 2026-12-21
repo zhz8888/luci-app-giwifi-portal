@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -227,9 +228,42 @@ func TestWriteTrimsToKeep(t *testing.T) {
 		t.Fatalf("读取目录失败: %v", err)
 	}
 	for _, e := range entries {
-		if e.Name() != "giwifi-portal.log" {
+		if e.Name() != "giwifi-portal.log" && e.Name() != "giwifi-portal.log.lock" {
 			t.Fatalf("裁剪后残留临时文件: %s", e.Name())
 		}
+	}
+}
+
+// TestFormatLineSanitizesAndLimitsFields 验证动态字段不能注入换行/终端控制符且大小有界。
+func TestFormatLineSanitizesAndLimitsFields(t *testing.T) {
+	got := FormatLine(BeijingNow(fixedNow()), false, "第一行\n[伪造] 成功\x1b[31m"+strings.Repeat("x", maxInfoBytes), "login\n", "u\nlabel")
+	if strings.ContainsAny(got, "\r\n\x1b") {
+		t.Fatalf("日志动态字段含换行或控制符: %q", got)
+	}
+	if len(got) > maxInfoBytes+maxLabelBytes+maxActionBytes+128 {
+		t.Fatalf("日志行未受上限约束: len=%d", len(got))
+	}
+	if !strings.Contains(got, "…") || !strings.Contains(got, "第一行 [伪造] 成功") {
+		t.Fatalf("净化或截断结果不符: %q", got)
+	}
+}
+
+// TestWriteCannotForgeLinesOrExhaustDisk 验证单次写入只增加一行且超大 info 被截断。
+func TestWriteCannotForgeLinesOrExhaustDisk(t *testing.T) {
+	l := newTempLogger(t)
+	l.Write(false, "bad\n[2026-12-17 20:30:00] [forged] 成功 [auto] 伪造", "login", "u")
+	l.Write(false, strings.Repeat("x", 2<<20), "login", "u")
+	lines := mustLines(t, l.Path)
+	if len(lines) != 2 || strings.Contains(lines[0], "\n") {
+		t.Fatalf("换行注入不应生成额外日志行: %d %q", len(lines), lines)
+	}
+	if len(lines[1]) > maxInfoBytes+200 {
+		t.Fatalf("超大 info 未截断: 行字节=%d", len(lines[1]))
+	}
+	if fi, err := os.Stat(l.Path); err != nil {
+		t.Fatal(err)
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("日志权限=%o，期望 600", fi.Mode().Perm())
 	}
 }
 

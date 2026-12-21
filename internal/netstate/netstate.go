@@ -59,10 +59,10 @@ func NewWithEnv(env Env) *NetState {
 	return n
 }
 
-// ValidIfaceName 校验 Linux 接口名安全字符集（^[A-Za-z0-9_.:@-]+$，且不以 - 开头）。
+// ValidIfaceName 校验 Linux 接口名安全字符集（^[A-Za-z0-9_.:@-]+$，且不为 . / ..、不以 - 开头）。
 // 该规则同时防止路径穿越与命令行选项注入。
 func ValidIfaceName(iface string) bool {
-	if iface == "" || strings.HasPrefix(iface, "-") || len(iface) > 64 {
+	if iface == "" || iface == "." || iface == ".." || strings.HasPrefix(iface, "-") || len(iface) > 64 {
 		return false
 	}
 	for _, r := range iface {
@@ -265,18 +265,43 @@ func (n *NetState) WaitIfaceReady(ctx context.Context, iface, portalURL string, 
 	}
 }
 
+// restoreLinkUp 在接口已成功置 down 后，用脱离调用方取消的独立超时恢复 up。
+// 首次失败时短暂等待并重试一次；这样服务停止或命令超时也不会把 WAN 留在 down。
+func (n *NetState) restoreLinkUp(ctx context.Context, timeout time.Duration, name string, args ...string) error {
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*timeout+time.Second)
+	defer cancel()
+	var last error
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := n.runner(restoreCtx, timeout, name, args...); err == nil {
+			return nil
+		} else {
+			last = err
+		}
+		if attempt == 0 {
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-restoreCtx.Done():
+				timer.Stop()
+				return last
+			case <-timer.C:
+			}
+		}
+	}
+	return last
+}
+
 // RecoverInterface 在网关 ARP 连续失败后重置 WAN。
 //
 // 流程与参考实现一致：先清邻居缓存；netifd 认识该设备时优先 ifdown/ifup
 // （会重跑 DHCP 并重装默认路由），否则退回 ip link down/up；随后补默认路由，
-// 有网关时再 ping 一次。并发进入直接返回（TryLock），避免两条 WAN 同时消失。
-// 所有错误都被吞掉，ctx 取消可提前结束。
-func (n *NetState) RecoverInterface(ctx context.Context, iface string) {
+// 有网关时再 ping 一次。并发进入直接返回 (false,nil)，避免两条 WAN 同时消失；
+// executed 表示本次调用是否真正持有恢复锁并执行，err 表示 down 后的 up 恢复失败。
+func (n *NetState) RecoverInterface(ctx context.Context, iface string) (executed bool, err error) {
 	if n == nil || !ValidIfaceName(iface) {
-		return
+		return false, nil
 	}
 	if !n.recoveryMu.TryLock() {
-		return
+		return false, nil
 	}
 	defer n.recoveryMu.Unlock()
 
@@ -284,20 +309,30 @@ func (n *NetState) RecoverInterface(ctx context.Context, iface string) {
 	netifdIface := n.NetifdInterfaceForDevice(ctx, iface)
 	_, _ = n.runner(ctx, linkTimeout, "ip", "-4", "neigh", "flush", "dev", iface)
 	if netifdIface != "" {
-		_, _ = n.runner(ctx, ifdownTimeout, "ifdown", netifdIface)
-		n.sleep(ctx, time.Second)
-		_, _ = n.runner(ctx, ifdownTimeout, "ifup", netifdIface)
+		if _, downErr := n.runner(ctx, ifdownTimeout, "ifdown", netifdIface); downErr == nil {
+			n.sleep(ctx, time.Second)
+			if upErr := n.restoreLinkUp(ctx, ifdownTimeout, "ifup", netifdIface); upErr != nil {
+				return true, fmt.Errorf("恢复接口 %s 失败: %w", iface, upErr)
+			}
+		}
 		n.sleep(ctx, 3*time.Second)
 	} else {
-		_, _ = n.runner(ctx, linkTimeout, "ip", "link", "set", iface, "down")
+		if _, downErr := n.runner(ctx, linkTimeout, "ip", "link", "set", iface, "down"); downErr == nil {
+			n.sleep(ctx, 2*time.Second)
+			if upErr := n.restoreLinkUp(ctx, linkTimeout, "ip", "link", "set", iface, "up"); upErr != nil {
+				return true, fmt.Errorf("恢复接口 %s 失败: %w", iface, upErr)
+			}
+		}
 		n.sleep(ctx, 2*time.Second)
-		_, _ = n.runner(ctx, linkTimeout, "ip", "link", "set", iface, "up")
-		n.sleep(ctx, 2*time.Second)
+	}
+	if ctx.Err() != nil {
+		return true, nil
 	}
 	n.EnsureDefaultRoute(ctx, iface)
 	if gateway != "" {
 		_, _ = n.runner(ctx, pingTimeout, "ping", "-c", "1", "-W", "1", "-I", iface, gateway)
 	}
+	return true, nil
 }
 
 // RestartLink 按定时任务重启接口（ip link down → 等待 → up）。
@@ -310,8 +345,8 @@ func (n *NetState) RestartLink(ctx context.Context, iface string) error {
 		return err
 	}
 	n.sleep(ctx, 2*time.Second)
-	if _, err := n.runner(ctx, restartTimeout, "ip", "link", "set", iface, "up"); err != nil {
-		return err
+	if err := n.restoreLinkUp(ctx, restartTimeout, "ip", "link", "set", iface, "up"); err != nil {
+		return fmt.Errorf("接口 %s 已置 down，拉起失败: %w", iface, err)
 	}
 	return nil
 }

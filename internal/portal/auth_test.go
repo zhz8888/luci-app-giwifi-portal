@@ -109,7 +109,7 @@ func TestParseAuthResponseNumericStringsAndFloats(t *testing.T) {
 		t.Fatalf("ParseAuthResponse: %v", err)
 	}
 	if r.RC != 2 || r.ReasonCode != 43 {
-		t.Fatalf("float values not truncated: %+v", r)
+		t.Fatalf("integral float values should remain accepted: %+v", r)
 	}
 	if r.BindMAC != "123" {
 		t.Fatalf("BindMAC=%q, want formatted number", r.BindMAC)
@@ -495,5 +495,28 @@ func TestJSONNumberText(t *testing.T) {
 		if got := JSONNumberText(c.in); got != c.want {
 			t.Fatalf("JSONNumberText(%v) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+// TestParseResponsesRejectFractionalStatus 验证小数 status/resultCode/reasoncode 不再被截断误判。
+func TestParseResponsesRejectFractionalStatus(t *testing.T) {
+	if r, err := ParseAuthResponse([]byte(`{"status":1.9,"info":"x"}`)); err != nil || r.OK {
+		t.Fatalf("status=1.9 不应认证成功: %+v err=%v", r, err)
+	}
+	if r, err := ParseAuthResponse([]byte(`{"data":{"resultCode":1.5},"status":0}`)); err != nil || r.OK || r.HasRC {
+		t.Fatalf("resultCode=1.5 不应成功: %+v err=%v", r, err)
+	}
+	r, err := ParseAuthResponse([]byte(`{"data":{"resultCode":2,"reasoncode":43.9,"bindmac":"aa"},"info":"设备异常"}`))
+	if err != nil || r.HasReasonCode || r.NeedsRebind() {
+		t.Fatalf("reasoncode=43.9 不应触发换绑: %+v err=%v", r, err)
+	}
+	if online, _, err := ParseQueryAuthState([]byte(`{"status":1.2}`)); err != nil || online {
+		t.Fatalf("status=1.2 不应在线: online=%v err=%v", online, err)
+	}
+	if ok, _, _ := ParseLogoutResponse([]byte(`{"status":1.1}`)); ok {
+		t.Fatal("status=1.1 不应注销成功")
+	}
+	if ok, _, _, _ := ParseRebindResponse([]byte(`{"status":1.9}`)); ok {
+		t.Fatal("status=1.9 不应换绑成功")
 	}
 }

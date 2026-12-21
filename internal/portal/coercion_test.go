@@ -67,19 +67,24 @@ func TestAsStrictNumberRejectsStrings(t *testing.T) {
 	}
 }
 
-// TestAsIntTruncatesAndRejects 验证整数转换截断小数、负数向零截断并传播失败。
-func TestAsIntTruncatesAndRejects(t *testing.T) {
+// TestAsIntRequiresIntegralAndRejectsFractional 验证整数转换拒绝非整数小数并传播失败。
+func TestAsIntRequiresIntegralAndRejectsFractional(t *testing.T) {
 	cases := []struct {
 		in       any
 		want     int
 		ok       bool
 		strictOK bool
 	}{
-		{"2.9", 2, true, false},
-		{json.Number("3.7"), 3, true, true},
-		{float64(-2.9), -2, true, true},
-		{float32(4.8), 4, true, true},
+		{"2.0", 2, true, false},
+		{json.Number("3.0"), 3, true, true},
+		{float64(-2.0), -2, true, true},
+		{float32(4.0), 4, true, true},
 		{int64(7), 7, true, true},
+		{"2.9", 0, false, false},
+		{json.Number("3.7"), 0, false, false},
+		{float64(-2.9), 0, false, false},
+		{float32(4.8), 0, false, false},
+		{float64(1e20), 0, false, false},
 		{"bad", 0, false, false},
 		{json.Number("bad"), 0, false, false},
 		{true, 0, false, false},

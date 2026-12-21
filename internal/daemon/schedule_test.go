@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"context"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -61,6 +63,33 @@ func TestJitterAndPollDelay(t *testing.T) {
 	}
 	if d := PollDelay(30, nil); d < 30*time.Second || d > 36*time.Second {
 		t.Fatalf("PollDelay(30,nil)=%v out of range", d)
+	}
+	if strconv.IntSize == 64 {
+		big, err := strconv.Atoi("9223372037")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := EffectiveInterval(big); got != 86400 {
+			t.Fatalf("超大 interval 应钳位到 86400，得到 %d", got)
+		}
+		if d := PollDelay(big, func(int) int { return 0 }); d != 86400*time.Second {
+			t.Fatalf("超大 interval PollDelay=%v", d)
+		}
+	}
+}
+
+// TestWaitForTriggerRequeuesToken 验证等待期间收到的重登令牌不会因 channel 接收而丢失。
+func TestWaitForTriggerRequeuesToken(t *testing.T) {
+	ch := make(chan struct{}, 1)
+	ch <- struct{}{}
+	hit, stopped := waitForTrigger(context.Background(), ch, time.Hour)
+	if !hit || stopped {
+		t.Fatalf("hit=%v stopped=%v，期望 true,false", hit, stopped)
+	}
+	select {
+	case <-ch:
+	default:
+		t.Fatal("waitForTrigger 不应消费掉待处理的触发令牌")
 	}
 }
 
