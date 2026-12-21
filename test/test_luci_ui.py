@@ -228,12 +228,12 @@ class LuCIPackageTest(unittest.TestCase):
             self.assertIn("25.12", doc, rel_path)
 
     def test_release_workflow_uses_python_notes_and_action(self):
-        """验证 Release 说明由独立 Python 脚本生成，并由 softprops/action-gh-release 最新版本发布。"""
+        """验证 Release 说明由独立 Python 脚本生成，并由 softprops/action-gh-release 最新大版本发布。"""
         self.assertTrue(RELEASE_NOTES_SCRIPT.is_file())
         release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         for marker in (
             "python3 .github/scripts/generate_release_notes.py --output release-notes.md",
-            "uses: softprops/action-gh-release@v3.1.0",
+            "uses: softprops/action-gh-release@v3",
             "body_path: release-notes.md",
             "files: ${{ steps.release_assets.outputs.files }}",
             "fail_on_unmatched_files: true",

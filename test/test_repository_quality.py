@@ -5,6 +5,7 @@
 需要先安装 requirements-dev.txt 中的开发依赖（PyYAML、yamllint、codespell）。
 """
 import importlib.util
+import itertools
 import re
 import subprocess
 import sys
@@ -22,6 +23,14 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 REQUIREMENTS = ROOT / "requirements-dev.txt"
 IGNORED_DIRS = {".git", "dist", "artifacts", ".gotmp", "__pycache__"}
+# 工作流引用的外部 Action 统一使用上游最新大版本标签，自动接收兼容修复与运行时更新。
+ACTION_MAJOR_VERSIONS = {
+    "actions/checkout": "v7",
+    "actions/setup-go": "v7",
+    "actions/setup-python": "v7",
+    "actions/upload-artifact": "v7",
+    "softprops/action-gh-release": "v3",
+}
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -149,6 +158,24 @@ class RepositoryYamlTest(unittest.TestCase):
                                     self.assertIsInstance(step["run"], str)
                                     self.assertTrue(step["run"].strip())
 
+    def test_workflow_actions_use_latest_major_version_tags(self):
+        """全部外部 Action 必须使用已核实的最新大版本标签，不得指定具体次版本或补丁版本。"""
+        referenced = {}
+        for path in sorted(WORKFLOW_DIR.glob("*.yml")):
+            doc = load_yaml_text(path.read_text(encoding="utf-8"))
+            for job_id, job in doc["jobs"].items():
+                for index, step in enumerate(job["steps"], 1):
+                    if "uses" not in step:
+                        continue
+                    action, separator, version = step["uses"].partition("@")
+                    with self.subTest(workflow=path.name, job=job_id, step=index, uses=step["uses"]):
+                        self.assertEqual(separator, "@")
+                        self.assertIn(action, ACTION_MAJOR_VERSIONS, "新增外部 Action 时必须同步核实并登记最新大版本")
+                        self.assertRegex(version, r"^v[0-9]+$", "Action 引用只能写大版本标签，例如 @v3")
+                        self.assertEqual(version, ACTION_MAJOR_VERSIONS[action])
+                    referenced.setdefault(action, []).append("%s:%s:%d" % (path.name, job_id, index))
+        self.assertEqual(set(referenced), set(ACTION_MAJOR_VERSIONS), "版本清单必须覆盖工作流实际引用的全部外部 Action")
+
     def test_quality_tooling_is_pinned_and_wired_into_ci(self):
         """确保质量工具写入开发依赖，并由 CI 实际安装和执行。"""
         requirements = REQUIREMENTS.read_text(encoding="utf-8").splitlines()
@@ -166,6 +193,114 @@ class RepositoryYamlTest(unittest.TestCase):
             "CGO_ENABLED=1 go test -race ./... -count=1",
         ):
             self.assertIn(marker, ci_text)
+
+    def test_all_ci_build_outputs_are_uploaded_as_artifacts(self):
+        """每个构建任务的矩阵产物都必须以唯一名称上传，且失败时仍尝试保留已有产物。"""
+        doc = load_yaml_text((WORKFLOW_DIR / "ci.yml").read_text(encoding="utf-8"))
+        jobs = doc["jobs"]
+
+        def expand_matrix(job_id, template):
+            matrix = jobs[job_id].get("strategy", {}).get("matrix", {})
+            if not matrix:
+                return [template]
+            if "include" in matrix:
+                entries = matrix["include"]
+            else:
+                keys = list(matrix)
+                entries = [dict(zip(keys, values)) for values in itertools.product(*(matrix[key] for key in keys))]
+            rendered = []
+            for entry in entries:
+                name = template
+                for key, value in entry.items():
+                    name = name.replace("${{ matrix.%s }}" % key, str(value))
+                self.assertNotIn("${{ matrix.", name)
+                rendered.append(name)
+            return rendered
+
+        uploads = []
+        for job_id, job in jobs.items():
+            for index, step in enumerate(job["steps"]):
+                if step.get("uses", "").startswith("actions/upload-artifact@"):
+                    uploads.append((job_id, index, step))
+        all_names = []
+        for job_id, index, step in uploads:
+            with self.subTest(job=job_id, artifact=step["with"].get("name")):
+                self.assertEqual(step["uses"], "actions/upload-artifact@v7")
+                names = expand_matrix(job_id, step["with"]["name"])
+                all_names.extend(names)
+                if step["with"]["name"].endswith("-build-logs"):
+                    self.assertEqual(step.get("if"), "always()", "日志上传必须在失败时也尝试执行")
+                    self.assertEqual(step["with"]["if-no-files-found"], "warn")
+                    self.assertEqual(step["with"]["retention-days"], 7)
+                elif job_id in ("go-test", "cross-build"):
+                    self.assertEqual(step["with"]["if-no-files-found"], "warn")
+                    self.assertEqual(step.get("if"), "always()")
+                    self.assertEqual(step["with"]["retention-days"], 7)
+                else:
+                    self.assertEqual(step["with"]["if-no-files-found"], "error")
+        self.assertEqual(len(all_names), len(set(all_names)), "矩阵展开后的 artifact 名称不得重复")
+
+        job_uploads = {(job_id, step["with"]["name"]): step for job_id, _, step in uploads}
+        expected = (
+            ("go-test", "giwifi-portal-linux-amd64-go${{ matrix.go-version }}", "dist/giwifi-portal"),
+            ("cross-build", "giwifi-portal-linux-${{ matrix.goarch }}", "${{ matrix.out }}"),
+            ("openwrt-packages", "openwrt-packages-${{ matrix.version }}", "dist/openwrt-packages/${{ matrix.version }}/*"),
+            ("openwrt-packages", "openwrt-signed-packages-${{ matrix.version }}", "dist/signed-packages/${{ matrix.version }}/*"),
+            ("go-test", "giwifi-portal-linux-amd64-go${{ matrix.go-version }}-build-logs", "dist/ci-logs/go-test/go${{ matrix.go-version }}"),
+            ("cross-build", "giwifi-portal-linux-${{ matrix.goarch }}-build-logs", "dist/ci-logs/cross-build/${{ matrix.goarch }}"),
+            ("openwrt-packages", "openwrt-packages-${{ matrix.version }}-build-logs", "dist/ci-logs/openwrt-packages/${{ matrix.version }}"),
+        )
+        for job_id, name, path in expected:
+            with self.subTest(job=job_id, upload=name):
+                step = job_uploads[(job_id, name)]
+                self.assertEqual(step["with"]["path"], path)
+                self.assertTrue(all(step["with"].get(key) for key in ("name", "path", "if-no-files-found")))
+        self.assertEqual(set(job_uploads), {(job_id, name) for job_id, name, _ in expected})
+
+        # 新增上传步骤必须位于对应构建之后，确保归档的是最终生成物。
+        self.assertEqual(jobs["go-test"]["steps"][-1]["name"], "Upload native binary (Go ${{ matrix.go-version }})")
+        self.assertEqual(jobs["cross-build"]["steps"][-1]["name"], "Upload cross-compiled binary (${{ matrix.goarch }})")
+
+    def test_ci_build_commands_tee_complete_output_into_uploaded_logs(self):
+        """编译与测试命令必须保留完整输出，OpenWrt 还需收集未截断的 SDK 原始日志。"""
+        doc = load_yaml_text((WORKFLOW_DIR / "ci.yml").read_text(encoding="utf-8"))
+        jobs = doc["jobs"]
+        tee_commands = (
+            ("go-test", "Format check, vet and unit tests (scripts/build.sh check)", 'sh scripts/build.sh check 2>&1 | tee "$log_dir/check.log"'),
+            ("go-test", "Run Go race detector", 'CGO_ENABLED=1 go test -race ./... -count=1 2>&1 | tee "$log_dir/race.log"'),
+            ("go-test", "Build native binary with the shell build script", 'sh scripts/build.sh build 2>&1 | tee "$log_dir/build-shell.log"'),
+            ("go-test", "Verify with the PowerShell 7 build script", 'pwsh -NoLogo -NoProfile -File scripts/build.ps1 build 2>&1 | tee "$log_dir/build-pwsh.log"'),
+            ("cross-build", "Cross-compile static ELF with scripts/build.sh", 'sh scripts/build.sh build 2>&1 | tee "$log_dir/build.log"'),
+            ("openwrt-packages", "Build and verify OpenWrt packages", 'python3 .github/scripts/test_openwrt_packages.py --version "${{ matrix.version }}" 2>&1 | tee "$log_dir/test_openwrt_packages.log"'),
+        )
+        for job_id, step_name, tee_command in tee_commands:
+            steps = {step["name"]: step for step in jobs[job_id]["steps"]}
+            run = steps[step_name]["run"]
+            with self.subTest(job=job_id, step=step_name):
+                self.assertIn("set -euo pipefail", run, "pipefail 必须保留 tee 之前的失败退出码")
+                self.assertIn('mkdir -p "$log_dir"', run)
+                self.assertRegex(run, r'log_dir="dist/ci-logs/[a-z0-9/-]+(\$\{\{ matrix\.[a-z-]+ \}\})?"')
+                self.assertIn(tee_command, run)
+
+        openwrt_steps = {step["name"]: step for step in jobs["openwrt-packages"]["steps"]}
+        collect = openwrt_steps["Collect OpenWrt SDK build logs"]
+        self.assertEqual(collect.get("if"), "always()")
+        for marker in (
+            'source_dir="$HOME/.cache/giwifi-openwrt-sdk/logs/${{ matrix.version }}"',
+            'target_dir="$PWD/dist/ci-logs/openwrt-packages/${{ matrix.version }}/sdk"',
+            'if [ -d "$source_dir" ]; then',
+            'cp -a "$source_dir/." "$target_dir/"',
+        ):
+            self.assertIn(marker, collect["run"])
+
+        # 日志上传步骤必须晚于日志生成步骤，确保归档包含本轮完整输出。
+        for job_id, log_name, producer in (
+            ("go-test", "Upload build logs (Go ${{ matrix.go-version }})", "Verify with the PowerShell 7 build script"),
+            ("cross-build", "Upload build logs (${{ matrix.goarch }})", "Cross-compile static ELF with scripts/build.sh"),
+            ("openwrt-packages", "Upload OpenWrt build logs", "Collect OpenWrt SDK build logs"),
+        ):
+            names = [step["name"] for step in jobs[job_id]["steps"]]
+            self.assertLess(names.index(producer), names.index(log_name))
 
 
 class QualityToolsTest(unittest.TestCase):
@@ -211,7 +346,7 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         build = steps["Build and verify OpenWrt packages"]
         self.assertIn("python3 .github/scripts/test_openwrt_packages.py --version", build["run"])
         upload = steps["Upload OpenWrt packages"]
-        self.assertEqual(upload["uses"], "actions/upload-artifact@v7.0.2")
+        self.assertEqual(upload["uses"], "actions/upload-artifact@v7")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
         self.assertIn("dist/openwrt-packages/", upload["with"]["path"])
         for version in matrix_versions:
@@ -223,6 +358,40 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
             self.assertRegex(builder.PREBUILT_GO_SHA256[go_version], r"^[0-9a-f]{64}$")
         self.assertIn(".github/scripts/test_openwrt_packages.py",
                       next(line for line in doc["jobs"]["go-test"]["steps"] if "py_compile" in str(line.get("run", "")))["run"])
+
+    def test_run_logged_writes_non_empty_metadata_for_silent_commands(self):
+        """成功但没有输出的静默命令也必须留下包含命令、目录、退出码和耗时的非空日志。"""
+        builder = self.load_builder()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_path = root / "logs" / "silent.log"
+            builder.run_logged([sys.executable, "-c", "pass"], cwd=root, log_path=log_path, quiet=True)
+            self.assertGreater(log_path.stat().st_size, 0)
+            text = log_path.read_text(encoding="utf-8")
+        self.assertIn("# command: %s -c pass" % sys.executable, text)
+        self.assertIn("# cwd: %s" % root.resolve(), text)
+        self.assertLess(text.index("# --- command output ---"), text.index("# --- end of command output ---"))
+        self.assertIn("exit code: 0", text)
+        self.assertRegex(text, r"elapsed: [0-9]+\.[0-9]{2}s")
+
+    def test_run_logged_captures_output_and_failure_metadata(self):
+        """命令输出必须原样夹在元数据之间，失败日志仍需记录真实退出码并抛出构建失败。"""
+        builder = self.load_builder()
+        script = "import sys; print('stdout-proof'); print('stderr-proof', file=sys.stderr); sys.exit(3)"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_path = root / "logs" / "failure.log"
+            with self.assertRaises(builder.BuildFailure) as caught:
+                builder.run_logged([sys.executable, "-c", script], cwd=root, log_path=log_path, quiet=True)
+            self.assertIn("stdout-proof", str(caught.exception))
+            self.assertIn("stderr-proof", str(caught.exception))
+            self.assertGreater(log_path.stat().st_size, 0)
+            text = log_path.read_text(encoding="utf-8")
+        end_marker = "# --- end of command output ---"
+        self.assertLess(text.index("stdout-proof"), text.index(end_marker))
+        self.assertLess(text.index("stderr-proof"), text.index(end_marker))
+        self.assertIn("exit code: 3", text)
+        self.assertRegex(text, r"elapsed: [0-9]+\.[0-9]{2}s")
 
     def test_signing_workflow_consumes_actions_secrets_on_main(self):
         """确认主分支 CI 从仓库 Actions 密钥导入对应私钥、签名并上传已签制品。"""
@@ -255,7 +424,7 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
             self.assertIn(marker, sign["run"])
         upload = steps["Upload signed OpenWrt packages"]
         self.assertEqual(upload["if"], sign["if"])
-        self.assertEqual(upload["uses"], "actions/upload-artifact@v7.0.2")
+        self.assertEqual(upload["uses"], "actions/upload-artifact@v7")
         self.assertEqual(upload["with"]["name"], "openwrt-signed-packages-${{ matrix.version }}")
         self.assertEqual(upload["with"]["path"], "dist/signed-packages/${{ matrix.version }}/*")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")

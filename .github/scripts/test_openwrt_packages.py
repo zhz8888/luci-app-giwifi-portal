@@ -67,13 +67,21 @@ def log(message):
 
 
 def run_logged(command, cwd, log_path, env=None, quiet=False):
-    """执行命令并把完整输出写入日志；失败时打印末尾内容便于定位。"""
+    """执行命令并把完整输出写入日志；失败时打印末尾内容便于定位。
+
+    每份日志都包含命令、工作目录以及退出码和耗时元数据，因此成功但没有标准输出的
+    静默命令（例如不带 verbose 的 tar 解压）也不会留下 0 字节的日志文件。
+    """
+    command_text = " ".join(str(part) for part in command)
     if not quiet:
-        log("run: " + " ".join(str(part) for part in command))
+        log("run: " + command_text)
     log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
+    header = "# command: %s\n# cwd: %s\n# --- command output ---\n" % (command_text, Path(cwd).resolve())
     with log_path.open("wb") as handle:
+        handle.write(header.encode("utf-8"))
+        handle.flush()
         proc = subprocess.run(
             [str(part) for part in command],
             cwd=str(cwd),
@@ -83,6 +91,9 @@ def run_logged(command, cwd, log_path, env=None, quiet=False):
             stdin=subprocess.DEVNULL,
         )
     elapsed = time.monotonic() - start
+    footer = "\n# --- end of command output ---\nexit code: %d\nelapsed: %.2fs\n" % (proc.returncode, elapsed)
+    with log_path.open("ab") as handle:
+        handle.write(footer.encode("utf-8"))
     if proc.returncode != 0:
         lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
         tail = "\n".join(lines[-150:])
