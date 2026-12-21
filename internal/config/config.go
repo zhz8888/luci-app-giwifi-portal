@@ -22,9 +22,12 @@ const (
 	// defaultBaseURL 是配置未指定 Portal 地址时使用的默认基地址。
 	defaultBaseURL = "http://10.189.1.3"
 	// defaultReloginTriggerDir 是手动重登触发文件的默认目录。
-	defaultReloginTriggerDir = "/tmp/giwifi-portal/relogin"
+	// 默认放在 root 可私有创建的运行时目录，避免 /tmp 预建链接攻击。
+	defaultReloginTriggerDir = "/run/giwifi-portal/relogin"
 	// envReloginTriggerDir 是覆盖重登触发目录的环境变量名。
 	envReloginTriggerDir = "GIWIFI_RELOGIN_TRIGGER_DIR"
+	// MaxPollInterval 是轮询间隔上限（24 小时），防止 time.Duration 乘法溢出。
+	MaxPollInterval = 86400
 )
 
 // 以下正则与参考实现的 UCI 行匹配规则一致（作用于已去除行尾换行符的单行文本）。
@@ -248,10 +251,10 @@ func parseExplicitFalse(value string) bool {
 	}
 }
 
-// ValidIfaceName 校验 Linux 接口名：非空、不以 - 开头、仅含 [A-Za-z0-9_.:@-]。
+// ValidIfaceName 校验 Linux 接口名：非空、不为 . 或 ..、不以 - 开头、仅含 [A-Za-z0-9_.:@-]。
 // 用于拒绝路径穿越/选项注入类配置值。
 func ValidIfaceName(iface string) bool {
-	if iface == "" || iface[0] == '-' {
+	if iface == "" || iface == "." || iface == ".." || iface[0] == '-' {
 		return false
 	}
 	for i := 0; i < len(iface); i++ {
@@ -331,6 +334,9 @@ func LoadGlobal(path string) GlobalConfig {
 	g.Interval = atoiWithDefault(Pick(main, "interval", "30"), 30)
 	if g.Interval < 10 {
 		g.Interval = 10
+	}
+	if g.Interval > MaxPollInterval {
+		g.Interval = MaxPollInterval
 	}
 
 	g.IfaceRestartEnabled = ParseBool(Pick(main, "iface_restart_enabled", "0"), false)

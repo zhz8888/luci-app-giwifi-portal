@@ -45,7 +45,7 @@
 | `internal/portal` | 解析登录页表单与隐藏字段；AES-128-CBC + ZeroPadding；`encodeURIComponent` 等价编码；解析认证/查询/注销/换绑响应；判定自动换绑；短时会话缓存 | 纯协议函数，不做网络或文件 I/O |
 | `internal/transport` | 每次请求构建独立的 HTTP 客户端；可控 TLS、超时、响应体上限；Linux 绑定出接口与源地址 | 不跟随重定向、不读环境代理、不自动解压、不使用 cookie jar、不协商 HTTP/2；绑定失败不回退默认路由 |
 | `internal/netstate` | 获取接口 MAC/IPv4、网关、路由设备和邻居状态；等待接口就绪；必要时刷新 ARP、恢复默认路由或重启接口 | 外部命令使用 argv 且逐条超时，接口名先做白名单校验 |
-| `internal/logfile` | 固定 UTC+8 时间戳写入认证日志；账号脱敏；超过阈值时原子裁剪 | 默认保留最新 50 条，达到 100 条触发裁剪；日志失败不影响认证 |
+| `internal/logfile` | 固定 UTC+8 时间戳写入认证日志；账号脱敏；动态字段净化限长；跨进程锁下原子裁剪 | 默认保留最新 50 条，超过 100 条触发裁剪；日志权限 0600；日志失败不影响认证 |
 | `internal/daemon` | 实现 CLI；登录、注销、在线查询、强制重登、自动换绑；账号轮询、退避、定时任务、接口恢复、策略同步 | 每个账号独立协程；同一接口只允许一个账号；恢复动作互斥 |
 | `internal/version` | 保存构建时注入的 `Version` | 本地构建由 `scripts/build.sh` / `scripts/build.ps1` 的 `PKG_VERSION` 注入；OpenWrt SDK 打包由 `openwrt/Makefile` 注入 |
 
@@ -93,7 +93,7 @@
 
 - **每日定时强制重登**：`relogin_enabled`、`relogin_time` 控制，账号间附加 0～`relogin_jitter` 秒随机延迟（配置钳位 0～300 秒）；同一账号同一分钟只触发一次。
 - **每日定时重启接口**：`iface_restart_enabled`、`iface_restart_time` 控制，按 HH:MM 本地时间执行。
-- **手动重登队列**：位于 `/tmp/giwifi-portal/relogin`（可由内部环境变量覆盖）；`login` 子命令在守护进程运行时将已在线账号的强制重登请求交给监控协程处理。
+- **手动重登队列**：位于 `/run/giwifi-portal/relogin`（可由内部环境变量覆盖，目录由当前用户私有创建并拒绝符号链接）；`login` 子命令在守护进程运行时将已在线账号（含无绑定接口账号）的强制重登请求交给对应监控协程处理。
 - **UA3F UA 同步**：`ua3f_sync_ua` 非空时，`sync-ua3f` 将全局 UA 写入 UA3F 配置（若已安装且值变化）。
 
 ## 5. 多 WAN 原生 ECMP 负载均衡
@@ -125,8 +125,8 @@ default
 | `/usr/sbin/giwifi-policy` | 原生 ECMP 策略脚本 |
 | `/etc/hotplug.d/iface/90-giwifi-policy` | 接口状态 hotplug，异步触发策略重建 |
 | `/etc/sysctl.d/99-giwifi-ecmp.conf` | L4 ECMP 哈希 sysctl 配置 |
-| `/var/log/giwifi-portal.log` | 认证日志，固定 UTC+8，账号脱敏；默认保留最近 50 条、到 100 条裁剪 |
-| `/tmp/giwifi-portal/relogin` | 手动强制重登触发队列目录（临时目录） |
+| `/var/log/giwifi-portal.log` | 认证日志，固定 UTC+8，账号脱敏、权限 0600；默认保留最近 50 条、超过 100 条裁剪 |
+| `/run/giwifi-portal/relogin` | 手动强制重登触发队列目录（私有运行时目录） |
 | `/tmp/giwifi-policy/` | 策略脚本状态/待应用状态（临时目录） |
 | LuCI 路径 | `/www/luci-static/resources/view/network/giwifi.js`、图标、菜单与 ACL JSON |
 

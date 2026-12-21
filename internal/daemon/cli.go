@@ -44,7 +44,10 @@ func (a *App) Execute(ctx context.Context, args []string) int {
 	case "status":
 		return a.cmdStatus(ctx)
 	case "sync-ua3f":
-		a.syncUA3F(ctx)
+		if err := a.syncUA3F(ctx); err != nil {
+			a.printf("[giwifi-portal] UA3F 同步失败: %s\n", err.Error())
+			return 1
+		}
 		return 0
 	case "check-config":
 		return a.cmdCheckConfig(ctx)

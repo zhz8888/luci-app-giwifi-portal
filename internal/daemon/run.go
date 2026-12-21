@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +17,7 @@ import (
 
 // waitForTrigger 最多等待 timeout；若期间收到手动/定时重登信号或 context 取消则提前返回。
 // 与参考实现一致：等待函数不消费/清除触发信号，由账号循环顶部负责消费，避免丢触发。
-func waitForTrigger(ctx context.Context, trigger <-chan struct{}, timeout time.Duration) (hit bool, stopped bool) {
+func waitForTrigger(ctx context.Context, trigger chan struct{}, timeout time.Duration) (hit bool, stopped bool) {
 	if timeout < time.Second {
 		timeout = time.Second
 	}
@@ -25,6 +27,12 @@ func waitForTrigger(ctx context.Context, trigger <-chan struct{}, timeout time.D
 	case <-ctx.Done():
 		return false, true
 	case <-trigger:
+		// channel 的接收会消费令牌，必须立即归还；channel 容量为 1，新发送者
+		// 若已填入令牌则归还失败也无妨，下一轮顶部仍能收到一个待处理事件。
+		select {
+		case trigger <- struct{}{}:
+		default:
+		}
 		return true, false
 	case <-timer.C:
 		return false, false
@@ -32,7 +40,7 @@ func waitForTrigger(ctx context.Context, trigger <-chan struct{}, timeout time.D
 }
 
 // runAccount 是单账号监控循环：定期检查、掉线重登、定时重启接口并响应强制重登触发。
-func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct config.Account, trigger <-chan struct{}) {
+func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct config.Account, trigger chan struct{}) {
 	label := accountLabel(acct)
 	startCfg := a.loadGlobal()
 	a.printf("[giwifi-portal] 启动账号监控: %s 间隔=%ds 账号=%s\n", label, startCfg.Interval, logfile.MaskAccount(acct.Username))
@@ -91,9 +99,15 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 			now := a.Now()
 			if arpFailures >= 3 && (lastRecovery.IsZero() || now.Sub(lastRecovery) >= 300*time.Second) {
 				a.printf("[%s] 网关 ARP 连续 %d 次失败，尝试重启接口 %s\n", label, arpFailures, acct.Interface)
-				a.Net.RecoverInterface(ctx, acct.Interface)
-				arpFailures = 0
-				lastRecovery = now
+				executed, err := a.Net.RecoverInterface(ctx, acct.Interface)
+				if !executed {
+					a.printf("[%s] 接口 %s 的恢复已由其他账号执行，保留 %d 次失败计数\n", label, acct.Interface, arpFailures)
+				} else if err != nil {
+					a.printf("[%s] 接口 %s 恢复失败: %s\n", label, acct.Interface, err.Error())
+				} else {
+					arpFailures = 0
+					lastRecovery = now
+				}
 			}
 			a.printf("[%s] %s，%d 秒后重试\n", label, why, interval)
 			_, stopped := waitForTrigger(ctx, trigger, time.Duration(interval)*time.Second)
@@ -218,13 +232,11 @@ func (a *App) runReloginScheduleLoop(ctx context.Context, triggers map[string]ch
 		}
 		accounts := a.loadAccounts()
 		for i, acc := range accounts {
-			var ch chan struct{}
-			if acc.Interface != "" {
-				ch = triggers[acc.Interface]
+			key, ok := reloginQueueKey(acc)
+			if !ok {
+				continue
 			}
-			if ch == nil {
-				ch = triggers[acc.Name]
-			}
+			ch := triggers[key]
 			if ch == nil {
 				continue
 			}
@@ -272,55 +284,128 @@ func (a *App) runPolicySyncLoop(ctx context.Context) {
 func (a *App) reloginTriggerDir() string {
 	dir := a.loadGlobal().ReloginTriggerDir
 	if dir == "" {
-		return "/tmp/giwifi-portal/relogin"
+		return "/run/giwifi-portal/relogin"
 	}
 	return dir
 }
 
-// enqueueRelogin 原子写入一个接口触发文件（tmp → rename），供守护 watchdog 消费。
+// accountQueuePrefix 是账号级队列键的保留前缀，含接口名校验不允许的 '='，不会与接口名冲突。
+const accountQueuePrefix = "=account="
+
+// accountQueueKey 把无绑定接口的账号段名散列为固定长度、无路径语义的队列键。
+func accountQueueKey(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return accountQueuePrefix + hex.EncodeToString(sum[:])
+}
+
+// reloginQueueKey 为账号生成稳定队列键：有接口用接口名，无接口用散列后的账号名。
+// 它替代旧版把接口名和账号名混写在同一 map 的做法，键不能发生命名空间碰撞。
+func reloginQueueKey(acct config.Account) (string, bool) {
+	if acct.Interface != "" {
+		if !config.ValidIfaceName(acct.Interface) {
+			return "", false
+		}
+		return acct.Interface, true
+	}
+	if acct.Name == "" {
+		return "", false
+	}
+	return accountQueueKey(acct.Name), true
+}
+
+// isQueueEntryName 只接受本插件定义的安全队列键；其它名称一律不动。
+func isQueueEntryName(name string) bool {
+	if strings.HasPrefix(name, accountQueuePrefix) {
+		digest := strings.TrimPrefix(name, accountQueuePrefix)
+		if len(digest) != sha256.Size*2 {
+			return false
+		}
+		_, err := hex.DecodeString(digest)
+		return err == nil
+	}
+	return config.ValidIfaceName(name)
+}
+
+// isQueueTempName 判断创建中的临时文件是否由本插件命名（不以未知文件冒险清理）。
+func isQueueTempName(name string) bool {
+	if !strings.HasSuffix(name, ".tmp") || len(name) <= len(".tmp") {
+		return false
+	}
+	body := strings.TrimSuffix(name, ".tmp")
+	body = strings.TrimPrefix(body, ".")
+	if i := strings.IndexByte(body, '.'); i > 0 {
+		body = body[:i]
+	}
+	return isQueueEntryName(body)
+}
+
+// enqueueRelogin 用唯一临时文件加原子 rename 写入一个队列键，供账号自己的 watchdog 消费。
+// 目录必须为当前用户所有且组/其他用户不可写；写入、rename 与删除均基于已打开的目录句柄。
 func (a *App) enqueueRelogin(acct config.Account) bool {
-	if !config.ValidIfaceName(acct.Interface) {
+	key, ok := reloginQueueKey(acct)
+	if !ok {
 		return false
 	}
-	dir := a.reloginTriggerDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	q, err := openQueueDir(a.reloginTriggerDir())
+	if err != nil {
 		return false
 	}
-	target := filepath.Join(dir, acct.Interface)
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, []byte(acct.Interface), 0o644); err != nil {
+	defer q.Close()
+	tmp, err := os.CreateTemp(q.path, "."+key+".*.tmp")
+	if err != nil {
 		return false
 	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.WriteString(key); err != nil {
+		_ = tmp.Close()
+		return false
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return false
+	}
+	if err := tmp.Close(); err != nil {
+		return false
+	}
+	target := filepath.Join(q.path, key)
+	if err := os.Rename(tmpName, target); err != nil {
+		// 另一并发写方可能已把同一键的触发文件原子发布；目标已存在即视为入队成功。
+		if _, statErr := os.Lstat(target); statErr == nil {
+			return true
+		}
 		return false
 	}
 	return true
 }
 
-// runWatchdog 轮询手动重登目录并把文件名分发到对应账号 channel。
+// runWatchdog 轮询手动重登目录并把安全队列键分发到对应账号 channel。
 func (a *App) runWatchdog(ctx context.Context, triggers map[string]chan struct{}) {
-	dir := a.reloginTriggerDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	q, err := openQueueDir(a.reloginTriggerDir())
+	if err != nil {
+		a.printf("[giwifi-portal] 重登队列不可用: %s\n", err.Error())
 		return
 	}
-	// 启动时清空陈旧触发，避免重复执行上一次守护周期的请求。
-	if entries, err := os.ReadDir(dir); err == nil {
+	defer q.Close()
+	// 启动时只清理本插件命名格式的陈旧触发与临时文件，保留任何未知条目。
+	if entries, err := q.ReadDir(); err == nil {
 		for _, e := range entries {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+			name := e.Name()
+			if isQueueTempName(name) || (!e.IsDir() && isQueueEntryName(name)) {
+				_ = q.Remove(name)
+			}
 		}
 	}
 	scan := func() {
-		entries, err := os.ReadDir(dir)
+		entries, err := q.ReadDir()
 		if err != nil {
 			return
 		}
 		for _, e := range entries {
 			name := e.Name()
-			if strings.HasSuffix(name, ".tmp") || e.IsDir() {
+			if e.IsDir() || strings.HasSuffix(name, ".tmp") || !isQueueEntryName(name) {
 				continue
 			}
-			path := filepath.Join(dir, name)
 			if ch, ok := triggers[name]; ok {
 				a.printf("[giwifi-portal] 收到重登请求: %s\n", name)
 				select {
@@ -328,7 +413,7 @@ func (a *App) runWatchdog(ctx context.Context, triggers map[string]chan struct{}
 				default:
 				}
 			}
-			_ = os.Remove(path)
+			_ = q.Remove(name)
 		}
 	}
 	ticker := time.NewTicker(a.WatchdogInterval)
@@ -365,10 +450,9 @@ func (a *App) Run(ctx context.Context) error {
 	for i, acc := range accounts {
 		ch := make(chan struct{}, 1)
 		accountChannels[i] = ch
-		if acc.Interface != "" {
-			triggers[acc.Interface] = ch
+		if key, ok := reloginQueueKey(acc); ok {
+			triggers[key] = ch
 		}
-		triggers[acc.Name] = ch
 	}
 	var wg sync.WaitGroup
 	for i, acc := range accounts {

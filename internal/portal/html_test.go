@@ -181,6 +181,19 @@ func TestParseLoginFormSkipsCommentsAndRawText(t *testing.T) {
 	}
 }
 
+// TestParseLoginFormScriptBoundaryNotFooledByPrefix 验证 </scriptx> 不结束原始文本。
+func TestParseLoginFormScriptBoundaryNotFooledByPrefix(t *testing.T) {
+	page := `<form id="frmLogin"><script>var re = "</scripting>"; var s = '<input name="fake" value="x">';</script>` +
+		`<input type="hidden" name="iv" value="0123456789abcdef"><input type="text" name="u"><input type="password" name="p"></form>`
+	inputs, textCred, pwdCred, iv, err := ParseLoginForm(page)
+	if err != nil {
+		t.Fatalf("ParseLoginForm: %v", err)
+	}
+	if len(inputs) != 3 || inputs[0].Name != "iv" || textCred != "u" || pwdCred != "p" || iv != "0123456789abcdef" {
+		t.Fatalf("假结束标签污染字段: inputs=%v text=%q pwd=%q iv=%q", inputs, textCred, pwdCred, iv)
+	}
+}
+
 // TestParseLoginFormHandlesDoctypeAndCDATA 验证解析登录表单处理文档类型与CDATA 相关行为。
 func TestParseLoginFormHandlesDoctypeAndCDATA(t *testing.T) {
 	page := "<!DOCTYPE html><html><body><form id=\"frmLogin\">" +

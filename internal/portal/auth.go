@@ -3,6 +3,7 @@ package portal
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -116,13 +117,14 @@ func asNumber(v any) (float64, bool) {
 	return 0, false
 }
 
-// asInt 把 JSON 数值或数字字符串转成 int（截断小数），ok 表示转换成功。
+// asInt 把 JSON 数值或数字字符串转成整数；非整数小数（如 43.9）与越界值返回 ok=false，
+// 不做截断。整数形式的浮点（如 43.0）仍按数值 43 处理。
 func asInt(v any) (int, bool) {
 	f, ok := asNumber(v)
 	if !ok {
 		return 0, false
 	}
-	return int(f), true
+	return integralFloatToInt(f)
 }
 
 // asStrictNumber 只接受 JSON 数值类型（float64/json.Number/int 等），
@@ -148,13 +150,25 @@ func asStrictNumber(v any) (float64, bool) {
 	return 0, false
 }
 
-// asStrictInt 是 asStrictNumber 的整数版本（截断小数）。
+// asStrictInt 是 asStrictNumber 的整数版本；只接受精确的整数值，拒绝非整数小数与越界值。
 func asStrictInt(v any) (int, bool) {
 	f, ok := asStrictNumber(v)
 	if !ok {
 		return 0, false
 	}
-	return int(f), true
+	return integralFloatToInt(f)
+}
+
+// integralFloatToInt 将精确整数值的 float64 转为 int；不做向零截断，避免 1.9 被误判为 1。
+func integralFloatToInt(f float64) (int, bool) {
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strconv.FormatFloat(f, 'f', -1, 64))
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 // asText 把任意 JSON 值格式化成参考实现 str() 风格的文本，ok=false 表示值不存在。

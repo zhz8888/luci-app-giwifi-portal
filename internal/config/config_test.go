@@ -327,7 +327,7 @@ func TestValidIfaceName(t *testing.T) {
 			t.Fatalf("%q 应判定为合法接口名", name)
 		}
 	}
-	invalid := []string{"", "-eth0", "--x", "eth0/1", "eth 0", "接口", "eth0;rm", "eth0|cat", "a\nb", "../etc"}
+	invalid := []string{"", ".", "..", "-eth0", "--x", "eth0/1", "eth 0", "接口", "eth0;rm", "eth0|cat", "a\nb", "../etc"}
 	for _, name := range invalid {
 		if ValidIfaceName(name) {
 			t.Fatalf("%q 应判定为非法接口名", name)
@@ -349,7 +349,7 @@ func TestGlobalDefaults(t *testing.T) {
 		Enabled:             false,
 		UA3FSyncUA:          "",
 		ECMPEnabled:         true,
-		ReloginTriggerDir:   "/tmp/giwifi-portal/relogin",
+		ReloginTriggerDir:   "/run/giwifi-portal/relogin",
 	}
 	if got := DefaultGlobal(); got != want {
 		t.Fatalf("DefaultGlobal() = %+v, 期望 %+v", got, want)
@@ -444,6 +444,7 @@ func TestGlobalBoundaries(t *testing.T) {
 		{"抖动上限", "30", "999", 30, 300},
 		{"抖动非法", "30", "abc", 30, 8},
 		{"抖动零", "30", "0", 30, 0},
+		{"上限钳位", "100000", "8", 86400, 8},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -471,7 +472,7 @@ func TestGlobalTriggerDirEnv(t *testing.T) {
 		t.Fatalf("环境变量未生效: %q", got)
 	}
 	t.Setenv("GIWIFI_RELOGIN_TRIGGER_DIR", "")
-	if got := DefaultGlobal().ReloginTriggerDir; got != "/tmp/giwifi-portal/relogin" {
+	if got := DefaultGlobal().ReloginTriggerDir; got != "/run/giwifi-portal/relogin" {
 		t.Fatalf("空环境变量应回退默认: %q", got)
 	}
 }

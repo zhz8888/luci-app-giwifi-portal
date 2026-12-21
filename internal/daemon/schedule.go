@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zhz8888/luci-app-giwifi-portal/internal/config"
 )
 
 // accountPollState 描述一次在线检查的三种结果，对应参考实现中 online 的 True/False/None。
@@ -33,10 +35,13 @@ const (
 	longBackoffQuota = 1800
 )
 
-// EffectiveInterval 返回轮询间隔下限钳位后的值（与配置加载的下限 10s 一致）。
+// EffectiveInterval 返回轮询间隔钳位后的值（10 秒至 24 小时）。
 func EffectiveInterval(interval int) int {
 	if interval < minPollInterval {
 		return minPollInterval
+	}
+	if interval > config.MaxPollInterval {
+		return config.MaxPollInterval
 	}
 	return interval
 }

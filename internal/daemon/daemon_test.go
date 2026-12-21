@@ -24,6 +24,8 @@ type fakeNet struct {
 	waitReady                    bool
 	waitReason                   string
 	restarts                     []string
+	recoverBusy                  bool
+	recoverErr                   error
 }
 
 // IfaceMAC 返回测试预设的接口 MAC 地址。
@@ -48,10 +50,12 @@ func (f *fakeNet) EnsureDefaultRoute(ctx context.Context, iface string) bool {
 }
 
 // RecoverInterface 记录被请求恢复的接口动作。
-func (f *fakeNet) RecoverInterface(ctx context.Context, iface string) {
+func (f *fakeNet) RecoverInterface(ctx context.Context, iface string) (bool, error) {
 	f.mu.Lock()
 	f.recovers++
+	executed, err := !f.recoverBusy, f.recoverErr
 	f.mu.Unlock()
+	return executed, err
 }
 
 // WaitIfaceReady 返回预设的等待接口就绪结果。
@@ -212,16 +216,20 @@ func TestEnqueueReloginAtomicAndValidation(t *testing.T) {
 	t.Setenv("GIWIFI_RELOGIN_TRIGGER_DIR", queueDir)
 	app, _ := newTestApp(t, p, defaultTestAccounts(), nil)
 	acct := firstLoadedAccount(t, app)
-	if app.enqueueRelogin(acct) {
-		t.Fatal("空接口不得入队")
+	emptyKey := accountQueueKey(acct.Name)
+	if !app.enqueueRelogin(acct) {
+		t.Fatal("无绑定接口账号应使用散列账号键入队")
+	}
+	if raw, err := os.ReadFile(filepath.Join(queueDir, emptyKey)); err != nil || string(raw) != emptyKey {
+		t.Fatalf("账号键触发文件=%q err=%v", raw, err)
 	}
 	acct.Interface = "eth0"
 	if !app.enqueueRelogin(acct) {
 		t.Fatal("合法接口入队失败")
 	}
 	entries, err := os.ReadDir(queueDir)
-	if err != nil || len(entries) != 1 || entries[0].Name() != "eth0" {
-		t.Fatalf("队列目录应只含原子目标文件 eth0: entries=%v err=%v", entries, err)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("队列目录应含账号键与 eth0 两个文件: entries=%v err=%v", entries, err)
 	}
 	raw, err := os.ReadFile(filepath.Join(queueDir, "eth0"))
 	if err != nil || string(raw) != "eth0" {
@@ -230,7 +238,7 @@ func TestEnqueueReloginAtomicAndValidation(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(queueDir, "eth0.tmp")); err == nil {
 		t.Fatal("原子替换后不应残留 .tmp")
 	}
-	for _, bad := range []string{"bad/path", "-eth0", "", "eth 0"} {
+	for _, bad := range []string{"bad/path", "-eth0", "eth 0", ".", ".."} {
 		acct.Interface = bad
 		if app.enqueueRelogin(acct) {
 			t.Errorf("非法接口 %q 不应入队", bad)
@@ -246,7 +254,8 @@ func TestWatchdogCleanupDispatchAndTmpSkip(t *testing.T) {
 	if err := os.MkdirAll(queueDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	_ = os.WriteFile(filepath.Join(queueDir, "stale"), []byte("old"), 0o644)
+	foreign := filepath.Join(queueDir, "foreign file")
+	_ = os.WriteFile(foreign, []byte("old"), 0o644)
 	_ = os.WriteFile(filepath.Join(queueDir, "eth0.tmp"), []byte("tmp"), 0o644)
 	app, out := newTestApp(t, p, defaultTestAccounts(), nil)
 	app.WatchdogInterval = 20 * time.Millisecond
@@ -257,11 +266,11 @@ func TestWatchdogCleanupDispatchAndTmpSkip(t *testing.T) {
 	go func() { app.runWatchdog(ctx, triggers); done <- struct{}{} }()
 
 	if !waitUntil(t, 2*time.Second, func() bool {
-		_, err1 := os.Stat(filepath.Join(queueDir, "stale"))
-		_, err2 := os.Stat(filepath.Join(queueDir, "eth0.tmp"))
-		return err1 != nil && err2 != nil
+		_, errTmp := os.Stat(filepath.Join(queueDir, "eth0.tmp"))
+		_, errForeign := os.Stat(foreign)
+		return errTmp != nil && errForeign == nil
 	}) {
-		t.Fatal("watchdog 启动清理未删除全部陈旧文件（含 .tmp）")
+		t.Fatal("watchdog 应只清本插件 .tmp，保留未知文件名")
 	}
 
 	// 真实触发文件应分发给对应 channel 并被消费删除。
@@ -352,7 +361,8 @@ func TestDailyReloginScheduleOncePerDay(t *testing.T) {
 	app.Now = func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
 	setNow := func(v time.Time) { nowMu.Lock(); now = v; nowMu.Unlock() }
 	ch := make(chan struct{}, 1)
-	triggers := map[string]chan struct{}{"t1": ch}
+	key, _ := reloginQueueKey(firstLoadedAccount(t, app))
+	triggers := map[string]chan struct{}{key: ch}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{}, 1)
 	go func() { app.runReloginScheduleLoop(ctx, triggers); done <- struct{}{} }()

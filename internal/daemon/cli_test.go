@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/config"
+	"github.com/zhz8888/luci-app-giwifi-portal/internal/logfile"
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/portal"
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/version"
 )
@@ -85,6 +86,9 @@ func TestCLILoginCheckStatusAndLog(t *testing.T) {
 	}
 	if strings.Contains(string(logRaw), "secret-pass") {
 		t.Fatalf("日志泄漏密码: %s", logRaw)
+	}
+	if strings.Contains(string(logRaw), "13800001111") {
+		t.Fatalf("日志泄漏完整账号: %s", logRaw)
 	}
 	lines, err := app.Logger.ReadRecent(0)
 	if err != nil || len(lines) != 1 || !strings.Contains(lines[0], "成功") || !strings.Contains(lines[0], "[login]") {
@@ -204,8 +208,8 @@ func TestCLIAccountTargeting(t *testing.T) {
 	if p.authCount != 1 {
 		t.Fatalf("指定单个账号却登录了 %d 个", p.authCount)
 	}
-	if !strings.Contains(out.String(), "user-two") {
-		t.Fatalf("标签未显示目标用户名:\n%s", out.String())
+	if !strings.Contains(out.String(), logfile.MaskAccount("user-two")) {
+		t.Fatalf("标签未显示脱敏后的目标用户名:\n%s", out.String())
 	}
 	if strings.Contains(out.String(), "pass-two") || strings.Contains(out.String(), "pass-one") {
 		t.Fatalf("输出泄漏密码:\n%s", out.String())
@@ -558,6 +562,28 @@ func TestSyncUA3F(t *testing.T) {
 		}
 		if strings.TrimSpace(out.String()) != "UA3F 联动: UA 已同步" {
 			t.Fatalf("完整 UA 输出不符: %q", out.String())
+		}
+	})
+
+	t.Run("write_failure_returns_nonzero", func(t *testing.T) {
+		p := newMockPortal(t)
+		app, out := newTestApp(t, p, defaultTestAccounts(), nil)
+		setMainOption(t, app, "ua3f_sync_ua", "android")
+		fx := &fakeExec{respond: func(name string, args []string) ([]byte, error) {
+			if name == "uci" && len(args) == 2 && args[0] == "get" {
+				return []byte("old\n"), nil
+			}
+			if name == "uci" && len(args) >= 1 && args[0] == "set" {
+				return nil, errors.New("exit status 1")
+			}
+			return nil, nil
+		}}
+		app.Exec = fx.run
+		if rc := app.Execute(context.Background(), []string{"sync-ua3f"}); rc != 1 {
+			t.Fatalf("写入失败应返回 1，得到 %d", rc)
+		}
+		if len(fx.cmds) != 2 || !strings.Contains(out.String(), "UA3F 同步失败") {
+			t.Fatalf("写入失败不应继续 commit/restart: cmds=%v out=%q", fx.cmds, out.String())
 		}
 	})
 }

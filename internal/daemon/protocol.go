@@ -505,7 +505,11 @@ func (a *App) forceRelogin(ctx context.Context, baseURL string, acct config.Acco
 	ok, info := a.reloginOnce(ctx, baseURL, acct, sess)
 	if !ok && (info == "异常" || info == "接口不可用") {
 		a.printf("[%s] 重登失败(%s)，重启接口 %s 后重试\n", label, info, acct.Interface)
-		a.Net.RecoverInterface(ctx, acct.Interface)
+		if executed, recoverErr := a.Net.RecoverInterface(ctx, acct.Interface); recoverErr != nil {
+			a.printf("[%s] 接口 %s 恢复失败: %s\n", label, acct.Interface, recoverErr.Error())
+		} else if !executed {
+			a.printf("[%s] 接口 %s 正由其他账号恢复，等待其完成\n", label, acct.Interface)
+		}
 		ready, why := a.Net.WaitIfaceReady(ctx, acct.Interface, baseURL, 30*time.Second)
 		if ready {
 			ok, info = a.reloginOnce(ctx, baseURL, acct, sess)
@@ -526,11 +530,12 @@ func (a *App) forceRelogin(ctx context.Context, baseURL string, acct config.Acco
 }
 
 // syncUA3F 保存配置时把全局 ua3f_sync_ua 同步给 UA3F（幂等、未安装或空值跳过）。
-func (a *App) syncUA3F(ctx context.Context) {
+// uci get 失败视为 UA3F 未安装/未配置而跳过；任一写入、提交或重启失败都返回 error。
+func (a *App) syncUA3F(ctx context.Context) error {
 	cfg := a.loadGlobal()
 	raw := cfg.UA3FSyncUA
 	if raw == "" {
-		return
+		return nil
 	}
 	ua := raw
 	_, isPreset := portal.UAPresets[raw]
@@ -539,33 +544,28 @@ func (a *App) syncUA3F(ctx context.Context) {
 	}
 	out, err := a.runCommand(ctx, 5*time.Second, "uci", "get", "ua3f.main.ua")
 	if err != nil {
-		return
+		return nil
 	}
 	if ctx.Err() != nil {
-		return
+		return ctx.Err()
 	}
 	cur := strings.TrimSpace(validUTF8(out))
 	if cur == "" || cur == ua {
-		return
+		return nil
 	}
 	if _, err := a.runCommand(ctx, 5*time.Second, "uci", "set", "ua3f.main.ua="+ua); err != nil {
-		if !exitError(err) || ctx.Err() != nil {
-			return
-		}
+		return fmt.Errorf("写入 UA3F 配置失败: %w", err)
 	}
 	if _, err := a.runCommand(ctx, 5*time.Second, "uci", "commit", "ua3f"); err != nil {
-		if !exitError(err) || ctx.Err() != nil {
-			return
-		}
+		return fmt.Errorf("提交 UA3F 配置失败: %w", err)
 	}
 	if _, err := a.runCommand(ctx, 15*time.Second, "/etc/init.d/ua3f", "restart"); err != nil {
-		if !exitError(err) || ctx.Err() != nil {
-			return
-		}
+		return fmt.Errorf("重启 UA3F 失败: %w", err)
 	}
 	if isPreset {
 		a.printf("UA3F 联动: UA 已同步为终端类型 %s\n", raw)
 	} else {
 		a.printf("UA3F 联动: UA 已同步\n")
 	}
+	return nil
 }

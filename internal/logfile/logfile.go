@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -25,14 +27,18 @@ const (
 	// envLogPath 是日志路径覆盖环境变量，与 GIWIFI_UCI_PATH 同一约定。
 	envLogPath = "GIWIFI_LOG_PATH"
 
-	// logPerm 是新建或覆写日志文件的权限（0644）。
-	logPerm = 0o644
+	// logPerm 是新建或覆写日志文件的权限（仅当前用户可读写）。
+	logPerm = 0o600
+	// 写入日志前对动态字段施加的字节上限，避免远端 info 或异常输入耗尽日志所在 tmpfs。
+	maxInfoBytes   = 2048
+	maxLabelBytes  = 320
+	maxActionBytes = 32
 )
 
 // beijingOffsetSeconds 是北京时间的固定偏移（UTC+8），避免依赖 tzdata。
 const beijingOffsetSeconds = 8 * 3600
 
-// pathLocks 保证同进程内同一路径的追加/裁剪串行执行；跨进程由 O_APPEND 保证单行原子。
+// pathLocks 保证同进程内同一路径串行；Linux 生产另用独立锁文件的 flock 串行跨进程追加/裁剪。
 var (
 	// pathLocksMu 保护 pathLocks 映射的并发访问。
 	pathLocksMu sync.Mutex
@@ -128,11 +134,15 @@ func BeijingNow(now time.Time) string {
 
 // FormatLine 生成一行日志：[时间] [label] 成功/失败 [action] info。
 // label 为空时不输出 [label]，action 为空时不输出 [action]；info 去首尾空白。
+// 所有动态字段先净化 CR/LF、Unicode 行分隔符及控制字符，再按字节上限做 rune 安全截断。
 func FormatLine(now string, ok bool, info, action, label string) string {
 	tag := "成功"
 	if !ok {
 		tag = "失败"
 	}
+	info = strings.TrimSpace(sanitizeLogField(info, maxInfoBytes))
+	action = sanitizeLogField(action, maxActionBytes)
+	label = sanitizeLogField(label, maxLabelBytes)
 	var b strings.Builder
 	b.WriteString("[")
 	b.WriteString(now)
@@ -149,7 +159,24 @@ func FormatLine(now string, ok bool, info, action, label string) string {
 		b.WriteString(action)
 		b.WriteString("] ")
 	}
-	b.WriteString(strings.TrimSpace(info))
+	b.WriteString(info)
+	return b.String()
+}
+
+// sanitizeLogField 将换行、回车、行分隔符和控制字符替换为空格，并在超过字节预算时
+// 以省略号截断到合法 UTF-8 边界，防止日志行伪造与终端转义注入。
+func sanitizeLogField(s string, maxBytes int) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029' || unicode.IsControl(r) {
+			r = ' '
+		}
+		if maxBytes > 0 && b.Len()+utf8.RuneLen(r) > maxBytes {
+			b.WriteString("…")
+			break
+		}
+		b.WriteRune(r)
+	}
 	return b.String()
 }
 
@@ -163,12 +190,18 @@ func (l *Logger) Write(ok bool, info, action, label string) {
 	mu := lockFor(l.Path)
 	mu.Lock()
 	defer mu.Unlock()
+	unlock, lockErr := acquireFileLock(l.Path + ".lock")
+	if lockErr != nil {
+		return
+	}
+	defer unlock()
 
 	f, err := os.OpenFile(l.Path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, logPerm)
 	if err != nil {
 		return // 目录不存在或无权限：静默忽略，不主动创建父目录
 	}
-	// 一次性写入整行（含换行），配合 O_APPEND 保证跨进程单行原子。
+	_ = f.Chmod(logPerm) // 既有日志一并收紧为 0600；失败不影响认证主流程。
+	// 持有跨进程锁时一次性写入整行（含换行），后续裁剪也不会与其它进程的追加交叠。
 	if _, werr := f.WriteString(line + "\n"); werr != nil {
 		_ = f.Close()
 		return

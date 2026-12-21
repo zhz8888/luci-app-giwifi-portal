@@ -157,19 +157,29 @@ func parseAttrs(s string, i int) (map[string]string, int) {
 	return attrs, n
 }
 
-// skipRawText 从 from 开始寻找 tag 的结束标签（如 </script>），返回其后的位置。
-// 用于跳过 script/style 这类 raw text 元素内部的内容——参考实现基于
-// html.parser，不会把脚本/样式里的 <input> 当成真实字段。
+// skipRawText 从 from 开始寻找 tag 的合法结束标签（</tag 后必须为空白、'/' 或 '>'），返回其后的位置。
+// 仅前缀相似的 </scriptx> / </scripting> 不结束原始文本；找不到合法结束标签时返回页尾。
+// 用于跳过 script/style 这类 raw text 元素内部的内容——参考实现基于 html.parser。
 func skipRawText(page string, from int, tag string) int {
-	idx := indexFoldASCII(page, "</"+tag, from)
-	if idx < 0 {
-		return len(page)
+	needle := "</" + tag
+	for search := from; ; {
+		idx := indexFoldASCII(page, needle, search)
+		if idx < 0 {
+			return len(page)
+		}
+		after := idx + len(needle)
+		if after < len(page) {
+			c := page[after]
+			if isSpaceByte(c) || c == '>' || c == '/' {
+				gt := strings.IndexByte(page[after:], '>')
+				if gt < 0 {
+					return len(page)
+				}
+				return after + gt + 1
+			}
+		}
+		search = idx + 1
 	}
-	gt := strings.IndexByte(page[idx:], '>')
-	if gt < 0 {
-		return len(page)
-	}
-	return idx + gt + 1
 }
 
 // scanInputs 扫描 page 中所有 <input ...> 开始标签，按出现顺序返回带 name 的
