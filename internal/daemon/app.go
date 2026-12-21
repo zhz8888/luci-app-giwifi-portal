@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -301,8 +300,16 @@ func exitError(err error) bool {
 	return errors.As(err, &ee)
 }
 
-// procRunPattern 匹配进程命令行中的 run 子命令，用于 daemonRunning 判定。
-var procRunPattern = regexp.MustCompile(`\brun\b`)
+// daemonProcessArgs 判断 /proc/<pid>/cmdline 的参数数组是否属于真正的守护进程：
+// argv[0] 的可执行文件 basename 必须是 giwifi-portal，且首个参数恰为 run。
+// 不能用整条 cmdline 的子串/正则匹配，否则 `giwifi-portal login run`（账号标识叫 run）
+// 或路径含 /run/ 的其他进程都会被误认为守护进程。
+func daemonProcessArgs(args []string) bool {
+	if len(args) < 2 {
+		return false
+	}
+	return filepath.Base(args[0]) == "giwifi-portal" && args[1] == "run"
+}
 
 // daemonRunning 扫描 /proc 查找已在运行的 giwifi-portal run（非 Linux 没有 /proc 返回 false）。
 func daemonRunning() bool {
@@ -310,20 +317,22 @@ func daemonRunning() bool {
 	if err != nil {
 		return false
 	}
+	self := os.Getpid()
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
-		pid := e.Name()
-		if _, err := strconv.Atoi(pid); err != nil {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == self {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join("/proc", pid, "cmdline"))
+		raw, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
 		if err != nil {
 			continue
 		}
-		cmdline := strings.ReplaceAll(strings.ToValidUTF8(string(raw), ""), "\x00", " ")
-		if strings.Contains(cmdline, "giwifi-portal") && procRunPattern.MatchString(cmdline) {
+		trimmed := strings.TrimRight(string(raw), "\x00")
+		args := strings.Split(strings.ToValidUTF8(trimmed, ""), "\x00")
+		if daemonProcessArgs(args) {
 			return true
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -15,6 +16,53 @@ import (
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/portal"
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/transport"
 )
+
+// protocolFailureError 标记 Portal 业务协议类失败（HTTP 状态码、非 JSON、
+// 表单/响应解析、本地加密参数等），与传输层网络故障区分开。
+// 强制重登只在真正的网络/发送失败时恢复 WAN，不能因 Portal 5xx、403 或页面改版而闪断健康接口。
+type protocolFailureError struct{ err error }
+
+// Error 实现 error 接口。
+func (e *protocolFailureError) Error() string { return e.err.Error() }
+
+// Unwrap 保留底层错误，便于 errors.Is/As 判定。
+func (e *protocolFailureError) Unwrap() error { return e.err }
+
+// protocolFailure 把一次业务/协议错误包装为不可触发接口恢复的失败类别。
+func protocolFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *protocolFailureError
+	if errors.As(err, &existing) {
+		return err
+	}
+	return &protocolFailureError{err: err}
+}
+
+// isRecoverableLoginError 判断登录错误是否来自可能随 WAN 复位恢复的网络故障。
+// HTTP 业务错误、TLS/URL/响应体限制、协议解析错误与调用方取消均不触发 WAN 重启。
+func isRecoverableLoginError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var protocolErr *protocolFailureError
+	if errors.As(err, &protocolErr) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	switch transport.KindOf(err) {
+	case transport.KindInvalidURL, transport.KindTLS, transport.KindBodyTooLarge, transport.KindCanceled:
+		return false
+	case transport.KindTimeout, transport.KindNetwork, transport.KindHostUnreach, transport.KindBind:
+		return true
+	}
+	// 测试桩或非 *transport.Error 的传输实现返回的普通错误按网络故障处理，
+	// 以保留“网络异常时恢复接口并重试一次”的既有行为。
+	return true
+}
 
 // phpsessidPattern 从登录页响应头/Cookie 中提取 PHPSESSID 会话值。
 var phpsessidPattern = regexp.MustCompile(`(?i)PHPSESSID=([^;,\s]+)`)
@@ -113,7 +161,7 @@ func (a *App) fetchLoginPage(ctx context.Context, baseURL, ua, iface string) (st
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return "", "", fmt.Errorf("获取登录页失败 HTTP %d", resp.StatusCode)
+			return "", "", protocolFailure(fmt.Errorf("获取登录页失败 HTTP %d", resp.StatusCode))
 		}
 		sid := ""
 		cookie := resp.GetHeader("set-cookie")
@@ -122,7 +170,7 @@ func (a *App) fetchLoginPage(ctx context.Context, baseURL, ua, iface string) (st
 		}
 		return sid, validUTF8(resp.Body), nil
 	}
-	return "", "", fmt.Errorf("获取登录页失败 HTTP 403（所选 UA 被 Portal 拒绝）")
+	return "", "", protocolFailure(fmt.Errorf("获取登录页失败 HTTP 403（所选 UA 被 Portal 拒绝）"))
 }
 
 // ensureFresh 在会话过期时重新获取登录页并刷新 sign、userIp 与 PHPSESSID 缓存。
@@ -147,7 +195,7 @@ func (a *App) postAuthRaw(ctx context.Context, baseURL string, acct config.Accou
 	_ = baseURL
 	data, err := portal.EncryptForm(inputs, textCred, pwdCred, acct.Username, acct.Password, localMAC, userMAC, iv)
 	if err != nil {
-		return nil, err
+		return nil, protocolFailure(err)
 	}
 	action := targetURL + "?round=" + strconv.Itoa(a.RandIntn(1000))
 	body := portal.EncodeAuthBody(data, iv)
@@ -163,12 +211,12 @@ func (a *App) postAuthRaw(ctx context.Context, baseURL string, acct config.Accou
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("登录请求失败 HTTP %d", resp.StatusCode)
+		return nil, protocolFailure(fmt.Errorf("登录请求失败 HTTP %d", resp.StatusCode))
 	}
 	raw := []byte(validUTF8(resp.Body))
 	var probe any
 	if err := jsonUnmarshal(raw, &probe); err != nil {
-		return nil, fmt.Errorf("登录返回非 JSON: %s", truncateRunes(string(raw), 200))
+		return nil, protocolFailure(fmt.Errorf("登录返回非 JSON: %s", truncateRunes(string(raw), 200)))
 	}
 	return raw, nil
 }
@@ -217,7 +265,7 @@ func (a *App) doLogin(ctx context.Context, baseURL string, acct config.Account, 
 	rebindURL := joinRef(baseURL, "/gportal/web/reBindMac")
 	inputs, textCred, pwdCred, iv, err := portal.ParseLoginForm(pageHTML)
 	if err != nil {
-		return false, "", err
+		return false, "", protocolFailure(err)
 	}
 	localMAC := a.accountMAC(acct)
 
@@ -227,7 +275,7 @@ func (a *App) doLogin(ctx context.Context, baseURL string, acct config.Account, 
 	}
 	resp, err := portal.ParseAuthResponse(raw)
 	if err != nil {
-		return false, "", err
+		return false, "", protocolFailure(err)
 	}
 	if resp.OK {
 		info := resp.Info
@@ -251,7 +299,7 @@ func (a *App) doLogin(ctx context.Context, baseURL string, acct config.Account, 
 		}
 		rbOK, rbInfo, rbData, err := portal.ParseRebindResponse(rbRaw)
 		if err != nil {
-			return false, "", err
+			return false, "", protocolFailure(err)
 		}
 		if rbOK {
 			a.printf("[giwifi-portal] reBindMac 成功，冷却 6 秒后重新认证\n")
@@ -264,7 +312,7 @@ func (a *App) doLogin(ctx context.Context, baseURL string, acct config.Account, 
 			}
 			resp2, err := portal.ParseAuthResponse(raw2)
 			if err != nil {
-				return false, "", err
+				return false, "", protocolFailure(err)
 			}
 			if resp2.OK {
 				info2 := resp2.Info
@@ -290,7 +338,8 @@ func (a *App) doLogin(ctx context.Context, baseURL string, acct config.Account, 
 // probeConnectivity 依次探测 Portal 主机与公共 DNS 的 TCP 可达性；任一可达即视为链路通。
 func (a *App) probeConnectivity(ctx context.Context, baseURL, iface string) bool {
 	host, port := baseHostPort(baseURL)
-	targets := []string{fmt.Sprintf("%s:%d", host, port), "223.5.5.5:80"}
+	// net.JoinHostPort 为 IPv6 字面量补方括号，避免拼成非法的 host:port。
+	targets := []string{net.JoinHostPort(host, strconv.Itoa(port)), "223.5.5.5:80"}
 	for _, target := range targets {
 		if err := a.Client.ProbeTCP(ctx, target, iface, 4*time.Second); err == nil {
 			return true
@@ -442,12 +491,17 @@ func (a *App) logoutAttempt(ctx context.Context, baseURL string, acct config.Acc
 	return 1, nil
 }
 
-// tryLogin 把网络/协议异常统一为 (false,"异常")，与参考实现一致。
+// tryLogin 执行一次登录尝试。真正的网络异常返回 (false,"异常") 以触发接口恢复重试；
+// HTTP/协议等非网络失败保留真实原因作为 info，不再伪装成网络异常。
 func (a *App) tryLogin(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
 	ok, info, err := a.doLogin(ctx, baseURL, acct, sess)
 	if err != nil {
-		a.printf("[%s] 登录异常: %s\n", accountLabel(acct), a.netErrorText(baseURL, acct, err))
-		return false, "异常"
+		reason := a.netErrorText(baseURL, acct, err)
+		a.printf("[%s] 登录异常: %s\n", accountLabel(acct), reason)
+		if isRecoverableLoginError(err) {
+			return false, "异常"
+		}
+		return false, reason
 	}
 	return ok, info
 }

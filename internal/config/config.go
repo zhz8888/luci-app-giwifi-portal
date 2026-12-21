@@ -122,6 +122,43 @@ func readBoundedLine(br *bufio.Reader) (line []byte, tooLong bool, err error) {
 	}
 }
 
+// stripUCIComment 去掉一行中位于引号外、未被转义的 # 注释，保留引号内的 #。
+// libuci 在解析取值时遇到引号外的 # 即终止到行尾，单引号内反斜杠不转义，
+// 双引号内反斜杠转义下一个字符。
+func stripUCIComment(line string) string {
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if quote == '"' {
+			if c == '\\' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if c == '"' {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			if i+1 < len(line) {
+				i++
+			}
+		case '\'', '"':
+			quote = c
+		case '#':
+			return line[:i]
+		}
+	}
+	return line
+}
+
 // ParseUCI 从 r 流式解析 UCI 文本并返回配置。
 // 读取错误时返回非 nil 的空 Config 和错误；nil reader 返回空 Config。
 func ParseUCI(r io.Reader) (*Config, error) {
@@ -130,7 +167,9 @@ func ParseUCI(r io.Reader) (*Config, error) {
 		return cfg, nil
 	}
 	br := bufio.NewReaderSize(r, 64*1024)
-	anonSeq := make(map[string]int)
+	// typeSeq 记录每种类型已经出现的全部段数（含命名段）；与 libuci 的
+	// @type[n] 一样，n 是同类型全部段的序号，而不是仅匿名段的序号。
+	typeSeq := make(map[string]int)
 	var cur *Section
 	for {
 		raw, tooLong, err := readBoundedLine(br)
@@ -147,18 +186,23 @@ func ParseUCI(r io.Reader) (*Config, error) {
 		line := strings.TrimSuffix(string(raw), "\n")
 		line = strings.TrimSuffix(line, "\r")
 		line = strings.ToValidUTF8(line, "\uFFFD")
+		line = stripUCIComment(line)
 
 		// 命名段：config type 'name' / "name" / name，允许行尾空白。
 		if m := reNamedConfig.FindStringSubmatch(line); m != nil {
 			secType := strings.Trim(m[1], "'\"")
 			name := strings.Trim(m[2], "'\"")
+			if _, exists := cfg.Sections[name]; !exists {
+				typeSeq[secType]++
+			}
 			cur = cfg.ensure(name, secType)
 			continue
 		}
-		// 匿名段：config type，按 @type[n] 命名；遇已有同名键则递增序号跳过。
+		// 匿名段：config type，按 @type[n] 命名（n 为其在同类型全部段中的序号）；
+		// 若已有同名键则递增序号跳过，避免覆盖命名段。
 		if m := reAnonConfig.FindStringSubmatch(line); m != nil {
 			secType := strings.Trim(m[1], "'\"")
-			idx := anonSeq[secType]
+			idx := typeSeq[secType]
 			name := fmt.Sprintf("@%s[%d]", secType, idx)
 			for {
 				if _, exists := cfg.Sections[name]; !exists {
@@ -167,7 +211,7 @@ func ParseUCI(r io.Reader) (*Config, error) {
 				idx++
 				name = fmt.Sprintf("@%s[%d]", secType, idx)
 			}
-			anonSeq[secType] = idx + 1
+			typeSeq[secType] = idx + 1
 			cur = cfg.ensure(name, secType)
 			continue
 		}
@@ -251,10 +295,10 @@ func parseExplicitFalse(value string) bool {
 	}
 }
 
-// ValidIfaceName 校验 Linux 接口名：非空、不为 . 或 ..、不以 - 开头、仅含 [A-Za-z0-9_.:@-]。
+// ValidIfaceName 校验 Linux 接口名：非空、不为 . 或 ..、不以 - 开头、不超过 64 字节、仅含 [A-Za-z0-9_.:@-]。
 // 用于拒绝路径穿越/选项注入类配置值。
 func ValidIfaceName(iface string) bool {
-	if iface == "" || iface == "." || iface == ".." || iface[0] == '-' {
+	if iface == "" || iface == "." || iface == ".." || iface[0] == '-' || len(iface) > 64 {
 		return false
 	}
 	for i := 0; i < len(iface); i++ {

@@ -164,7 +164,9 @@ func TestParseUCIMixedAndDuplicateSections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseUCI 返回错误: %v", err)
 	}
-	wantOrder := []string{"main", "@account[0]", "eth0", "@account[1]"}
+	// 匿名段序号与 libuci 一致：按同类型全部段（含命名段）计数，
+	// 因此第二个匿名 account 在顺序上是第 3 个 account 段，即 @account[2]。
+	wantOrder := []string{"main", "@account[0]", "eth0", "@account[2]"}
 	if strings.Join(cfg.Order, ",") != strings.Join(wantOrder, ",") {
 		t.Fatalf("段顺序 = %v, 期望 %v", cfg.Order, wantOrder)
 	}
@@ -175,8 +177,81 @@ func TestParseUCIMixedAndDuplicateSections(t *testing.T) {
 	if eth0.Options["username"] != "u2" || eth0.Options["device_type"] != "ipad" {
 		t.Fatalf("重复命名段应合并选项，得到 %v", eth0.Options)
 	}
-	if cfg.Lookup("@account[1]") == nil || cfg.Lookup("@account[1]").Options["username"] != "u3" {
-		t.Fatalf("第三个 account 段应为 @account[1]，得到 %v", cfg.Order)
+	if cfg.Lookup("@account[2]") == nil || cfg.Lookup("@account[2]").Options["username"] != "u3" {
+		t.Fatalf("第三个 account 段应为 @account[2]，得到 %v", cfg.Order)
+	}
+}
+
+// TestParseUCIAnonymousOrdinalIncludesNamed 校验命名段也计入 @type[n] 序号。
+func TestParseUCIAnonymousOrdinalIncludesNamed(t *testing.T) {
+	text := strings.Join([]string{
+		"config account 'campus'",
+		"\toption username 'named'",
+		"config account",
+		"\toption username 'anon'",
+		"config giwifi 'main'",
+		"\toption enabled '1'",
+		"config status 'status'",
+		"",
+	}, "\n")
+	cfg, err := ParseUCI(strings.NewReader(text))
+	if err != nil {
+		t.Fatalf("ParseUCI 返回错误: %v", err)
+	}
+	if strings.Join(cfg.Order, ",") != "campus,@account[1],main,status" {
+		t.Fatalf("段顺序 = %v", cfg.Order)
+	}
+	if got := cfg.Lookup("@account[1]").Options["username"]; got != "anon" {
+		t.Fatalf("@account[1].username = %q，期望 anon", got)
+	}
+	if cfg.Lookup("@account[0]") != nil {
+		t.Fatal("@account[0] 指向命名段 campus，不应再生成同名匿名段")
+	}
+}
+
+// TestParseUCIInlineComments 校验引号外行内注释被忽略、引号内 # 与转义 # 保留。
+func TestParseUCIInlineComments(t *testing.T) {
+	text := strings.Join([]string{
+		"# 整行注释",
+		"config giwifi 'main' # 段尾注释",
+		"\toption enabled '1' # 开关",
+		"config account 'campus' # 带注释的段",
+		"\toption username 'user' # 行尾",
+		"\toption password 'p#ss' # 单引号内的 # 保留",
+		"\toption device_ua \"UA/1.0 # hash\" # 双引号内的 # 保留",
+		"\toption interface eth0#注释",
+		"\toption device_type 'ipad'\t# 制表符后的注释",
+		"",
+	}, "\n")
+	cfg, err := ParseUCI(strings.NewReader(text))
+	if err != nil {
+		t.Fatalf("ParseUCI 返回错误: %v", err)
+	}
+	if len(cfg.Sections) != 2 {
+		t.Fatalf("应解析 main 与 campus 两段，得到 %v", cfg.Order)
+	}
+	main := cfg.Lookup("main")
+	if main == nil || main.Options["enabled"] != "1" {
+		t.Fatalf("main 段解析错误: %+v", main)
+	}
+	campus := cfg.Lookup("campus")
+	if campus == nil {
+		t.Fatal("带行尾注释的 config account 未识别")
+	}
+	if campus.Type != "account" {
+		t.Fatalf("campus 类型 = %q", campus.Type)
+	}
+	want := map[string]string{
+		"username":    "user",
+		"password":    "p#ss",
+		"device_ua":   "UA/1.0 # hash",
+		"interface":   "eth0",
+		"device_type": "ipad",
+	}
+	for k, v := range want {
+		if got := campus.Options[k]; got != v {
+			t.Errorf("campus.%s = %q，期望 %q", k, got, v)
+		}
 	}
 }
 
@@ -327,7 +402,7 @@ func TestValidIfaceName(t *testing.T) {
 			t.Fatalf("%q 应判定为合法接口名", name)
 		}
 	}
-	invalid := []string{"", ".", "..", "-eth0", "--x", "eth0/1", "eth 0", "接口", "eth0;rm", "eth0|cat", "a\nb", "../etc"}
+	invalid := []string{"", ".", "..", "-eth0", "--x", "eth0/1", "eth 0", "接口", "eth0;rm", "eth0|cat", "a\nb", "../etc", strings.Repeat("a", 65)}
 	for _, name := range invalid {
 		if ValidIfaceName(name) {
 			t.Fatalf("%q 应判定为非法接口名", name)
@@ -526,7 +601,7 @@ func TestLoadAccountsProjection(t *testing.T) {
 	if def.DeviceType != "windows" || def.DeviceUA != "" || def.AutoRebind || !def.Enabled || def.Weight != 1 {
 		t.Fatalf("默认值错误: %+v", def)
 	}
-	if accounts[2].Name != "@account[0]" {
+	if accounts[2].Name != "@account[2]" {
 		t.Fatalf("匿名段命名错误: %q", accounts[2].Name)
 	}
 	if got := LoadAccounts(writeTemp(t, text)); len(got) != 3 {

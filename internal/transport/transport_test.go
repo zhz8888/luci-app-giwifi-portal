@@ -675,3 +675,44 @@ func TestKindOfNonTransportError(t *testing.T) {
 		t.Fatalf("nil 类别 = %q", got)
 	}
 }
+
+// TestIsLocalBindError 校验只有本地地址绑定类 errno 会被归入 KindBind。
+func TestIsLocalBindError(t *testing.T) {
+	cases := []struct {
+		err  error
+		want bool
+	}{
+		{fmt.Errorf("dial: %w", syscall.EADDRNOTAVAIL), true},
+		{fmt.Errorf("dial: %w", syscall.EADDRINUSE), true},
+		{fmt.Errorf("dial: %w", syscall.EINVAL), true},
+		{fmt.Errorf("dial: %w", syscall.ECONNREFUSED), false},
+		{fmt.Errorf("dial: %w", syscall.ETIMEDOUT), false},
+		{errors.New("plain"), false},
+	}
+	for _, tc := range cases {
+		if got := isLocalBindError(tc.err); got != tc.want {
+			t.Errorf("isLocalBindError(%v) = %v，期望 %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+// TestDoSourceIPv4BindFailureIsKindBind 校验 LocalAddr 源 IPv4 绑定失败返回 *BindError/KindBind。
+func TestDoSourceIPv4BindFailureIsKindBind(t *testing.T) {
+	c := New(Options{
+		InterfaceIPv4: func(string) string { return "192.0.2.123" },
+		// 注入无操作 Control，避免真实 SO_BINDTODEVICE 需要 root；只验证 LocalAddr 绑定路径。
+		Control: func(string, string, syscall.RawConn) error { return nil },
+		Timeout: time.Second,
+	})
+	_, err := c.Do(context.Background(), Request{URL: "http://127.0.0.1:1/", Interface: "mwan2", Timeout: time.Second})
+	if err == nil {
+		t.Skip("当前平台允许绑定 192.0.2.123，无法在无特权环境复现源地址绑定失败")
+	}
+	if got := KindOf(err); got != KindBind {
+		t.Fatalf("源 IPv4 绑定失败类别 = %q，期望 %q（err=%v）", got, KindBind, err)
+	}
+	var be *BindError
+	if !errors.As(err, &be) || be.Interface != "mwan2" {
+		t.Fatalf("应保留 *BindError 及接口名: %v", err)
+	}
+}

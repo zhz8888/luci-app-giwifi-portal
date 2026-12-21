@@ -186,7 +186,7 @@ func TestIfaceGateway(t *testing.T) {
 	if gw := n.IfaceGateway(context.Background(), "mwan2"); gw != "10.50.0.1" {
 		t.Fatalf("网关 = %q", gw)
 	}
-	if want := "ip -4 route show default dev mwan2"; got != want {
+	if want := "ip -4 route show default"; got != want {
 		t.Fatalf("argv = %q，期望 %q", got, want)
 	}
 	n2, _, _ := newFakeNetState(t, func(string, []string) ([]byte, error) {
@@ -589,12 +589,12 @@ func TestRecoverInterfaceWithNetifd(t *testing.T) {
 		got = append(got, argsOf(c))
 	}
 	want := []string{
-		"ip -4 route show default dev mwan2",
+		"ip -4 route show default",
 		"ubus call network.interface dump",
 		"ip -4 neigh flush dev mwan2",
 		"ifdown wan2",
 		"ifup wan2",
-		"ip -4 route show default dev mwan2",
+		"ip -4 route show default",
 		"ping -c 1 -W 1 -I mwan2 10.50.0.1",
 	}
 	if strings.Join(got, " | ") != strings.Join(want, " | ") {
@@ -621,13 +621,13 @@ func TestRecoverInterfaceLinkFallback(t *testing.T) {
 		got = append(got, argsOf(c))
 	}
 	want := []string{
-		"ip -4 route show default dev mwan2",
+		"ip -4 route show default",
 		"ubus call network.interface dump",
 		"ip -4 neigh flush dev mwan2",
 		"ip link set mwan2 down",
 		"ip link set mwan2 up",
 		// EnsureDefaultRoute：先查网关，再查 netifd dump（无网关即放弃）。
-		"ip -4 route show default dev mwan2",
+		"ip -4 route show default",
 		"ubus call network.interface dump",
 	}
 	if strings.Join(got, " | ") != strings.Join(want, " | ") {
@@ -925,8 +925,8 @@ func TestLimitedWriter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Write 报错: %v", err)
 	}
-	if n != 4 {
-		t.Fatalf("写入长度 = %d，期望 4", n)
+	if n != 6 {
+		t.Fatalf("Write 应返回原始入参长度 6（超出上限部分有意丢弃），实际 %d", n)
 	}
 	if buf.String() != "abcd" {
 		t.Fatalf("缓冲 = %q", buf.String())
@@ -1010,5 +1010,196 @@ func TestRecoverInterfaceRestoresUpAfterContextCancel(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(got, " | "), "ifup wan2") {
 		t.Fatalf("取消后未执行 ifup: %v", got)
+	}
+}
+
+// TestDefaultGatewayForMultipath 校验多路径默认路由按接口取对应 nexthop 网关，
+// 不再把首行无 via 的 multipath 误判为无网关的点对点路由。
+func TestDefaultGatewayForMultipath(t *testing.T) {
+	out := strings.Join([]string{
+		"default proto 199 metric 0",
+		"\tnexthop via 10.50.0.1 dev mwan2 weight 2",
+		"\tnexthop via 10.60.0.1 dev mwan3 weight 3",
+		"default via 10.60.0.1 dev mwan3 metric 10",
+		"",
+	}, "\n")
+	if gw, ok := defaultGatewayFor(out, "mwan2"); !ok || gw != "10.50.0.1" {
+		t.Fatalf("mwan2 = (%q,%v)，期望 (10.50.0.1,true)", gw, ok)
+	}
+	if gw, ok := defaultGatewayFor(out, "mwan3"); !ok || gw != "10.60.0.1" {
+		t.Fatalf("mwan3 = (%q,%v)，期望 (10.60.0.1,true)", gw, ok)
+	}
+	if gw, ok := defaultGatewayFor(out, "mwan4"); ok || gw != "" {
+		t.Fatalf("未参与默认路由的接口应为 (\"\",false)，实际 (%q,%v)", gw, ok)
+	}
+	// 单行多路径（ip -o 风格）与无 via 的点对点/多路径成员也应正确区分。
+	oneLine := "default proto 199 nexthop via 10.50.0.1 dev mwan2 weight 1 nexthop via 10.60.0.1 dev mwan3 weight 1\n"
+	if gw, ok := defaultGatewayFor(oneLine, "mwan3"); !ok || gw != "10.60.0.1" {
+		t.Fatalf("单行多路径 = (%q,%v)", gw, ok)
+	}
+	p2p := "default dev pppoe-wan scope link\n"
+	if gw, ok := defaultGatewayFor(p2p, "pppoe-wan"); !ok || gw != "" {
+		t.Fatalf("点对点默认路由 = (%q,%v)，期望 (\"\",true)", gw, ok)
+	}
+	if gw, ok := defaultGatewayFor("default via 10.50.0.1 dev mwan2 metric 10\n", "pppoe-wan"); ok || gw != "" {
+		t.Fatalf("其他接口的默认路由不应计入: (%q,%v)", gw, ok)
+	}
+}
+
+// TestIfaceDefaultRouteMultipathCommand 校验查询使用不带旧式 dev 过滤的完整默认路由输出。
+func TestIfaceDefaultRouteMultipathCommand(t *testing.T) {
+	var got string
+	output := "default proto 199 \n\tnexthop via 10.50.0.1 dev mwan2 weight 2 \n\tnexthop via 10.60.0.1 dev mwan3 weight 3 \n"
+	n, _, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		got = name + " " + strings.Join(args, " ")
+		return []byte(output), nil
+	})
+	if gw, exists := n.ifaceDefaultRoute(context.Background(), "mwan2"); !exists || gw != "10.50.0.1" {
+		t.Fatalf("ifaceDefaultRoute = (%q,%v)", gw, exists)
+	}
+	if want := "ip -4 route show default"; got != want {
+		t.Fatalf("argv = %q，期望 %q", got, want)
+	}
+}
+
+// TestIfaceReadyMultipathDoesNotBypassARP 校验 ECMP 生效时仍检查网关邻居状态。
+func TestIfaceReadyMultipathDoesNotBypassARP(t *testing.T) {
+	multipath := "default proto 199 \n\tnexthop via 10.50.0.1 dev mwan2 weight 2 \n\tnexthop via 10.60.0.1 dev mwan3 weight 3 \n"
+	neighFailed := "10.50.0.1 dev mwan2 FAILED\n"
+	n, r, dir := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		switch {
+		case name == "ip" && len(args) >= 3 && args[0] == "-4" && args[1] == "route" && args[2] == "get":
+			return []byte("10.189.1.3 dev mwan2 src 10.50.0.2\n"), nil
+		case name == "ip" && len(args) >= 3 && args[0] == "-4" && args[1] == "route" && args[2] == "show":
+			return []byte(multipath), nil
+		case name == "ip" && len(args) >= 3 && args[0] == "-4" && args[1] == "neigh" && args[2] == "show":
+			return []byte(neighFailed), nil
+		}
+		return nil, nil
+	})
+	makeIface(t, dir, "mwan2", "aa:bb:cc:dd:ee:ff")
+	ready, why := n.IfaceReady(context.Background(), "mwan2", "http://10.189.1.3")
+	if ready || !strings.Contains(why, "ARP FAILED") {
+		t.Fatalf("ECMP 成员网关邻居 FAILED 时不应就绪: (%v,%q)", ready, why)
+	}
+	joined := ""
+	for _, c := range r.snapshot() {
+		joined += argsOf(c) + " | "
+	}
+	if !strings.Contains(joined, "ping -c 1 -W 1 -I mwan2 10.50.0.1") {
+		t.Fatalf("应针对解析出的网关刷新 ARP，实际命令: %s", joined)
+	}
+}
+
+// TestEnsureDefaultRouteMultipathMember 校验已参与 ECMP 的接口不会额外安装单路径默认路由。
+func TestEnsureDefaultRouteMultipathMember(t *testing.T) {
+	multipath := "default proto 199 \n\tnexthop via 10.50.0.1 dev mwan2 weight 2 \n\tnexthop via 10.60.0.1 dev mwan3 weight 3 \n"
+	n, r, _ := newFakeNetState(t, func(string, []string) ([]byte, error) {
+		return []byte(multipath), nil
+	})
+	if !n.EnsureDefaultRoute(context.Background(), "mwan2") {
+		t.Fatal("已参与多路径默认路由的接口应返回 true")
+	}
+	for _, c := range r.snapshot() {
+		if strings.Contains(argsOf(c), "route replace") {
+			t.Fatalf("已有 ECMP 默认路由不应再安装单路径默认路由: %s", argsOf(c))
+		}
+	}
+}
+
+// TestRecoverInterfaceDownFailureReported 校验 down 命令失败时仍尝试拉起并返回错误。
+func TestRecoverInterfaceDownFailureReported(t *testing.T) {
+	dump := `{"interface":[{"interface":"wan2","device":"mwan2","l3_device":"mwan2"}]}`
+	var got []string
+	n, _, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		got = append(got, name+" "+strings.Join(args, " "))
+		if name == "ubus" {
+			return []byte(dump), nil
+		}
+		if name == "ifdown" {
+			return nil, errors.New("ifdown failed")
+		}
+		return nil, nil
+	})
+	n.sleep = func(context.Context, time.Duration) {}
+	executed, err := n.RecoverInterface(context.Background(), "mwan2")
+	if !executed || err == nil || !strings.Contains(err.Error(), "置 down 失败") {
+		t.Fatalf("down 失败应返回 executed=true 与非 nil 错误，实际 (%v,%v)", executed, err)
+	}
+	joined := strings.Join(got, " | ")
+	if !strings.Contains(joined, "ifup wan2") {
+		t.Fatalf("down 结果不确定时必须尽力 ifup 恢复，实际命令: %s", joined)
+	}
+	if strings.Contains(joined, "ping ") {
+		t.Fatalf("复位失败不应继续把流程当作恢复成功: %s", joined)
+	}
+}
+
+// TestRecoverInterfaceLinkDownFailureReported 校验无 netifd 映射时 down 失败同样报错并尝试拉起。
+func TestRecoverInterfaceLinkDownFailureReported(t *testing.T) {
+	var upCalls int
+	n, _, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		if name == "ubus" {
+			return []byte(`{"interface":[]}`), nil
+		}
+		if name == "ip" && len(args) >= 4 && args[len(args)-1] == "down" {
+			return nil, errors.New("down failed")
+		}
+		if name == "ip" && len(args) >= 4 && args[len(args)-1] == "up" {
+			upCalls++
+		}
+		return nil, nil
+	})
+	n.sleep = func(context.Context, time.Duration) {}
+	executed, err := n.RecoverInterface(context.Background(), "mwan2")
+	if !executed || err == nil || !strings.Contains(err.Error(), "置 down 失败") || upCalls != 1 {
+		t.Fatalf("executed=%v err=%v upCalls=%d", executed, err, upCalls)
+	}
+}
+
+// TestRestartLinkSerializedWithRecovery 校验定时重启与 ARP 恢复共用恢复锁，不会交错 down/up。
+func TestRestartLinkSerializedWithRecovery(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	var calls []string
+	n, _, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		mu.Lock()
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		mu.Unlock()
+		if name == "ubus" {
+			return []byte(`{"interface":[{"interface":"wan2","device":"mwan2","l3_device":"mwan2"}]}`), nil
+		}
+		if name == "ifdown" {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		return nil, nil
+	})
+	n.sleep = func(context.Context, time.Duration) {}
+	recoverDone := make(chan struct{})
+	go func() {
+		_, _ = n.RecoverInterface(context.Background(), "mwan2")
+		close(recoverDone)
+	}()
+	<-entered
+	restartDone := make(chan error, 1)
+	go func() { restartDone <- n.RestartLink(context.Background(), "mwan2") }()
+	select {
+	case err := <-restartDone:
+		t.Fatalf("恢复持锁期间 RestartLink 不应并发完成: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-restartDone; err != nil {
+		t.Fatalf("RestartLink 报错: %v", err)
+	}
+	<-recoverDone
+	mu.Lock()
+	joined := strings.Join(calls, " | ")
+	mu.Unlock()
+	if strings.Index(joined, "ifup wan2") > strings.Index(joined, "ip link set mwan2 down") {
+		t.Fatalf("RestartLink 必须在恢复流程完成后再执行 down/up: %s", joined)
 	}
 }

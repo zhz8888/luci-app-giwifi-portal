@@ -130,23 +130,93 @@ func (n *NetState) RouteDev(ctx context.Context, host, iface string) (string, bo
 	return parseField(string(out), "dev"), true
 }
 
+// multipathGatewayFor 从一行或多行 nexthop 描述中选出 dev==iface 的网关。
+// 同时兼容 iproute2 把多个 nexthop 写在同一行或分行的输出。
+func multipathGatewayFor(line, iface string) (string, bool) {
+	normalized := " " + strings.Join(strings.Fields(line), " ") + " "
+	groups := strings.Split(normalized, " nexthop ")
+	for _, group := range groups[1:] {
+		if parseField(group, "dev") == iface {
+			return parseField(group, "via"), true
+		}
+	}
+	return "", false
+}
+
+// hasFieldToken 判断字段序列里是否含指定关键字。
+func hasFieldToken(fields []string, token string) bool {
+	for _, field := range fields {
+		if field == token {
+			return true
+		}
+	}
+	return false
+}
+
+// defaultGatewayFor 从 `ip -4 route show default table main` 的完整输出中
+// 解析指定接口的默认网关。多路径默认路由的首行只有 default/proto/metric，
+// via 与 dev 位于后续 nexthop 行，必须按 dev 选择属于该接口的 nexthop，
+// 不能把首行 via 为空误判为 PPPoE/WireGuard 式无网关默认路由。
+func defaultGatewayFor(out, iface string) (gateway string, exists bool) {
+	inMultipath := false
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "default" {
+			inMultipath = false
+			// 单行多路径输出含 nexthop 关键字，须先于单路径解析处理。
+			if hasFieldToken(fields, "nexthop") {
+				if gw, ok := multipathGatewayFor(line, iface); ok {
+					exists = true
+					if gw != "" {
+						return gw, true
+					}
+				}
+				continue
+			}
+			if dev := parseField(line, "dev"); dev != "" {
+				if dev != iface {
+					continue
+				}
+				exists = true
+				if gw := parseField(line, "via"); gw != "" {
+					return gw, true
+				}
+				continue
+			}
+			// 无 dev 且无内联 nexthop：多路径默认路由首行（via/dev 在后续 nexthop 行）。
+			inMultipath = true
+			continue
+		}
+		if fields[0] == "nexthop" && inMultipath {
+			if gw, ok := multipathGatewayFor(line, iface); ok {
+				exists = true
+				if gw != "" {
+					return gw, true
+				}
+			}
+			continue
+		}
+		inMultipath = false
+	}
+	return "", exists
+}
+
 // ifaceDefaultRoute 返回接口默认路由的 via 地址及是否存在默认路由。
 // 点对点接口（PPPoE/WireGuard 等）的默认路由为 "default dev X"，exists=true 且网关为空。
+// 多路径场景不向 ip 传递 dev 过滤：不同 iproute2 版本对 multipath 的设备过滤行为
+// 不一致，统一读取主表全部默认路由再按 nexthop 的 dev 精确匹配。
 func (n *NetState) ifaceDefaultRoute(ctx context.Context, iface string) (gateway string, exists bool) {
 	if n == nil || !ValidIfaceName(iface) {
 		return "", false
 	}
-	out, err := n.runner(ctx, routeTimeout, "ip", "-4", "route", "show", "default", "dev", iface)
+	out, err := n.runner(ctx, routeTimeout, "ip", "-4", "route", "show", "default")
 	if err != nil {
 		return "", false
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) > 0 && fields[0] == "default" {
-			return parseField(line, "via"), true
-		}
-	}
-	return "", false
+	return defaultGatewayFor(string(out), iface)
 }
 
 // IfaceGateway 返回接口当前默认网关；接口名非法、命令失败、没有网关或点对点默认路由返回空串。
@@ -326,19 +396,30 @@ func (n *NetState) RecoverInterface(ctx context.Context, iface string) (executed
 	netifdIface := n.NetifdInterfaceForDevice(ctx, iface)
 	_, _ = n.runner(ctx, linkTimeout, "ip", "-4", "neigh", "flush", "dev", iface)
 	if netifdIface != "" {
-		if _, downErr := n.runner(ctx, ifdownTimeout, "ifdown", netifdIface); downErr == nil {
-			n.sleep(ctx, time.Second)
+		_, downErr := n.runner(ctx, ifdownTimeout, "ifdown", netifdIface)
+		if downErr != nil {
+			// down 命令失败不等于接口仍为 up（可能已生效后超时）；无条件尽力拉起。
 			if upErr := n.restoreLinkUp(ctx, ifdownTimeout, "ifup", netifdIface); upErr != nil {
-				return true, fmt.Errorf("恢复接口 %s 失败: %w", iface, upErr)
+				return true, fmt.Errorf("恢复接口 %s 失败: 置 down 失败(%v)，拉起失败: %w", iface, downErr, upErr)
 			}
+			return true, fmt.Errorf("恢复接口 %s 失败: 置 down 失败: %w", iface, downErr)
+		}
+		n.sleep(ctx, time.Second)
+		if upErr := n.restoreLinkUp(ctx, ifdownTimeout, "ifup", netifdIface); upErr != nil {
+			return true, fmt.Errorf("恢复接口 %s 失败: %w", iface, upErr)
 		}
 		n.sleep(ctx, 3*time.Second)
 	} else {
-		if _, downErr := n.runner(ctx, linkTimeout, "ip", "link", "set", iface, "down"); downErr == nil {
-			n.sleep(ctx, 2*time.Second)
+		_, downErr := n.runner(ctx, linkTimeout, "ip", "link", "set", iface, "down")
+		if downErr != nil {
 			if upErr := n.restoreLinkUp(ctx, linkTimeout, "ip", "link", "set", iface, "up"); upErr != nil {
-				return true, fmt.Errorf("恢复接口 %s 失败: %w", iface, upErr)
+				return true, fmt.Errorf("恢复接口 %s 失败: 置 down 失败(%v)，拉起失败: %w", iface, downErr, upErr)
 			}
+			return true, fmt.Errorf("恢复接口 %s 失败: 置 down 失败: %w", iface, downErr)
+		}
+		n.sleep(ctx, 2*time.Second)
+		if upErr := n.restoreLinkUp(ctx, linkTimeout, "ip", "link", "set", iface, "up"); upErr != nil {
+			return true, fmt.Errorf("恢复接口 %s 失败: %w", iface, upErr)
 		}
 		n.sleep(ctx, 2*time.Second)
 	}
@@ -358,6 +439,9 @@ func (n *NetState) RestartLink(ctx context.Context, iface string) error {
 	if n == nil || !ValidIfaceName(iface) {
 		return ErrInvalidIface
 	}
+	// 与 RecoverInterface 共用同一把恢复锁，避免定时重启与 ARP 恢复交错操作同一接口。
+	n.recoveryMu.Lock()
+	defer n.recoveryMu.Unlock()
 	if _, err := n.runner(ctx, restartTimeout, "ip", "link", "set", iface, "down"); err != nil {
 		return err
 	}
@@ -586,13 +670,19 @@ type limitedWriter struct {
 
 // Write 实现 io.Writer，超过上限后丢弃后续内容。
 func (l *limitedWriter) Write(p []byte) (int, error) {
+	original := len(p)
 	if l.remaining <= 0 {
-		return len(p), nil
+		return original, nil
 	}
 	if len(p) > l.remaining {
 		p = p[:l.remaining]
 	}
 	n, err := l.w.Write(p)
 	l.remaining -= n
-	return n, err
+	if err != nil {
+		return n, err
+	}
+	// 超出上限的部分被有意丢弃；io.Writer 要求成功时返回原始入参长度，
+	// 否则 os/exec 的 io.Copy 会把短写判为 io.ErrShortWrite，把成功命令误判失败。
+	return original, nil
 }

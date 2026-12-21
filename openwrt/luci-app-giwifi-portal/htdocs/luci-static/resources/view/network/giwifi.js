@@ -101,6 +101,15 @@ function isTruthy(value, fallback) {
 	return /^(1|true|yes|on)$/i.test(String(value));
 }
 
+/*
+ * LuCI 的弹窗标题经 dom.append 以 HTML 写入，动态账号名必须先做文本转义；
+ * 普通弹窗与 stackedMap 的模板字符串标题都依赖这里的转义结果。
+ */
+function escapeHtmlText(value) {
+	return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
 /* 账号接口盒中使用的 GiWiFi 图标。 */
 function ifaceIcon() {
 	return E('img', {
@@ -166,21 +175,37 @@ return view.extend({
 
 		// addZone 把防火墙区域关联的网络设备加入 WAN 候选列表。
 		function addZone(zone) {
+			let zoneHasL3 = false;
 			self.zoneNetworks(zone).forEach(function(net) {
 				if (!net || net.charAt(0) == '@')
 					return;
 
-				push(uci.get('network', net, 'device'));
-				push(uci.get('network', net, 'ifname'));
-				runtimeIfaces.forEach(function(it) {
+				const runtime = runtimeIfaces.filter(function(it) {
+					return it && it.interface == net;
+				});
+				const l3Devs = runtime.map(function(it) {
+					return it.l3_device;
+				}).filter(Boolean);
+
+				if (l3Devs.length) {
+					// PPPoE/WireGuard 等动态接口只暴露承载 IPv4 与默认路由的 L3 设备，
+					// 不把没有地址的下层物理设备混入可选列表。
+					l3Devs.forEach(push);
+					zoneHasL3 = true;
+					return;
+				}
+
+				runtime.forEach(function(it) {
 					if (it && it.interface == net) {
-						push(it.l3_device);
 						push(it.device);
 					}
 				});
+				push(uci.get('network', net, 'device'));
+				push(uci.get('network', net, 'ifname'));
 			});
 
-			push(uci.get('firewall', sid(zone), 'device'));
+			if (!zoneHasL3)
+				push(uci.get('firewall', sid(zone), 'device'));
 		}
 
 		const zones = uci.sections('firewall', 'zone') || [];
@@ -258,14 +283,23 @@ return view.extend({
 			if (/^lan$/i.test(name))
 				return;
 
+			const runtime = runtimeIfaces.filter(function(it) {
+				return it && it.interface == name;
+			});
+			const l3Devs = runtime.map(function(it) {
+				return it.l3_device;
+			}).filter(Boolean);
+
+			if (l3Devs.length) {
+				l3Devs.forEach(push);
+				return;
+			}
+
+			runtime.forEach(function(it) {
+				push(it.device);
+			});
 			push(uci.get('network', name, 'device'));
 			push(uci.get('network', name, 'ifname'));
-			runtimeIfaces.forEach(function(it) {
-				if (it && it.interface == name) {
-					push(it.l3_device);
-					push(it.device);
-				}
-			});
 		});
 
 		return devs;
@@ -434,7 +468,7 @@ return view.extend({
 		s3.modaltitle = function(section_id) {
 			const user = uci.get('giwifi-portal', section_id, 'username');
 
-			return user ? _('Edit Account') + ' - ' + user : _('Add Account');
+			return user ? _('Edit Account') + ' - ' + escapeHtmlText(user) : _('Add Account');
 		};
 
 		o = s3.option(form.DummyValue, '_ifacebox');
