@@ -58,7 +58,7 @@ opkg install \
 
 ### 方式二：在线安装脚本
 
-`scripts/install.sh` 同时支持 OpenWrt **24.10.x（opkg）**与 **25.12.x（apk）**：自动识别包管理器与设备架构，从 GitHub 原始内容地址的 `artifacts/` 目录（直连失败时自动回退到 `https://gh-proxy.com/` 加速链接，或使用 `GIWIFI_BASE` 指定镜像）下载对应格式的 `.ipk` 或 `.apk` 后端、LuCI 与中文翻译包，并分别调用 `opkg install` 或 `apk add`。**使用前需确认所选 Git 分支/标签的仓库中已有对应版本、架构与包格式的 `artifacts/` 产物**：
+`scripts/install.sh` 同时支持 OpenWrt **24.10.x（opkg）**与 **25.12.x（apk）**：自动识别包管理器与设备架构，仅从官方 GitHub 原始内容地址的 `artifacts/` 目录下载对应格式的 `.ipk` 或 `.apk` 后端、LuCI 与中文翻译包，并分别调用 `opkg install` 或 `apk add`。**使用前需确认所选 Git 分支/标签的仓库中已有对应版本、架构与包格式的 `artifacts/` 产物及 `SHA256SUMS`**：
 
 ```sh
 wget -qO- https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh | sh
@@ -70,24 +70,18 @@ wget -qO- https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/
 curl -fsSL https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh | sh
 ```
 
-如无法直连 GitHub，请使用 GitHub 加速前缀 `https://gh-proxy.com/`：
-
-```sh
-wget -qO- 'https://gh-proxy.com/https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh' | sh
-```
-
 可选覆盖变量：
 
 | 变量 | 说明 |
 |:---|:---|
 | `GIWIFI_REF` | 指定使用哪个 git 分支或标签的 `artifacts/`（默认 `main`） |
-| `GIWIFI_BASE` | 指定包含 apk/ipk 文件的镜像/自定义下载前缀 |
-| `GIWIFI_I18N_VERSION` | 覆盖中文翻译包版本（默认使用脚本内置版本） |
+| `GIWIFI_BASE` | 显式指定管理员确认可信的 HTTPS 安装包根地址（不自动回退第三方） |
+| `GIWIFI_I18N_VERSION` | 覆盖中文翻译包版本（默认从 `SHA256SUMS` 读取实际版本） |
 | `GIWIFI_ARCH` | 强制指定 OpenWrt `ARCH_PACKAGES` 值，跳过自动识别 |
 | `GIWIFI_REPO` | 覆盖 GitHub 仓库（默认 `zhz8888/luci-app-giwifi-portal`） |
 | `GIWIFI_VERSION` / `GIWIFI_RELEASE` | 覆盖脚本内置的包版本/发布号 |
 
-脚本在直连失败时会自动回退到 GitHub 加速链接 `https://gh-proxy.com/` 下载安装包；若产物目录存在 `SHA256SUMS`，会逐项校验。未知架构会打印支持表并失败。执行前建议先下载并阅读脚本内容，**使用第三方加速服务时请自行确认其可信度**。
+脚本在安装前强制下载并解析 `SHA256SUMS`，三个包缺任一条目、校验工具缺失或哈希不匹配都会失败退出，不会调用包管理器；下载目录由 `mktemp -d` 创建为 root 私有的随机目录，最终只安装明确列出的三个文件。脚本不再内置任何第三方加速回退；`GIWIFI_I18N_VERSION` 默认由清单中唯一的 `luci-i18n-giwifi-portal-zh-cn-<版本>.<ext>` 条目推导。未知架构会打印支持表并失败。执行前建议先下载并阅读脚本内容，**如显式指定 `GIWIFI_BASE`，请同时自行确认该镜像与传输通道可信**。
 
 如果出现：
 
@@ -95,12 +89,7 @@ wget -qO- 'https://gh-proxy.com/https://raw.githubusercontent.com/zhz8888/luci-a
 SSL error: error:00000005:lib(0)::reason(5)
 ```
 
-通常是 `raw.githubusercontent.com` 被当前网络阻断。可下载发布包手动安装，或改用 GitHub 加速前缀 `https://gh-proxy.com/`（请自行确认第三方加速服务可信）：
-
-```sh
-wget -qO- 'https://gh-proxy.com/https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh' \
-  | GIWIFI_BASE='https://gh-proxy.com/https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/artifacts' sh
-```
+通常是 `raw.githubusercontent.com` 被当前网络阻断。请通过可正常访问的可信网络下载 Release 附件并核对 `SHA256SUMS` 后手动安装；脚本不再自动回退第三方代理。若部署环境已有管理员确认可信的 HTTPS 镜像，可从可信渠道取得安装脚本并显式设置 `GIWIFI_BASE`，脚本仍会强制要求完整的 `SHA256SUMS` 并逐包校验。
 
 ### 方式三：手动安装（离线/自编译）
 

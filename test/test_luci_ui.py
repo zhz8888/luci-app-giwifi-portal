@@ -201,8 +201,11 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("luci-app-giwifi-portal-$VERSION-r$RELEASE.$PKG_EXT", text)
         self.assertNotIn("-all.apk", text)
         self.assertNotIn("-all.ipk", text)
-        self.assertIn("https://gh-proxy.com/", text)
+        self.assertIn("luci-i18n-giwifi-portal-zh-cn-", text)
+        self.assertNotIn("https://gh-proxy.com/", text)
         self.assertNotIn("ghproxy.net", text)
+        for marker in ("SHA256SUMS", "mktemp -d", "sha256sum", "GIWIFI_I18N_VERSION", "manifest_hash"):
+            self.assertIn(marker, text)
         self.assertIn("scripts/install.sh", text)
 
     def test_openwrt_dual_version_support(self):

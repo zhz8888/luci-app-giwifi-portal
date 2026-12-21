@@ -29,6 +29,7 @@ from pathlib import Path
 DEFAULT_SDK_BASE_URL = "https://downloads.openwrt.org/releases"
 DEFAULT_GO_MIRROR = "https://go.dev/dl"
 TARGET = "x86_64"
+OUTPUT_MARKER = ".giwifi-package-output.json"
 
 # 官方预编译 Go 工具链（linux-amd64）SHA256，用于跳过 feed 中耗时的源码级联编译。
 PREBUILT_GO_SHA256 = {
@@ -455,6 +456,53 @@ def choose_package(sdk_dir, extension, version, release, pattern):
     return candidates[0]
 
 
+def release_package_name(label, path, version, release, extension):
+    """把 SDK 原始产物名归一化为仓库发布清单使用的连字符文件名。"""
+    path = Path(path)
+    if label == "backend":
+        return "giwifi-portal-%s-r%s-%s.%s" % (version, release, TARGET, extension)
+    if label == "luci":
+        return "luci-app-giwifi-portal-%s-r%s.%s" % (version, release, extension)
+    if label == "i18n":
+        if extension == "apk":
+            match = re.fullmatch(r"luci-i18n-giwifi-portal-zh-cn-(.+)\.apk", path.name)
+        else:
+            match = re.fullmatch(r"luci-i18n-giwifi-portal-zh-cn_(.+)_all\.ipk", path.name)
+        if not match:
+            raise BuildFailure("无法从翻译包原始文件名解析 PO 版本: %s" % path.name)
+        return "luci-i18n-giwifi-portal-zh-cn-%s.%s" % (match.group(1), extension)
+    raise BuildFailure("未知的软件包角色: %s" % label)
+
+
+def validate_output_directory(output_dir, repo_root):
+    """仅允许写入不存在目录、空目录或带所有权标记且只含脚本产物的旧输出目录。"""
+    output_dir = Path(output_dir).expanduser().resolve()
+    repo_root = Path(repo_root).expanduser().resolve()
+    forbidden = {Path(output_dir.anchor), Path.home().resolve(), repo_root}
+    if output_dir in forbidden:
+        raise BuildFailure("拒绝将受保护路径作为输出目录: %s" % output_dir)
+    if not output_dir.exists():
+        return
+    if not output_dir.is_dir() or output_dir.is_symlink():
+        raise BuildFailure("输出路径已存在但不是普通目录: %s" % output_dir)
+    entries = list(output_dir.iterdir())
+    if not entries:
+        return
+    marker = output_dir / OUTPUT_MARKER
+    try:
+        metadata = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise BuildFailure("输出目录非空且没有本脚本所有权标记，拒绝覆盖: %s" % output_dir) from error
+    if not isinstance(metadata, dict) or metadata.get("generator") != "giwifi-openwrt-packages":
+        raise BuildFailure("输出目录所有权标记无效，拒绝覆盖: %s" % output_dir)
+    allowed = {OUTPUT_MARKER}
+    for entry in entries:
+        if entry.name not in allowed and not entry.is_file():
+            raise BuildFailure("脚本输出目录含未知条目 %s，拒绝整体删除: %s" % (entry.name, output_dir))
+        if entry.name not in allowed and entry.suffix not in (".apk", ".ipk"):
+            raise BuildFailure("脚本输出目录含未知文件 %s，拒绝整体删除: %s" % (entry.name, output_dir))
+
+
 def normalize_member(name):
     """把包内路径归一化为无前导 ./ 的相对路径。"""
     while name.startswith("./"):
@@ -690,18 +738,50 @@ def verify_packages(sdk_dir, extension, version, release, output_dir):
     require(fields.get("Architecture") == arch_all, "i18n 包架构应为 %s: %r" % (arch_all, fields.get("Architecture")))
     require(any("giwifi.zh-cn.lmo" in name for name in i18n_info["payload"]), "i18n 包缺少 giwifi.zh-cn.lmo 翻译载荷: %s" % sorted(i18n_info["payload"]))
 
-    output_dir = Path(output_dir)
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True)
-    exported = []
-    for path in (backend, luci, i18n):
-        target = output_dir / path.name
-        shutil.copy2(path, target)
-        exported.append(target)
-        log("导出软件包: %s（%.1f KiB）" % (target, target.stat().st_size / 1024.0))
+    exported = publish_package_directory(
+        output_dir, (("backend", backend), ("luci", luci), ("i18n", i18n)),
+        version, release, extension, Path(__file__).resolve().parent.parent.parent)
     log("软件包校验全部通过: 格式=%s, 后端=%s, LuCI=%s, i18n=%s" % (extension, backend.name, luci.name, i18n.name))
     return exported
+
+
+def publish_package_directory(output_dir, labeled_packages, version, release, extension, repo_root):
+    """把已校验产物归一化命名后发布到受控输出目录；旧目录须带所有权标记才可替换。"""
+    output_dir = Path(output_dir)
+    exported = []
+    validate_output_directory(output_dir, repo_root)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".%s.tmp-" % output_dir.name, dir=str(output_dir.parent)))
+    backup = None
+    try:
+        os.chmod(staging, 0o755)
+        for label, path in labeled_packages:
+            target = staging / release_package_name(label, path, version, release, extension)
+            if target.exists():
+                raise BuildFailure("发布归一化文件名冲突: %s" % target.name)
+            shutil.copy2(path, target)
+            exported.append(target)
+            log("导出软件包: %s（%.1f KiB）" % (target, target.stat().st_size / 1024.0))
+        marker = staging / OUTPUT_MARKER
+        marker.write_text(json.dumps({"generator": "giwifi-openwrt-packages", "format": extension, "version": version, "release": release}, ensure_ascii=False) + "\n", encoding="utf-8")
+        if output_dir.exists():
+            backup = output_dir.with_name(".%s.old-%d" % (output_dir.name, os.getpid()))
+            if backup.exists():
+                raise BuildFailure("临时备份路径已存在，拒绝覆盖: %s" % backup)
+            os.replace(output_dir, backup)
+        try:
+            os.replace(staging, output_dir)
+        except BaseException:
+            if backup is not None and backup.exists() and not output_dir.exists():
+                os.replace(backup, output_dir)
+            raise
+        if backup is not None:
+            shutil.rmtree(backup)
+    except BaseException:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return [output_dir / path.name for path in exported]
 
 
 def parse_args(argv=None):
@@ -728,6 +808,7 @@ def main(argv=None):
     cache_dir = Path(args.cache_dir).expanduser().resolve()
     repo_root = Path(args.repo_root).expanduser().resolve()
     output_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else repo_root / "dist" / "openwrt-packages" / version
+    validate_output_directory(output_dir, repo_root)
     jobs = args.jobs if args.jobs > 0 else (os.cpu_count() or 2)
     log("开始 OpenWrt %s 软件包构建测试（jobs=%d，缓存 %s）" % (version, jobs, cache_dir))
     log("下载镜像: SDK=%s；GitHub 加速=%s；Go=%s" % (args.sdk_base_url, args.git_mirror or "直连", args.go_mirror))

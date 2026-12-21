@@ -143,11 +143,8 @@ def parse_control_fields(text):
 def render_opkg_index(package_paths):
     """按 OpenWrt 24.10 的 ipkg-make-index.sh 格式生成确定性 Packages 索引。"""
     stanzas = []
-    for path in package_paths:
+    for path in indexable_ipk_paths(package_paths):
         path = Path(path)
-        # 与 OpenWrt 官方脚本一致：内核与 libc 包不写入本地软件源普通索引。
-        if path.name.split("_", 1)[0] in ("kernel", "libc"):
-            continue
         control = read_ipk_control(path)
         fields = parse_control_fields(control)
         for required in ("Package", "Version", "Architecture"):
@@ -170,6 +167,11 @@ def render_opkg_index(package_paths):
         raise SigningError("输入目录没有可写入 opkg 索引的 IPK 软件包")
     # 官方脚本每个包后额外 echo 一个空行，因此文件（含末条记录）以两个 LF 结尾。
     return "".join(stanza + "\n" for stanza in stanzas).encode("utf-8")
+
+
+def indexable_ipk_paths(package_paths):
+    """返回应进入普通 opkg 索引的 IPK；与官方脚本一致排除 kernel/libc。"""
+    return [Path(path) for path in package_paths if Path(path).name.split("_", 1)[0] not in ("kernel", "libc")]
 
 
 def gzip_deterministic(data):
@@ -234,7 +236,7 @@ def sign_apk_packages(staging_dir, package_paths, apk_key, apk_public_key, apk_t
 def sign_opkg_feed(staging_dir, package_paths, opkg_key, opkg_public_key, usign):
     """复制 IPK 原字节到输出目录，生成并 usign 签名 opkg 软件源索引。"""
     copied = []
-    for source in package_paths:
+    for source in indexable_ipk_paths(package_paths):
         target = staging_dir / source.name
         shutil.copy2(str(source), str(target))
         copied.append(target)
@@ -365,9 +367,10 @@ def verify_signed_directory(directory, apk_tool=None, usign=None, apk_public_key
             raise SigningError("usign 签名与公钥指纹不一致")
         entries = parse_opkg_index(packages_bytes)
         names = [entry.get("Package", "") for entry in entries]
-        if len(entries) != len(ipk_paths) or len(set(names)) != len(names):
+        indexed_ipks = indexable_ipk_paths(ipk_paths)
+        if len(entries) != len(indexed_ipks) or len(set(names)) != len(names):
             raise SigningError("Packages 条目与目录内 IPK 数量或包名不一致")
-        expected = {path.name: path for path in ipk_paths}
+        expected = {path.name: path for path in indexed_ipks}
         seen = set()
         for entry in entries:
             filename = entry.get("Filename", "")
