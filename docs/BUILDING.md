@@ -247,7 +247,7 @@ SDK 原始输出位于 `bin/packages/<ARCH_PACKAGES>/`：24.10.x 输出 `.ipk`�
 - LuCI 界面（两代格式各一个）：
   - `artifacts/luci-app-giwifi-portal-1.0.0-r1.apk`（25.12）
   - `artifacts/luci-app-giwifi-portal-1.0.0-r1.ipk`（24.10；SDK 原生名通常为 `luci-app-giwifi-portal_1.0.0-r1_all.ipk`）
-- 中文翻译（两代格式各至少一个）：`artifacts/luci-i18n-giwifi-portal-zh-cn-<PO版本>.apk` 与 `artifacts/luci-i18n-giwifi-portal-zh-cn-<PO版本>.ipk`（例如 `0.261220.61591`；在线安装脚本从 `SHA256SUMS` 中唯一匹配项读取实际版本，可用 `GIWIFI_I18N_VERSION` 显式覆盖）；
+- 中文翻译（两代格式各恰好一个）：`artifacts/luci-i18n-giwifi-portal-zh-cn-<PO版本>.apk` 与 `artifacts/luci-i18n-giwifi-portal-zh-cn-<PO版本>.ipk`（例如 `0.261220.61591`；在线安装脚本从 `SHA256SUMS` 中唯一匹配项读取实际版本，可用 `GIWIFI_I18N_VERSION` 显式覆盖）；发布门禁按同一规则拒绝缺项或同格式的多个版本残留；
 - 源码包（共用）：`artifacts/luci-app-giwifi-portal-1.0.0.zip`。
 
 说明：CI/SDK 导出脚本统一处理命名差异，不再依赖人工改名：后端 APK 的原生文件不含架构后缀，导出时加入 `-<ARCH>` 以支持多架构发布；24.10 原生下划线名归一化为连字符发布名；i18n 保留 feed 的实际 PO 版本。在线安装器强制从可信源的 `SHA256SUMS` 获取这组归一化文件名并逐包核对，缺项即中止。支持的 `<ARCH_PACKAGES>` 见 [CONFIGURATION.md](CONFIGURATION.md#支持架构)。不要生成 `giwifi-portal-*-all.apk` 或 `giwifi-portal-*-all.ipk`：1.0.0 后端是架构相关 ELF，不存在 `all`/`noarch` 后端包。
@@ -335,7 +335,7 @@ python3 scripts/sign_openwrt.py verify --dir dist/signed/24.10.8
 
 1. 校验标签名等于 `v$PKG_VERSION`，并校验后端 Makefile、LuCI Makefile 与前端视图的 `VERSION` 三者一致且等于工作流中的 `PKG_VERSION`；同时校验 `go.mod` 的 Go 版本基线不高于 1.23；
 2. 校验后端 Makefile 不含 `PKGARCH:=all` / `+python3-*` 依赖，包含 Go 打包标记；
-3. 检查 `artifacts/` 中五个架构各自的后端 `.apk` 与 `.ipk`（共 10 个后端包）、两代格式的 LuCI 包、两代格式至少各一个 i18n 包，以及源码 zip 均存在；禁止 `-all.apk` / `-all.ipk` 后端包；
+3. 检查 `artifacts/` 中五个架构各自的后端 `.apk` 与 `.ipk`（共 10 个后端包）、两代格式的 LuCI 包、两代格式各恰好一个简体中文 i18n 包（`luci-i18n-giwifi-portal-zh-cn-*`），以及源码 zip 均存在；禁止 `-all.apk` / `-all.ipk` 后端包；
 4. 生成并校验 `artifacts/SHA256SUMS`（仅覆盖全部 1.0.0 的 apk/ipk 发布资产）；
 5. 运行 `.github/scripts/generate_release_notes.py` 生成中文 `release-notes.md`（UTF-8、LF），再由 `softprops/action-gh-release@v3` 创建 GitHub Release：使用中文发布标题，通过 `body_path` 读取该发布说明，并上传上述全部产物与 `SHA256SUMS`（`fail_on_unmatched_files: true` 确保清单中的附件全部存在）。
 

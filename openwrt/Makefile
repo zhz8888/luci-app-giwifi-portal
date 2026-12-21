@@ -92,19 +92,20 @@ define Package/giwifi-portal/conffiles
 /etc/config/giwifi-portal
 endef
 
-# 启动策略：全新安装（apk/ipk）不自动启动服务；升级后保持原先的启用状态，
-# 若原先启用则重启服务实例。
+# 启动策略：全新安装与升级都启用服务包装脚本并调用 init。默认 enabled=0 时
+# start_service 只注册 procd 服务与配置变更触发器，不创建守护实例；这样用户
+# 首次在 LuCI 打开总开关并“保存并应用”时 reload 触发器已经存在，可以立即启动。
+# 升级时调用 restart，让新二进制按原有配置状态生效（有启用账号才运行实例）。
 define Package/giwifi-portal/postinst
 #!/bin/sh
 [ "$${IPKG_NO_SCRIPT:-0}" = "1" ] && exit 0
 [ -n "$${IPKG_INSTROOT}" ] && [ "$${IPKG_INSTROOT}" != "/" ] && exit 0
+/etc/init.d/giwifi-portal enable 2>/dev/null || true
 if [ "$${PKG_UPGRADE:-0}" = "1" ] || [ "$${IPKG_UPGRADE:-0}" = "1" ]; then
-    if [ "$$(uci get giwifi-portal.main.enabled 2>/dev/null)" = "1" ]; then
-        /etc/init.d/giwifi-portal enable 2>/dev/null || true
-        if uci show giwifi-portal 2>/dev/null | grep -q "^giwifi-portal\..*=account"; then
-            /etc/init.d/giwifi-portal restart 2>/dev/null || true
-        fi
-    fi
+    /etc/init.d/giwifi-portal restart 2>/dev/null || true
+else
+    # 全新安装：start 即使因默认禁用而不建实例，rc_procd 仍会注册 procd 触发器。
+    /etc/init.d/giwifi-portal start 2>/dev/null || true
 fi
 exit 0
 endef

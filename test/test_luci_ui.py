@@ -92,6 +92,12 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("restore_original_defaults", script)
         self.assertIn("restore_hash_policy", script)
         self.assertNotIn("ip route del default 2>/dev/null", script)
+        # 恢复只允许 0..3 的合法 sysctl 原值；陈旧快照只能用 add 补缺，不能 replace 覆盖现行默认路由。
+        self.assertIn("0|1|2|3)", script)
+        self.assertIn("ip -4 route add $line", script)
+        self.assertNotIn("ip -4 route replace $line", script)
+        self.assertIn('metric == "" || metric == "0"', script)
+        self.assertIn('operstate', script)
         sysctl = (ROOT / "openwrt" / "files" / "99-giwifi-ecmp.conf").read_text(encoding="utf-8")
         active = [line for line in sysctl.splitlines() if line.strip() and not line.lstrip().startswith("#")]
         self.assertEqual(active, [], "sysctl 模板不得在插件未启用时无条件生效")
@@ -207,6 +213,23 @@ class LuCIPackageTest(unittest.TestCase):
         for marker in ("SHA256SUMS", "mktemp -d", "sha256sum", "GIWIFI_I18N_VERSION", "manifest_hash"):
             self.assertIn(marker, text)
         self.assertIn("scripts/install.sh", text)
+        # 自定义镜像根必须为 HTTPS；不可因一次错配把清单与安装包一起暴露给明文中间人。
+        self.assertIn('https://?*) ;;', text)
+
+    def test_first_install_registration_and_release_i18n_contract(self):
+        """验证全新安装会注册 procd 配置触发器，且发布门禁与安装器对 i18n 的要求一致。"""
+        makefile = BACKEND_MAKEFILE.read_text(encoding="utf-8")
+        postinst = makefile.split("define Package/giwifi-portal/postinst", 1)[1].split("endef", 1)[0]
+        self.assertIn("/etc/init.d/giwifi-portal enable", postinst)
+        self.assertIn("/etc/init.d/giwifi-portal start", postinst)
+        self.assertIn("/etc/init.d/giwifi-portal restart", postinst)
+        self.assertIn("PKG_UPGRADE", postinst)
+        self.assertIn("IPKG_UPGRADE", postinst)
+        self.assertNotIn("uci show giwifi-portal", postinst)
+        release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("I18N_GLOB: 'luci-i18n-giwifi-portal-zh-cn-*'", release)
+        self.assertIn('if [ "$i18n_count" -ne 1 ]', release)
+        self.assertNotIn('if [ "$i18n_count" -lt 1 ]', release)
 
     def test_openwrt_dual_version_support(self):
         """验证 Go 版本基线、CI 与发布流程同时覆盖 24.10.x（opkg/ipk）与 25.12.x（apk）。"""
@@ -425,6 +448,22 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertNotIn("stylesheet", text)
         self.assertNotIn("innerHTML", text)
         self.assertNotIn("'style':", text)
+
+        # 弹窗标题由 LuCI 以 HTML 写入，账号名必须转义；stacked 与普通弹窗共用该转义结果。
+        self.assertIn("function escapeHtmlText(value)", text)
+        self.assertIn("escapeHtmlText(user)", text)
+        modal_title = text[text.index("s3.modaltitle = function"):]
+        modal_title = modal_title[:modal_title.index("};")]
+        self.assertIn("+ escapeHtmlText(user)", modal_title)
+        self.assertNotIn("+ user", modal_title)
+
+        # 动态 L3 接口只能暴露承载 IPv4/默认路由的 l3_device，不回退混入同接口的下层 device。
+        self.assertIn("const l3Devs = runtime.map(function(it)", text)
+        wan_zone = text[text.index("function addZone(zone)"):]
+        wan_zone = wan_zone[:wan_zone.index("const zones = uci.sections")]
+        self.assertIn("if (l3Devs.length)", wan_zone)
+        self.assertIn("l3Devs.forEach(push)", wan_zone)
+        self.assertIn("if (!zoneHasL3)", wan_zone)
 
         # 只使用 LuCI/Bootstrap 自带类名，视图不引入主题专属选择器或自定义类名。
         allowed = {
