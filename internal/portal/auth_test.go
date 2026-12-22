@@ -244,7 +244,12 @@ func TestNeedsRebindMatrix(t *testing.T) {
 		},
 		{
 			name: "banned_word_wins",
-			resp: AuthResponse{Info: "账号已被封禁，设备数超限", ReasonCode: 43, HasReasonCode: true},
+			resp: AuthResponse{Info: "账号已被封禁，设备数超限", RC: 2, HasRC: true, ReasonCode: 43, HasReasonCode: true},
+			want: false,
+		},
+		{
+			name: "banned_hotspot_wins_over_rc43",
+			resp: AuthResponse{Info: "检测到热点共享，15分钟内请勿重试", RC: 2, HasRC: true, ReasonCode: 43, HasReasonCode: true},
 			want: false,
 		},
 		{

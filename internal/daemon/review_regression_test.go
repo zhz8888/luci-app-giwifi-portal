@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,6 +79,8 @@ func TestIsRecoverableLoginErrorClassification(t *testing.T) {
 		{"context超时", context.DeadlineExceeded, false},
 		{"网络", &transport.Error{Kind: transport.KindNetwork}, true},
 		{"超时", &transport.Error{Kind: transport.KindTimeout}, true},
+		// 真实 http.Client 超时的 Err 保留 context.DeadlineExceeded；KindTimeout 仍应可恢复。
+		{"包装 deadline 的真实超时", &transport.Error{Kind: transport.KindTimeout, Err: errors.Join(errors.New("request failed"), context.DeadlineExceeded)}, true},
 		{"主机不可达", &transport.Error{Kind: transport.KindHostUnreach}, true},
 		{"绑定失败", &transport.Error{Kind: transport.KindBind}, true},
 		{"普通测试桩网络错误", errors.New("simulated network down"), true},
@@ -85,6 +89,29 @@ func TestIsRecoverableLoginErrorClassification(t *testing.T) {
 		if got := isRecoverableLoginError(tc.err); got != tc.want {
 			t.Errorf("%s: isRecoverableLoginError = %v，期望 %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestRealRequestTimeoutIsRecoverable 使用真实传输层与慢 HTTP 服务验证超时错误链。
+func TestRealRequestTimeoutIsRecoverable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	client := transport.New(transport.Options{Timeout: 30 * time.Millisecond})
+	ctx := context.Background()
+	_, err := client.Do(ctx, transport.Request{URL: srv.URL, Timeout: 30 * time.Millisecond})
+	if err == nil {
+		t.Fatal("慢服务请求应超时")
+	}
+	if transport.KindOf(err) != transport.KindTimeout || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("真实超时错误链不符: kind=%q err=%v", transport.KindOf(err), err)
+	}
+	if !isRecoverableLoginError(err) {
+		t.Fatalf("调用方上下文仍有效时，真实请求超时应可恢复: %v", err)
 	}
 }
 

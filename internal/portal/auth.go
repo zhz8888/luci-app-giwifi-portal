@@ -64,6 +64,16 @@ func LooksLikeBindHint(text string) bool {
 	return false
 }
 
+// hasHint 判断小写化后的文案是否包含任一提示词。
+func hasHint(lowerText string, hints []string) bool {
+	for _, k := range hints {
+		if strings.Contains(lowerText, k) {
+			return true
+		}
+	}
+	return false
+}
+
 // AuthResponse 是 authLogin/reBindMac 响应的解析结果。
 type AuthResponse struct {
 	// OK 表示认证成功（data.resultCode==1 或顶层 status==1）。
@@ -317,10 +327,15 @@ func ParseAuthResponse(raw []byte) (AuthResponse, error) {
 //
 // 封禁/停用类文案优先排除。缺少 bindmac 的情况由调用方给出专用文案。
 func (r AuthResponse) NeedsRebind() bool {
+	lowerInfo := strings.ToLower(r.Info)
+	// 封禁/停用/风控类提示拥有最高优先级，reasoncode=43 也不能绕过。
+	if hasHint(lowerInfo, BanHints) {
+		return false
+	}
 	if r.HasReasonCode && r.RC == 2 && r.ReasonCode == 43 {
 		return true
 	}
-	if !LooksLikeBindHint(r.Info) {
+	if !hasHint(lowerInfo, BindHints) {
 		return false
 	}
 	if r.HasReasonCode && noRebindRC[r.ReasonCode] {

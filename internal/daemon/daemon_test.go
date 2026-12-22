@@ -256,7 +256,12 @@ func TestWatchdogCleanupDispatchAndTmpSkip(t *testing.T) {
 	}
 	foreign := filepath.Join(queueDir, "foreign file")
 	_ = os.WriteFile(foreign, []byte("old"), 0o644)
-	_ = os.WriteFile(filepath.Join(queueDir, "eth0.tmp"), []byte("tmp"), 0o644)
+	staleTmp := filepath.Join(queueDir, "eth0.tmp")
+	_ = os.WriteFile(staleTmp, []byte("tmp"), 0o644)
+	old := time.Now().Add(-2 * queueTempStaleAfter)
+	if err := os.Chtimes(staleTmp, old, old); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
 	app, out := newTestApp(t, p, defaultTestAccounts(), nil)
 	app.WatchdogInterval = 20 * time.Millisecond
 	ch := make(chan struct{}, 1)
@@ -320,6 +325,51 @@ func TestWatchdogCleanupDispatchAndTmpSkip(t *testing.T) {
 	}
 }
 
+// TestWatchdogStartupCleansOnlyStaleTemp 验证并发入队新写的临时文件不会被启动清理删除。
+func TestWatchdogStartupCleansOnlyStaleTemp(t *testing.T) {
+	p := newMockPortal(t)
+	queueDir := filepath.Join(t.TempDir(), "queue")
+	t.Setenv("GIWIFI_RELOGIN_TRIGGER_DIR", queueDir)
+	if err := os.MkdirAll(queueDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	stale := filepath.Join(queueDir, ".eth0.stale.tmp")
+	fresh := filepath.Join(queueDir, ".eth0.live.tmp")
+	for _, path := range []string{stale, fresh} {
+		if err := os.WriteFile(path, []byte("in-progress"), 0o644); err != nil {
+			t.Fatalf("写入临时文件失败: %v", err)
+		}
+	}
+	old := time.Now().Add(-2 * queueTempStaleAfter)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+	app, _ := newTestApp(t, p, defaultTestAccounts(), nil)
+	app.WatchdogInterval = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{}, 1)
+	go func() { app.runWatchdog(ctx, map[string]chan struct{}{}); done <- struct{}{} }()
+	if !waitUntil(t, 2*time.Second, func() bool {
+		_, errStale := os.Stat(stale)
+		return errStale != nil
+	}) {
+		cancel()
+		<-done
+		t.Fatal("启动清理应删除超过时限的孤儿临时文件")
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		cancel()
+		<-done
+		t.Fatalf("启动清理误删了刚创建的入队临时文件: %v", err)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchdog 未随取消退出")
+	}
+}
+
 // TestCLILoginAlreadyOnlineEnqueuesWhenDaemonRuns 验证CLI 登录已在线入队当守护进程运行相关行为。
 func TestCLILoginAlreadyOnlineEnqueuesWhenDaemonRuns(t *testing.T) {
 	p := newMockPortal(t)
@@ -344,6 +394,65 @@ func TestCLILoginAlreadyOnlineEnqueuesWhenDaemonRuns(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(queueDir, "eth0"))
 	if err != nil || string(raw) != "eth0" {
 		t.Fatalf("队列触发文件不符: %q err=%v", raw, err)
+	}
+}
+
+// TestCLILoginOfflineAndEnqueueFailureRespectDaemonOwnership 验证守护运行时 CLI 不并发认证。
+func TestCLILoginOfflineAndEnqueueFailureRespectDaemonOwnership(t *testing.T) {
+	t.Run("离线账号也入队", func(t *testing.T) {
+		p := newMockPortal(t)
+		p.online = false
+		queueDir := filepath.Join(t.TempDir(), "queue")
+		t.Setenv("GIWIFI_RELOGIN_TRIGGER_DIR", queueDir)
+		accts := defaultTestAccounts()
+		accts[0].iface = "eth0"
+		app, out := newTestApp(t, p, accts, func(o *Options) {
+			o.IsDaemonRunning = func() bool { return true }
+		})
+		app.Net = &fakeNet{ready: true}
+		if rc := app.Execute(context.Background(), []string{"login"}); rc != 0 {
+			t.Fatalf("离线登录入队 rc=%d 输出:\n%s", rc, out.String())
+		}
+		if p.authCount != 0 || p.logoutCount != 0 {
+			t.Fatalf("不应与守护并发认证: auth=%d logout=%d", p.authCount, p.logoutCount)
+		}
+		if !strings.Contains(out.String(), "当前离线，已提交重登任务") {
+			t.Fatalf("输出缺少入队结果:\n%s", out.String())
+		}
+		raw, err := os.ReadFile(filepath.Join(queueDir, "eth0"))
+		if err != nil || string(raw) != "eth0" {
+			t.Fatalf("离线账号触发文件不符: %q err=%v", raw, err)
+		}
+	})
+	for _, online := range []bool{false, true} {
+		name := "离线"
+		if online {
+			name = "在线"
+		}
+		t.Run("入队失败不本地认证-"+name, func(t *testing.T) {
+			p := newMockPortal(t)
+			p.online = online
+			badQueue := filepath.Join(t.TempDir(), "blocked")
+			if err := os.WriteFile(badQueue, []byte("not a directory"), 0o644); err != nil {
+				t.Fatalf("准备阻塞路径失败: %v", err)
+			}
+			t.Setenv("GIWIFI_RELOGIN_TRIGGER_DIR", badQueue)
+			accts := defaultTestAccounts()
+			accts[0].iface = "eth0"
+			app, out := newTestApp(t, p, accts, func(o *Options) {
+				o.IsDaemonRunning = func() bool { return true }
+			})
+			app.Net = &fakeNet{ready: true}
+			if rc := app.Execute(context.Background(), []string{"login"}); rc == 0 {
+				t.Fatalf("入队失败应返回非零；输出:\n%s", out.String())
+			}
+			if p.authCount != 0 || p.logoutCount != 0 {
+				t.Fatalf("入队失败不得回退为并发认证: auth=%d logout=%d", p.authCount, p.logoutCount)
+			}
+			if !strings.Contains(out.String(), "提交重登任务失败") {
+				t.Fatalf("输出缺少入队失败原因:\n%s", out.String())
+			}
+		})
 	}
 }
 

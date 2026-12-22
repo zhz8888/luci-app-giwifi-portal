@@ -292,6 +292,10 @@ func (a *App) reloginTriggerDir() string {
 // accountQueuePrefix 是账号级队列键的保留前缀，含接口名校验不允许的 '='，不会与接口名冲突。
 const accountQueuePrefix = "=account="
 
+// queueTempStaleAfter 是启动清理孤儿临时文件的最小年龄；仍在写入的 CLI
+// 临时文件通常只存在很短时间，不能因守护刚启动就将其删除。
+const queueTempStaleAfter = time.Minute
+
 // accountQueueKey 把无绑定接口的账号段名散列为固定长度、无路径语义的队列键。
 func accountQueueKey(name string) string {
 	sum := sha256.Sum256([]byte(name))
@@ -387,15 +391,21 @@ func (a *App) runWatchdog(ctx context.Context, triggers map[string]chan struct{}
 		return
 	}
 	defer q.Close()
-	// 启动时只清理本插件命名格式的半成品临时文件，保留任何未知条目。
+	// 启动时只清理本插件命名格式且已超过安全年龄的孤儿临时文件，保留任何未知条目。
 	// 已原子发布的队列键必须留给下面的 scan 投递：CLI 在新实例启动后可能已看到
 	// 守护进程并成功入队，若无条件删除最终文件会丢失“已提交”的重登请求。
 	if entries, err := q.ReadDir(); err == nil {
+		now := a.Now()
 		for _, e := range entries {
 			name := e.Name()
-			if !e.IsDir() && isQueueTempName(name) {
-				_ = q.Remove(name)
+			if e.IsDir() || !isQueueTempName(name) {
+				continue
 			}
+			info, infoErr := e.Info()
+			if infoErr != nil || now.Sub(info.ModTime()) < queueTempStaleAfter {
+				continue
+			}
+			_ = q.Remove(name)
 		}
 	}
 	scan := func() {
