@@ -27,9 +27,9 @@ ensure_private_dir() {
     local dir="$1" owner mode
     [ ! -L "$dir" ] || return 1
     if [ ! -d "$dir" ]; then
-        [ ! -L "$dir" ] && [ ! -e "$dir" ] || return 1
         if ! (umask 077; mkdir -m 700 "$dir" 2>/dev/null); then
-            # 并发首次启动可能由另一个 root 进程刚创建成功；继续统一验证。
+            # mkdir 失败可能是并发首次启动时另一个 root 进程刚创建成功；
+            # 只有路径现在确为普通目录才继续统一校验，绝不再因创建竞态在拿锁前退出。
             [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
         fi
     fi

@@ -164,20 +164,44 @@ func FormatLine(now string, ok bool, info, action, label string) string {
 }
 
 // sanitizeLogField 将换行、回车、行分隔符和控制字符替换为空格，并在超过字节预算时
-// 以省略号截断到合法 UTF-8 边界，防止日志行伪造与终端转义注入。
+// 以省略号截断到合法 UTF-8 边界，防止日志行伪造与终端转义注入。返回值为合法 UTF-8，
+// 且正数 maxBytes 下输出字节数严格不超过该预算（不足省略号空间时不追加省略号）。
 func sanitizeLogField(s string, maxBytes int) string {
-	var b strings.Builder
+	out := make([]byte, 0, maxBytes)
+	if maxBytes <= 0 {
+		out = make([]byte, 0, len(s))
+	}
 	for _, r := range s {
 		if r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029' || unicode.IsControl(r) {
 			r = ' '
 		}
-		if maxBytes > 0 && b.Len()+utf8.RuneLen(r) > maxBytes {
-			b.WriteString("…")
-			break
+		need := utf8.RuneLen(r)
+		if maxBytes > 0 && len(out)+need > maxBytes {
+			if maxBytes >= len("…") {
+				limit := maxBytes - len("…")
+				if len(out) > limit {
+					cut := limit
+					for cut > 0 && cut < len(out) && !utf8.RuneStart(out[cut]) {
+						cut--
+					}
+					out = out[:cut]
+				}
+				out = append(out, "…"...)
+			} else {
+				cut := maxBytes
+				if cut > len(out) {
+					cut = len(out)
+				}
+				for cut > 0 && cut < len(out) && !utf8.RuneStart(out[cut]) {
+					cut--
+				}
+				out = out[:cut]
+			}
+			return string(out)
 		}
-		b.WriteRune(r)
+		out = utf8.AppendRune(out, r)
 	}
-	return b.String()
+	return string(out)
 }
 
 // Write 追加一条认证日志；任何 I/O 错误都静默忽略，不会 panic，也不会破坏原日志。

@@ -293,6 +293,11 @@ func (a *App) reloginTriggerDir() string {
 // accountQueuePrefix 是账号级队列键的保留前缀，含接口名校验不允许的 '='，不会与接口名冲突。
 const accountQueuePrefix = "=account="
 
+// queueTempPrefix 是入队临时文件的保留前缀，含接口名校验不允许的 '=' 且以 '.' 开头；
+// 以它为前缀的名称不可能是 isQueueEntryName 认可的最终触发键，避免合法接口名（包括以 .tmp 结尾的名称）
+// 被临时文件规则误判。
+const queueTempPrefix = ".=tmp="
+
 // queueTempStaleAfter 是启动清理孤儿临时文件的最小年龄；仍在写入的 CLI
 // 临时文件通常只存在很短时间，不能因守护刚启动就将其删除。
 const queueTempStaleAfter = time.Minute
@@ -331,17 +336,21 @@ func isQueueEntryName(name string) bool {
 	return config.ValidIfaceName(name)
 }
 
-// isQueueTempName 判断创建中的临时文件是否由本插件命名（不以未知文件冒险清理）。
+// isQueueTempName 判断创建中的临时文件是否由本插件按 queueTempPrefix + <队列键> + '=' + 随机后缀命名；
+// 只识别本插件的新临时命名，不以未知文件或合法最终触发键冒险清理。
 func isQueueTempName(name string) bool {
-	if !strings.HasSuffix(name, ".tmp") || len(name) <= len(".tmp") {
+	if !strings.HasPrefix(name, queueTempPrefix) {
 		return false
 	}
-	body := strings.TrimSuffix(name, ".tmp")
-	body = strings.TrimPrefix(body, ".")
-	if i := strings.IndexByte(body, '.'); i > 0 {
-		body = body[:i]
+	body := strings.TrimPrefix(name, queueTempPrefix)
+	sep := strings.LastIndexByte(body, '=')
+	if sep <= 0 || sep >= len(body)-1 {
+		return false
 	}
-	return isQueueEntryName(body)
+	if body[sep+1:] == "" {
+		return false
+	}
+	return isQueueEntryName(body[:sep])
 }
 
 // enqueueRelogin 用唯一临时文件加原子 rename 写入一个队列键，供账号自己的 watchdog 消费。
@@ -356,7 +365,7 @@ func (a *App) enqueueRelogin(acct config.Account) bool {
 		return false
 	}
 	defer q.Close()
-	tmp, err := os.CreateTemp(q.path, "."+key+".*.tmp")
+	tmp, err := os.CreateTemp(q.path, queueTempPrefix+key+"=*")
 	if err != nil {
 		return false
 	}
@@ -416,7 +425,9 @@ func (a *App) runWatchdog(ctx context.Context, triggers map[string]chan struct{}
 		}
 		for _, e := range entries {
 			name := e.Name()
-			if e.IsDir() || strings.HasSuffix(name, ".tmp") || !isQueueEntryName(name) {
+			// 临时文件使用含 '=' 的保留前缀，isQueueEntryName 不会接受它；
+			// 最终触发键即使以 .tmp 结尾也必须正常分发。
+			if e.IsDir() || !isQueueEntryName(name) {
 				continue
 			}
 			if ch, ok := triggers[name]; ok {

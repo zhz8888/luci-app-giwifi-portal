@@ -17,10 +17,12 @@ import (
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/transport"
 )
 
-// loginFailureNetwork 标记可恢复的网络类登录失败，供重登流程识别并触发接口恢复。
+// loginFailureNetwork 是网络类登录失败展示给用户与日志的文案，也用于自动轮询的普通退避输入；
+// 是否触发重登接口恢复由内部独立的 recoverable 标志决定，不能依赖本字符串比较。
 const loginFailureNetwork = "network error"
 
-// reloginFailureIfaceUnavailable 标记绑定接口尚未就绪，供重登流程决定是否等待接口恢复。
+// reloginFailureIfaceUnavailable 是绑定接口尚未就绪时展示给用户的文案；
+// 对应恢复资格同样由内部独立的 recoverable 标志表达，避免与 Portal 原始 info 发生文案碰撞。
 const reloginFailureIfaceUnavailable = "interface unavailable"
 
 // protocolFailureError 标记 Portal 业务协议类失败（HTTP 状态码、非 JSON、
@@ -498,9 +500,9 @@ func (a *App) logoutAttempt(ctx context.Context, baseURL string, acct config.Acc
 	return 1, nil
 }
 
-// tryLogin 执行一次登录尝试。可恢复的网络失败返回 (false, loginFailureNetwork) 以触发接口恢复重试；
-// HTTP/协议等非网络失败保留真实原因作为 info，不再伪装成网络异常。
-func (a *App) tryLogin(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
+// tryLogin 执行一次登录尝试。第三个返回值仅在传输层可恢复网络故障且调用方上下文仍有效时为 true；
+// HTTP/协议等非网络失败以及调用方取消都保留真实原因作为 info，不用展示文案充当内部哨兵。
+func (a *App) tryLogin(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string, bool) {
 	ok, info, err := a.doLogin(ctx, baseURL, acct, sess)
 	if err != nil {
 		reason := a.netErrorText(baseURL, acct, err)
@@ -508,37 +510,45 @@ func (a *App) tryLogin(ctx context.Context, baseURL string, acct config.Account,
 		// 仅当调用方上下文仍有效时才把传输错误视为可通过恢复 WAN 重试的故障；
 		// 服务停止/调用方 deadline 到期时不得触发接口恢复。
 		if ctx.Err() == nil && isRecoverableLoginError(err) {
-			return false, loginFailureNetwork
+			return false, loginFailureNetwork, true
 		}
-		return false, reason
+		return false, reason, false
 	}
-	return ok, info
+	return ok, info, false
 }
 
 // loginWithRetry 在 Portal 限流提示时等待 6 秒重试一次。
 // 限流提示来自 Portal 返回的原始 info（中文），匹配词保持原样，不随日志文案翻译。
-func (a *App) loginWithRetry(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
-	ok, info := a.tryLogin(ctx, baseURL, acct, sess)
+func (a *App) loginWithRetry(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string, bool) {
+	ok, info, recoverable := a.tryLogin(ctx, baseURL, acct, sess)
 	if ok {
-		return true, info
+		return true, info, false
 	}
 	if strings.Contains(info, "频繁") || strings.Contains(info, "5秒后再试") {
 		a.printf("[%s] Too many attempts; waiting 6 seconds before retrying authentication\n", accountLabel(acct))
 		if err := a.Sleep(ctx, 6*time.Second); err != nil {
-			return false, info
+			return false, err.Error(), false
 		}
-		ok, info = a.tryLogin(ctx, baseURL, acct, sess)
+		return a.tryLogin(ctx, baseURL, acct, sess)
 	}
-	return ok, info
+	return false, info, recoverable
 }
 
 // reloginOnce 在接口就绪后检查在线状态，必要时先注销再重登。
-func (a *App) reloginOnce(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
+// 第三个返回值表示失败是否属于可触发接口恢复的类别（接口未就绪或仍有效上下文下的网络错误），
+// 与展示给用户的 info 文本解耦；取消、业务或协议失败绝不因文案碰巧相同而触发恢复。
+func (a *App) reloginOnce(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string, bool) {
 	label := accountLabel(acct)
+	if err := ctx.Err(); err != nil {
+		return false, err.Error(), false
+	}
 	ready, why := a.Net.IfaceReady(ctx, acct.Interface, baseURL)
 	if !ready {
 		a.printf("[%s] Relogin skipped: %s\n", label, why)
-		return false, reloginFailureIfaceUnavailable
+		if err := ctx.Err(); err != nil {
+			return false, err.Error(), false
+		}
+		return false, reloginFailureIfaceUnavailable, true
 	}
 	online := false
 	var err error
@@ -549,13 +559,16 @@ func (a *App) reloginOnce(ctx context.Context, baseURL string, acct config.Accou
 	}
 	if err != nil {
 		a.printf("[%s] Pre-relogin check error: %s\n", label, err.Error())
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr.Error(), false
+		}
 		online = false
 	}
 	if online {
 		a.printf("[%s] Currently online; starting relogin\n", label)
 		a.cmdLogout(ctx, baseURL, acct)
 		if err := a.Sleep(ctx, 3*time.Second); err != nil {
-			return false, loginFailureNetwork
+			return false, err.Error(), false
 		}
 	} else {
 		a.printf("[%s] Currently offline; logging in directly\n", label)
@@ -563,22 +576,26 @@ func (a *App) reloginOnce(ctx context.Context, baseURL string, acct config.Accou
 	return a.loginWithRetry(ctx, baseURL, acct, sess)
 }
 
-// forceRelogin 强制注销后登录；网络异常时重启接口并重试一次。
+// forceRelogin 强制注销后登录；仅在上下文仍有效且遇到可恢复网络错误或接口未就绪时重启接口并重试一次。
 func (a *App) forceRelogin(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
 	label := accountLabel(acct)
-	ok, info := a.reloginOnce(ctx, baseURL, acct, sess)
-	if !ok && (info == loginFailureNetwork || info == reloginFailureIfaceUnavailable) {
-		a.printf("[%s] Relogin failed (%s); restarting interface %s and retrying\n", label, info, acct.Interface)
-		if executed, recoverErr := a.Net.RecoverInterface(ctx, acct.Interface); recoverErr != nil {
-			a.printf("[%s] Interface %s recovery failed: %s\n", label, acct.Interface, recoverErr.Error())
-		} else if !executed {
-			a.printf("[%s] Interface %s is being recovered by another account; waiting for recovery to finish\n", label, acct.Interface)
-		}
-		ready, why := a.Net.WaitIfaceReady(ctx, acct.Interface, baseURL, 30*time.Second)
-		if ready {
-			ok, info = a.reloginOnce(ctx, baseURL, acct, sess)
+	ok, info, recoverable := a.reloginOnce(ctx, baseURL, acct, sess)
+	if !ok && recoverable {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			info = ctxErr.Error()
 		} else {
-			info = "Interface recovery failed: " + why
+			a.printf("[%s] Relogin failed (%s); restarting interface %s and retrying\n", label, info, acct.Interface)
+			if executed, recoverErr := a.Net.RecoverInterface(ctx, acct.Interface); recoverErr != nil {
+				a.printf("[%s] Interface %s recovery failed: %s\n", label, acct.Interface, recoverErr.Error())
+			} else if !executed {
+				a.printf("[%s] Interface %s is being recovered by another account; waiting for recovery to finish\n", label, acct.Interface)
+			}
+			ready, why := a.Net.WaitIfaceReady(ctx, acct.Interface, baseURL, 30*time.Second)
+			if ready {
+				ok, info, _ = a.reloginOnce(ctx, baseURL, acct, sess)
+			} else {
+				info = "Interface recovery failed: " + why
+			}
 		}
 	}
 	a.recordLog(ok, info, "relogin", label)

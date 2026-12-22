@@ -113,7 +113,7 @@ SSL error: error:00000005:lib(0)::reason(5)
 
    软件包会声明并安装 `ip-full`、`ca-bundle`、LuCI 依赖并部署服务/配置文件；请确保路由器软件源可用。
 
-2. **仅使用交叉编译的静态 ELF**：按 [BUILDING.md](BUILDING.md) 构建匹配架构的静态 ELF 后，手动复制到 [ARCHITECTURE.md](ARCHITECTURE.md#6-日志与运行文件) 列出的路径：`/usr/bin/giwifi-portal`（0755）、`/etc/init.d/giwifi-portal`、`/usr/sbin/giwifi-policy`、`/etc/hotplug.d/iface/90-giwifi-policy`、`/etc/sysctl.d/99-giwifi-ecmp.conf`、`/etc/config/giwifi-portal`，以及 LuCI 视图/图标/菜单/ACL 文件；预先安装 `ip-full` 与 `ca-bundle`，然后执行 `/etc/init.d/giwifi-portal enable && /etc/init.d/giwifi-portal start`。该方式不会自动配置账号，也不会编译 `.po` 翻译文件，需要中文界面时请另装 `luci-i18n-giwifi-zh-cn` 包。
+2. **仅使用交叉编译的静态 ELF**：按 [BUILDING.md](BUILDING.md) 构建匹配架构的静态 ELF 后，手动复制到 [ARCHITECTURE.md](ARCHITECTURE.md#6-日志与运行文件) 列出的路径：`/usr/bin/giwifi-portal`（0755）、`/etc/init.d/giwifi-portal`、`/usr/sbin/giwifi-policy`、`/etc/hotplug.d/iface/90-giwifi-policy`、`/etc/sysctl.d/99-giwifi-ecmp.conf`、`/etc/config/giwifi-portal`，以及 LuCI 视图/图标/菜单/ACL 文件；预先安装 `ip-full` 与 `ca-bundle`，然后执行 `/etc/init.d/giwifi-portal enable && /etc/init.d/giwifi-portal start`。该方式不会自动配置账号，也不会编译 `.po` 翻译文件，需要中文界面时请另装 `luci-i18n-giwifi-portal-zh-cn` 包。
 
 ### 安装后检查
 
@@ -134,7 +134,7 @@ LuCI 菜单位于 **网络 → GiWiFi 认证**。若安装后菜单未出现，�
 | 选项 | 类型/取值 | 默认 | 说明 |
 |:---|:---|:---|:---|
 | `enabled` | 布尔 `0/1` | `0` | 是否启用守护进程；新装默认不创建守护实例（服务包装脚本与配置变更触发器已注册，首次在 LuCI 打开开关并保存应用即可启动） |
-| `base_url` | URL 字符串 | `http://10.189.1.3` | Portal 基地址；末尾 `/` 会被去除。支持 IPv4 与 IPv6 字面量 URL；绑定接口有 IPv4 时仍优先 IPv4，DNS 仅解析到 AAAA 的域名不在当前自动认证支持范围 |
+| `base_url` | URL 字符串 | `http://10.189.1.3` | Portal 基地址；末尾 `/` 会被去除。支持 IPv4 与 IPv6 字面量 URL；绑定接口仍需具备 IPv4 地址与 IPv4 默认网关，IPv6 字面量 Portal 会按 IPv6 路由表校验到 Portal 的出接口；DNS 仅解析到 AAAA 的域名不在当前自动认证支持范围 |
 | `interval` | 整数秒 | `30` | 正常轮询间隔；小于 10 按 10 处理，每次附加 0～20% 随机抖动 |
 | `iface_restart_enabled` | 布尔 | `0` | 是否每日定时重启账号绑定接口 |
 | `iface_restart_time` | `HH:MM` | `04:00` | 每日接口重启时间（本地时间） |
@@ -237,9 +237,9 @@ config account 'campus'
 /etc/init.d/giwifi-portal stop
 /etc/init.d/giwifi-portal disable
 # OpenWrt 25.12（apk）
-apk del giwifi-portal luci-app-giwifi-portal luci-i18n-giwifi-zh-cn  # 按实际安装的包名替换
+apk del giwifi-portal luci-app-giwifi-portal luci-i18n-giwifi-portal-zh-cn  # 按实际安装的包名替换
 # OpenWrt 24.10（opkg）
-opkg remove giwifi-portal luci-app-giwifi-portal luci-i18n-giwifi-zh-cn
+opkg remove giwifi-portal luci-app-giwifi-portal luci-i18n-giwifi-portal-zh-cn
 ```
 
 如需彻底清除配置：`rm -f /etc/config/giwifi-portal`。

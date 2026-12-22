@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -109,6 +110,8 @@ func (n *NetState) IfaceIPv4(iface string) string {
 //   - available=false 表示 ip 命令不可用（无法判断，调用方应放行）；
 //   - available=true 且 dev="" 表示没有路由；
 //   - 否则 dev 为解析出的出接口。
+//
+// IPv4 与 IPv6 字面量 host 分别使用 ip -4 / ip -6 查询；普通域名沿用 IPv4 路由查询。
 func (n *NetState) RouteDev(ctx context.Context, host, iface string) (string, bool) {
 	if n == nil || host == "" {
 		return "", true
@@ -116,7 +119,11 @@ func (n *NetState) RouteDev(ctx context.Context, host, iface string) (string, bo
 	if iface != "" && !ValidIfaceName(iface) {
 		return "", true
 	}
-	args := []string{"-4", "route", "get", host}
+	family := "-4"
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() {
+		family = "-6"
+	}
+	args := []string{family, "route", "get", host}
 	if iface != "" {
 		args = append(args, "oif", iface)
 	}
@@ -254,7 +261,8 @@ func (n *NetState) NeighborState(ctx context.Context, iface, gateway string) str
 }
 
 // IfaceReady 判断绑定接口是否可用于认证：存在、有 IPv4、有到 Portal 的路由、
-// 有默认网关、网关邻居项不是 INCOMPLETE/FAILED。
+// 有默认网关、网关邻居项不是 INCOMPLETE/FAILED。Portal URL 为 IPv6 字面量时按
+// IPv6 路由表检查到 Portal 的路由，但接口本身仍须有 IPv4 地址与默认网关。
 // 返回 (ready, reason)：ready=true 时 reason 为空串；否则 reason 为简短英文原因。
 // iface 为空表示未绑定接口，视为就绪（沿用由系统默认出口发包的旧行为）。
 //

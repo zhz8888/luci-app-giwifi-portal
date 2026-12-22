@@ -256,7 +256,7 @@ func TestWatchdogCleanupDispatchAndTmpSkip(t *testing.T) {
 	}
 	foreign := filepath.Join(queueDir, "foreign file")
 	_ = os.WriteFile(foreign, []byte("old"), 0o644)
-	staleTmp := filepath.Join(queueDir, "eth0.tmp")
+	staleTmp := filepath.Join(queueDir, queueTempPrefix+"eth0=123456789")
 	_ = os.WriteFile(staleTmp, []byte("tmp"), 0o644)
 	old := time.Now().Add(-2 * queueTempStaleAfter)
 	if err := os.Chtimes(staleTmp, old, old); err != nil {
@@ -271,7 +271,7 @@ func TestWatchdogCleanupDispatchAndTmpSkip(t *testing.T) {
 	go func() { app.runWatchdog(ctx, triggers); done <- struct{}{} }()
 
 	if !waitUntil(t, 2*time.Second, func() bool {
-		_, errTmp := os.Stat(filepath.Join(queueDir, "eth0.tmp"))
+		_, errTmp := os.Stat(filepath.Join(queueDir, queueTempPrefix+"eth0=123456789"))
 		_, errForeign := os.Stat(foreign)
 		return errTmp != nil && errForeign == nil
 	}) {
@@ -295,13 +295,14 @@ func TestWatchdogCleanupDispatchAndTmpSkip(t *testing.T) {
 	}) {
 		t.Fatal("watchdog 消费后未删除触发文件")
 	}
-	// 扫描阶段必须跳过 .tmp 半成品文件（保留给写入方 rename）。
-	_ = os.WriteFile(filepath.Join(queueDir, "eth0.tmp"), []byte("tmp"), 0o644)
+	// 扫描阶段必须跳过本插件命名中的临时文件（保留给写入方 rename）。
+	liveTmp := filepath.Join(queueDir, queueTempPrefix+"eth0=987654321")
+	_ = os.WriteFile(liveTmp, []byte("tmp"), 0o644)
 	time.Sleep(80 * time.Millisecond)
-	if _, err := os.Stat(filepath.Join(queueDir, "eth0.tmp")); err != nil {
-		t.Fatal(".tmp 文件应被 watchdog 跳过（保留）")
+	if _, err := os.Stat(liveTmp); err != nil {
+		t.Fatal("扫描期间应保留本插件临时文件")
 	}
-	_ = os.Remove(filepath.Join(queueDir, "eth0.tmp"))
+	_ = os.Remove(liveTmp)
 	if !strings.Contains(out.String(), "[giwifi-portal] Relogin request received: eth0") {
 		t.Fatalf("watchdog 输出缺少收到重登请求:\n%s", out.String())
 	}
@@ -333,8 +334,8 @@ func TestWatchdogStartupCleansOnlyStaleTemp(t *testing.T) {
 	if err := os.MkdirAll(queueDir, 0o700); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	stale := filepath.Join(queueDir, ".eth0.stale.tmp")
-	fresh := filepath.Join(queueDir, ".eth0.live.tmp")
+	stale := filepath.Join(queueDir, queueTempPrefix+"eth0=111111111")
+	fresh := filepath.Join(queueDir, queueTempPrefix+"eth0=222222222")
 	for _, path := range []string{stale, fresh} {
 		if err := os.WriteFile(path, []byte("in-progress"), 0o644); err != nil {
 			t.Fatalf("写入临时文件失败: %v", err)

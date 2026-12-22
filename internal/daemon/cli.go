@@ -148,7 +148,7 @@ func (a *App) cmdLogin(ctx context.Context, name string) int {
 			a.printf("[%s] Currently offline; relogin task submitted\n", label)
 			continue
 		}
-		ok, info := a.loginWithRetry(ctx, baseURL, acct, nil)
+		ok, info, _ := a.loginWithRetry(ctx, baseURL, acct, nil)
 		a.recordLog(ok, info, "login", label)
 		if ok {
 			a.printf("[%s] Login succeeded: %s\n", label, info)
