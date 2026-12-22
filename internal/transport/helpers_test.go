@@ -70,7 +70,7 @@ func TestErrorTypesFormattingAndUnwrap(t *testing.T) {
 	}
 	bindRoot := errors.New("permission denied")
 	bindErr := &BindError{Interface: "mwan2", Err: bindRoot}
-	if got, want := bindErr.Error(), "transport: 绑定接口 mwan2 失败: permission denied"; got != want {
+	if got, want := bindErr.Error(), "transport: failed to bind interface mwan2: permission denied"; got != want {
 		t.Fatalf("BindError.Error() = %q，期望 %q", got, want)
 	}
 	if !errors.Is(bindErr, bindRoot) || bindErr.Unwrap() != bindRoot {

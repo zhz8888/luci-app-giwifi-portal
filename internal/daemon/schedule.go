@@ -62,8 +62,11 @@ func NextBackoff(cur int) int {
 }
 
 // LongBackoffSeconds 返回 Portal 限时/风控类失败的长退避秒数；0 表示不适用。
+// info 既可能是 Portal 原始中文提示，也可能是本程序生成的英文兜底提示，两类关键词都要识别。
 func LongBackoffSeconds(info string) int {
-	if strings.Contains(info, "热点") || strings.Contains(info, "共享") || strings.Contains(info, "15分钟") {
+	lower := strings.ToLower(info)
+	if strings.Contains(info, "热点") || strings.Contains(info, "共享") || strings.Contains(info, "15分钟") ||
+		strings.Contains(lower, "hotspot") || strings.Contains(lower, "tethering") || strings.Contains(lower, "risk control") {
 		return longBackoffRate
 	}
 	if strings.Contains(info, "时长已用完") || strings.Contains(info, "时长用完") {

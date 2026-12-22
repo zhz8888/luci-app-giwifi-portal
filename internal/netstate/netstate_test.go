@@ -245,7 +245,7 @@ func TestIfaceReadyEmptyIface(t *testing.T) {
 func TestIfaceReadyInvalidName(t *testing.T) {
 	n, r, _ := newFakeNetState(t, nil)
 	ready, why := n.IfaceReady(context.Background(), "-eth0", "http://10.189.1.3")
-	if ready || why != "接口名非法" {
+	if ready || why != "invalid interface name" {
 		t.Fatalf("= (%v,%q)", ready, why)
 	}
 	if len(r.snapshot()) != 0 {
@@ -260,8 +260,8 @@ func TestIfaceReadyMissingIface(t *testing.T) {
 	if ready {
 		t.Fatal("不存在的接口不应就绪")
 	}
-	if why != "接口 lo 不存在" {
-		t.Fatalf("原因 = %q，期望 %q", why, "接口 lo 不存在")
+	if why != "interface lo does not exist" {
+		t.Fatalf("原因 = %q，期望 %q", why, "interface lo does not exist")
 	}
 }
 
@@ -271,7 +271,7 @@ func TestIfaceReadyNoIPv4(t *testing.T) {
 	makeIface(t, dir, "mwan2", "aa:bb:cc:dd:ee:ff")
 	n := NewWithEnv(Env{Runner: (&fakeRunner{}).run, SysClassNet: dir, IPv4: func(string) string { return "" }})
 	ready, why := n.IfaceReady(context.Background(), "mwan2", "http://10.189.1.3")
-	if ready || !strings.Contains(why, "尚无 IPv4 地址") {
+	if ready || !strings.Contains(why, "has no IPv4 address") {
 		t.Fatalf("= (%v,%q)", ready, why)
 	}
 }
@@ -286,7 +286,7 @@ func TestIfaceReadyRouteFailures(t *testing.T) {
 	})
 	makeIface(t, dir, "mwan2", "aa:bb:cc:dd:ee:ff")
 	ready, why := n.IfaceReady(context.Background(), "mwan2", "http://10.189.1.3")
-	if ready || !strings.Contains(why, "暂无到 Portal 10.189.1.3 的路由") {
+	if ready || !strings.Contains(why, "has no route to Portal 10.189.1.3 yet") {
 		t.Fatalf("= (%v,%q)", ready, why)
 	}
 
@@ -298,7 +298,7 @@ func TestIfaceReadyRouteFailures(t *testing.T) {
 	})
 	makeIface(t, dir2, "mwan2", "aa:bb:cc:dd:ee:ff")
 	ready, why = n2.IfaceReady(context.Background(), "mwan2", "http://10.189.1.3")
-	if ready || !strings.Contains(why, "不是绑定接口 mwan2") {
+	if ready || !strings.Contains(why, "not the bound interface mwan2") {
 		t.Fatalf("= (%v,%q)", ready, why)
 	}
 }
@@ -316,7 +316,7 @@ func TestIfaceReadyNoGateway(t *testing.T) {
 	})
 	makeIface(t, dir, "mwan2", "aa:bb:cc:dd:ee:ff")
 	ready, why := n.IfaceReady(context.Background(), "mwan2", "http://10.189.1.3")
-	if ready || why != "接口 mwan2 没有默认网关" {
+	if ready || why != "interface mwan2 has no default gateway" {
 		t.Fatalf("= (%v,%q)", ready, why)
 	}
 }
@@ -399,8 +399,9 @@ func TestIfaceReadyARPStaysFailed(t *testing.T) {
 	if ready {
 		t.Fatal("ARP FAILED 时不应就绪")
 	}
-	if !strings.Contains(why, "ARP FAILED") || !strings.Contains(why, "10.50.0.1") {
-		t.Fatalf("原因 = %q", why)
+	wantWhy := "gateway 10.50.0.1 on interface mwan2 has ARP state FAILED (check macvlan/VLAN/upstream port and the default route)"
+	if why != wantWhy {
+		t.Fatalf("原因 = %q，期望 %q", why, wantWhy)
 	}
 }
 
@@ -570,7 +571,7 @@ func TestWaitIfaceReadyTimeout(t *testing.T) {
 	if ready {
 		t.Fatal("超时后不应就绪")
 	}
-	if !strings.Contains(why, "尚无 IPv4 地址") {
+	if !strings.Contains(why, "has no IPv4 address") {
 		t.Fatalf("原因 = %q", why)
 	}
 	if sleeps < 2 {
@@ -777,7 +778,7 @@ func TestRestartLink(t *testing.T) {
 	})
 	nDown.sleep = func(context.Context, time.Duration) {}
 	err := nDown.RestartLink(context.Background(), "mwan2")
-	if err == nil || !errors.Is(err, downCause) || !strings.Contains(err.Error(), "置 down 失败") {
+	if err == nil || !errors.Is(err, downCause) || !strings.Contains(err.Error(), "failed to bring interface mwan2 down") {
 		t.Fatalf("down 报错应保留底层错误并报告失败: %v", err)
 	}
 	gotDown := make([]string, 0, len(rDown.snapshot()))
@@ -891,7 +892,7 @@ func TestIfaceReadyIPCommandMissing(t *testing.T) {
 	})
 	makeIface(t, dir, "mwan2", "aa:bb:cc:dd:ee:ff")
 	ready, why := n.IfaceReady(context.Background(), "mwan2", "http://10.189.1.3")
-	if ready || why != "接口 mwan2 没有默认网关" {
+	if ready || why != "interface mwan2 has no default gateway" {
 		t.Fatalf("= (%v,%q)，应跳过路由核对后因无网关失败", ready, why)
 	}
 }
@@ -1170,8 +1171,9 @@ func TestIfaceReadyMultipathDoesNotBypassARP(t *testing.T) {
 	})
 	makeIface(t, dir, "mwan2", "aa:bb:cc:dd:ee:ff")
 	ready, why := n.IfaceReady(context.Background(), "mwan2", "http://10.189.1.3")
-	if ready || !strings.Contains(why, "ARP FAILED") {
-		t.Fatalf("ECMP 成员网关邻居 FAILED 时不应就绪: (%v,%q)", ready, why)
+	wantWhy := "gateway 10.50.0.1 on interface mwan2 has ARP state FAILED (check macvlan/VLAN/upstream port and the default route)"
+	if ready || why != wantWhy {
+		t.Fatalf("ECMP 成员网关邻居 FAILED 时应返回准确原因: (%v,%q)，期望 %q", ready, why, wantWhy)
 	}
 	joined := ""
 	for _, c := range r.snapshot() {
@@ -1214,7 +1216,7 @@ func TestRecoverInterfaceDownFailureReported(t *testing.T) {
 	})
 	n.sleep = func(context.Context, time.Duration) {}
 	executed, err := n.RecoverInterface(context.Background(), "mwan2")
-	if !executed || err == nil || !strings.Contains(err.Error(), "置 down 失败") {
+	if !executed || err == nil || !strings.Contains(err.Error(), "failed to bring it down") {
 		t.Fatalf("down 失败应返回 executed=true 与非 nil 错误，实际 (%v,%v)", executed, err)
 	}
 	joined := strings.Join(got, " | ")
@@ -1243,7 +1245,7 @@ func TestRecoverInterfaceLinkDownFailureReported(t *testing.T) {
 	})
 	n.sleep = func(context.Context, time.Duration) {}
 	executed, err := n.RecoverInterface(context.Background(), "mwan2")
-	if !executed || err == nil || !strings.Contains(err.Error(), "置 down 失败") || upCalls != 1 {
+	if !executed || err == nil || !strings.Contains(err.Error(), "failed to bring it down") || upCalls != 1 {
 		t.Fatalf("executed=%v err=%v upCalls=%d", executed, err, upCalls)
 	}
 }

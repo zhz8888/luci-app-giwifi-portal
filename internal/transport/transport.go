@@ -117,7 +117,7 @@ func (e *BindError) Error() string {
 	if e == nil {
 		return ""
 	}
-	return fmt.Sprintf("transport: 绑定接口 %s 失败: %v", e.Interface, e.Err)
+	return fmt.Sprintf("transport: failed to bind interface %s: %v", e.Interface, e.Err)
 }
 
 // Unwrap 保留底层错误。
@@ -228,7 +228,7 @@ func (c *Client) Do(ctx context.Context, req Request) (*Response, error) {
 	u, err := url.Parse(req.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		if err == nil {
-			err = fmt.Errorf("非法 URL: %q", req.URL)
+			err = fmt.Errorf("invalid URL: %q", req.URL)
 		}
 		return nil, &Error{Kind: KindInvalidURL, Op: method, Err: err}
 	}
@@ -299,7 +299,7 @@ func (c *Client) Do(ctx context.Context, req Request) (*Response, error) {
 		return nil, &Error{
 			Kind: KindBodyTooLarge,
 			Op:   method,
-			Err:  fmt.Errorf("响应体超过上限 %d 字节", limit),
+			Err:  fmt.Errorf("response body exceeds limit of %d bytes", limit),
 		}
 	}
 	headers := make(http.Header, len(resp.Header))

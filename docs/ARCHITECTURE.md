@@ -131,3 +131,5 @@ default
 | LuCI 路径 | `/www/luci-static/resources/view/network/giwifi.js`、图标、菜单与 ACL JSON |
 
 日志写入失败会被忽略，不影响认证主流程；切换日志路径的内部环境变量为 `GIWIFI_LOG_PATH`（主要用于测试）。
+
+Go 后端生成的 CLI 输出、守护日志、错误说明与认证日志固定文案均为英文，认证日志成功/失败标记为 `Success`/`Failure`。Portal 返回的 `info`、原始响应体以及外部命令的 stderr 属于外部数据，按原文记录，不做翻译。

@@ -60,7 +60,7 @@ const (
 )
 
 // ErrInvalidIface 表示接口名非法（含路径穿越/选项注入风险）。
-var ErrInvalidIface = errors.New("netstate: 接口名非法")
+var ErrInvalidIface = errors.New("netstate: invalid interface name")
 
 // CmdError 表示外部命令执行失败，保留命令名、参数与 stderr 便于排障。
 type CmdError struct {
@@ -75,11 +75,11 @@ func (e *CmdError) Error() string {
 	if e == nil {
 		return ""
 	}
-	msg := "netstate: 命令 " + e.Name
+	msg := "netstate: command " + e.Name
 	for _, a := range e.Args {
 		msg += " " + a
 	}
-	msg += " 失败"
+	msg += " failed"
 	if e.Stderr != "" {
 		msg += ": " + e.Stderr
 	} else if e.Err != nil {

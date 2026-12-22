@@ -651,8 +651,8 @@ func TestLoadAccountsSkips(t *testing.T) {
 		t.Fatalf("接口为空的账号应保留空接口: %+v", accounts[1])
 	}
 	wantWarnings := []string{
-		"[giwifi-portal] 账号 bad-iface 的接口名非法，跳过",
-		"[giwifi-portal] 接口 eth0 已被账号 dup1 绑定，跳过账号 dup2（同一接口不可被多个账号绑定）",
+		"[giwifi-portal] Skipping account bad-iface: invalid interface name",
+		"[giwifi-portal] Interface eth0 is already bound by account dup1; skipping account dup2 (the same interface cannot be bound by multiple accounts)",
 	}
 	if len(warnings) != len(wantWarnings) {
 		t.Fatalf("告警数量 = %d, 期望 %d: %v", len(warnings), len(wantWarnings), warnings)

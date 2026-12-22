@@ -143,11 +143,11 @@ func TestForceReloginRecoversAndRetriesOnce(t *testing.T) {
 			t.Fatalf("recovers=%d waits=%d auth=%d policy=%d，期望 1/1/1/1", recovers, waits, p.authCount, policyCalls)
 		}
 		outStr := out.String()
-		if !strings.Contains(outStr, "重登失败(异常)，重启接口") || !strings.Contains(outStr, "重登成功") {
+		if !strings.Contains(outStr, "Relogin failed (network error); restarting interface") || !strings.Contains(outStr, "Relogin succeeded") {
 			t.Fatalf("强制重登恢复输出不符:\n%s", outStr)
 		}
 		lines, _ := app.Logger.ReadRecent(0)
-		if len(lines) != 1 || !strings.Contains(lines[0], "[relogin]") || !strings.Contains(lines[0], "成功") {
+		if len(lines) != 1 || !strings.Contains(lines[0], "[relogin]") || !strings.Contains(lines[0], "Success") {
 			t.Fatalf("重登日志不符: %v", lines)
 		}
 	})
@@ -163,14 +163,14 @@ func TestForceReloginRecoversAndRetriesOnce(t *testing.T) {
 		app.Client = &failAuthClient{inner: app.Client, remaining: 2}
 		acct := firstLoadedAccount(t, app)
 		ok, info := app.forceRelogin(context.Background(), app.loadGlobal().BaseURL, acct, nil)
-		if ok || info != "异常" {
+		if ok || info != "network error" {
 			t.Fatalf("两次均异常应失败且只重试一次: ok=%v info=%q", ok, info)
 		}
 		recovers, waits, _ := fn.stats()
 		if recovers != 1 || waits != 1 || p.authCount != 0 || policyCalls != 0 {
 			t.Fatalf("recovers=%d waits=%d auth=%d policy=%d，期望 1/1/0/0", recovers, waits, p.authCount, policyCalls)
 		}
-		if !strings.Contains(out.String(), "重登失败: 异常") {
+		if !strings.Contains(out.String(), "Relogin failed: network error") {
 			t.Fatalf("输出缺少重登失败: 异常:\n%s", out.String())
 		}
 	})
@@ -204,7 +204,7 @@ func TestForceReloginOnlineLogsOutThenLogsIn(t *testing.T) {
 	if policyCalls != 1 {
 		t.Fatalf("重登成功应刷新策略一次: %d", policyCalls)
 	}
-	if !strings.Contains(out.String(), "当前在线，开始重登") {
+	if !strings.Contains(out.String(), "Currently online; starting relogin") {
 		t.Fatalf("输出缺少在线强制重登提示:\n%s", out.String())
 	}
 }
@@ -302,7 +302,7 @@ func TestWatchdogCleanupDispatchAndTmpSkip(t *testing.T) {
 		t.Fatal(".tmp 文件应被 watchdog 跳过（保留）")
 	}
 	_ = os.Remove(filepath.Join(queueDir, "eth0.tmp"))
-	if !strings.Contains(out.String(), "[giwifi-portal] 收到重登请求: eth0") {
+	if !strings.Contains(out.String(), "[giwifi-portal] Relogin request received: eth0") {
 		t.Fatalf("watchdog 输出缺少收到重登请求:\n%s", out.String())
 	}
 
@@ -314,7 +314,7 @@ func TestWatchdogCleanupDispatchAndTmpSkip(t *testing.T) {
 	}) {
 		t.Fatal("watchdog 未清理未知账号触发文件")
 	}
-	if strings.Contains(out.String(), "收到重登请求: unknown") {
+	if strings.Contains(out.String(), "Relogin request received: unknown") {
 		t.Fatalf("未知账号不应打印收到重登请求:\n%s", out.String())
 	}
 	cancel()
@@ -385,7 +385,7 @@ func TestCLILoginAlreadyOnlineEnqueuesWhenDaemonRuns(t *testing.T) {
 	if rc := app.Execute(context.Background(), []string{"login"}); rc != 0 {
 		t.Fatalf("在线登录提交重登任务 rc=%d 输出:\n%s", rc, out.String())
 	}
-	if !strings.Contains(out.String(), "当前已在线，已提交重登任务") {
+	if !strings.Contains(out.String(), "Already online; relogin task submitted") {
 		t.Fatalf("输出缺少提交重登任务:\n%s", out.String())
 	}
 	if p.logoutCount != 0 || p.authCount != 0 {
@@ -416,7 +416,7 @@ func TestCLILoginOfflineAndEnqueueFailureRespectDaemonOwnership(t *testing.T) {
 		if p.authCount != 0 || p.logoutCount != 0 {
 			t.Fatalf("不应与守护并发认证: auth=%d logout=%d", p.authCount, p.logoutCount)
 		}
-		if !strings.Contains(out.String(), "当前离线，已提交重登任务") {
+		if !strings.Contains(out.String(), "Currently offline; relogin task submitted") {
 			t.Fatalf("输出缺少入队结果:\n%s", out.String())
 		}
 		raw, err := os.ReadFile(filepath.Join(queueDir, "eth0"))
@@ -449,7 +449,7 @@ func TestCLILoginOfflineAndEnqueueFailureRespectDaemonOwnership(t *testing.T) {
 			if p.authCount != 0 || p.logoutCount != 0 {
 				t.Fatalf("入队失败不得回退为并发认证: auth=%d logout=%d", p.authCount, p.logoutCount)
 			}
-			if !strings.Contains(out.String(), "提交重登任务失败") {
+			if !strings.Contains(out.String(), "Failed to submit relogin task") {
 				t.Fatalf("输出缺少入队失败原因:\n%s", out.String())
 			}
 		})
@@ -480,7 +480,7 @@ func TestDailyReloginScheduleOncePerDay(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("定时重登未在目标分钟触发")
 	}
-	if !strings.Contains(out.String(), "[giwifi-portal] 定时重登:") {
+	if !strings.Contains(out.String(), "[giwifi-portal] Scheduled relogin:") {
 		t.Fatalf("输出缺少定时重登:\n%s", out.String())
 	}
 	time.Sleep(80 * time.Millisecond)
@@ -539,7 +539,7 @@ func TestDailyIfaceRestartOncePerDay(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("定时接口重启循环未随取消退出")
 	}
-	if !strings.Contains(out.String(), "定时重启接口 eth0") || !strings.Contains(out.String(), "接口 eth0 已重启") {
+	if !strings.Contains(out.String(), "Scheduled interface restart: eth0") || !strings.Contains(out.String(), "Interface eth0 restarted") {
 		t.Fatalf("输出缺少定时重启接口日志:\n%s", out.String())
 	}
 }
@@ -581,7 +581,7 @@ func TestRunLifecycleDisabledEmptyAndCancel(t *testing.T) {
 		if stops != 1 || p.authCount != 0 {
 			t.Fatalf("禁用应停止服务且不登录: flags=%d auth=%d", stops, p.authCount)
 		}
-		if !strings.Contains(out.String(), "配置已禁用（enabled=0），停止守护") {
+		if !strings.Contains(out.String(), "Configuration disabled (enabled=0); stopping daemon") {
 			t.Fatalf("输出缺少禁用停止提示:\n%s", out.String())
 		}
 	})
@@ -598,7 +598,7 @@ func TestRunLifecycleDisabledEmptyAndCancel(t *testing.T) {
 		if stops != 0 || p.authCount != 0 {
 			t.Fatalf("无账号不应停止服务/登录: flags=%d auth=%d", stops, p.authCount)
 		}
-		if !strings.Contains(out.String(), "无已启用账号，退出") {
+		if !strings.Contains(out.String(), "No enabled accounts; exiting") {
 			t.Fatalf("输出缺少无账号退出:\n%s", out.String())
 		}
 	})
@@ -643,7 +643,7 @@ func TestRunLifecycleDisabledEmptyAndCancel(t *testing.T) {
 		if after > before+1 {
 			t.Errorf("Run 退出后 goroutine 可能泄漏: before=%d after=%d", before, after)
 		}
-		if !strings.Contains(out.String(), "收到中断信号，退出") {
+		if !strings.Contains(out.String(), "Interrupt signal received; exiting") {
 			t.Fatalf("取消时未打印中断退出:\n%s", out.String())
 		}
 		mu.Lock()

@@ -82,9 +82,9 @@ func TestCmdErrorFormattingAndUnwrap(t *testing.T) {
 		err  *CmdError
 		want string
 	}{
-		{"stderr优先", &CmdError{Name: "ip", Args: []string{"route", "show"}, Stderr: "device busy", Err: root}, "netstate: 命令 ip route show 失败: device busy"},
-		{"回退底层错误", &CmdError{Name: "ubus", Args: []string{"call"}, Err: root}, "netstate: 命令 ubus call 失败: exit status 2"},
-		{"无底层错误", &CmdError{Name: "ip"}, "netstate: 命令 ip 失败"},
+		{"stderr优先", &CmdError{Name: "ip", Args: []string{"route", "show"}, Stderr: "device busy", Err: root}, "netstate: command ip route show failed: device busy"},
+		{"回退底层错误", &CmdError{Name: "ubus", Args: []string{"call"}, Err: root}, "netstate: command ubus call failed: exit status 2"},
+		{"无底层错误", &CmdError{Name: "ip"}, "netstate: command ip failed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -165,4 +165,32 @@ func TestDefaultInterfaceIPv4FromSystem(t *testing.T) {
 		return
 	}
 	t.Skip("本机没有名称合规且带 IPv4 地址的网络接口")
+}
+
+// TestReadinessReasonClassification 验证网关/路由故障分类只匹配固定英文原因片段，不受接口名影响。
+func TestReadinessReasonClassification(t *testing.T) {
+	cases := []struct {
+		name, reason              string
+		missingGateway, linkError bool
+	}{
+		{"missing default gateway", "interface eth0 has no default gateway", true, true},
+		{"gateway-named interface has no IPv4", "interface gateway has no IPv4 address yet (DHCP not completed or interface is down)", false, false},
+		{"route-named interface does not exist", "interface route does not exist", false, false},
+		{"no route to Portal", "interface gateway has no route to Portal 10.0.0.1 yet (check the WAN default gateway)", false, true},
+		{"route exits via another interface", "route to Portal 10.0.0.1 exits via eth1, not the bound interface eth0", false, true},
+		{"ARP state failed", "gateway 10.0.0.1 on interface eth0 has ARP state FAILED (check macvlan/VLAN/upstream port and the default route)", false, true},
+		{"invalid interface name", "invalid interface name", false, false},
+		{"interface not ready", "interface not ready", false, false},
+		{"empty reason", "", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsMissingDefaultGateway(tc.reason); got != tc.missingGateway {
+				t.Fatalf("IsMissingDefaultGateway(%q) = %v，期望 %v", tc.reason, got, tc.missingGateway)
+			}
+			if got := IsGatewayOrRouteFailure(tc.reason); got != tc.linkError {
+				t.Fatalf("IsGatewayOrRouteFailure(%q) = %v，期望 %v", tc.reason, got, tc.linkError)
+			}
+		})
+	}
 }

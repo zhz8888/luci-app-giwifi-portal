@@ -429,7 +429,7 @@ def test_check_online():
         ], {"base_url": "http://127.0.0.1:%d" % srv.server_port})
         r = _run(["check"], uci_path, log_path, timeout=60)
         assert r.returncode == 0, r.stdout + r.stderr
-        assert "在线" in r.stdout
+        assert "] Online" in r.stdout
         assert Portal.captured.get("qas_body", "").startswith("userIp=")
     finally:
         srv.shutdown()
@@ -488,14 +488,15 @@ def test_rebind_flow():
         assert r.returncode == 0, r.stdout + r.stderr
         assert Portal.rebind_count == 1
         assert Portal.auth_count == 2
-        assert "已换绑" in r.stdout
+        assert "Login succeeded" in r.stdout
+        assert "rebound and re-authenticated" in r.stdout
         # B: reasoncode=41（绑定手机号）-> 不得触发 reBindMac
         Portal.mode, Portal.auth_count, Portal.rebind_count = "no_rebind", 0, 0
         r = _run(["login"], uci_path, log_path, timeout=60)
         assert r.returncode == 1, r.stdout + r.stderr
         assert Portal.rebind_count == 0
         assert "reasoncode=41" in r.stdout
-        assert "绑定手机号" in r.stdout
+        assert "Please bind a mobile phone number first" in r.stdout
     finally:
         srv.shutdown()
         srv.server_close()

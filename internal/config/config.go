@@ -464,13 +464,13 @@ func LoadAccountsReport(path string) ([]Account, []string) {
 			continue // 账号或密码不完整，静默跳过
 		}
 		if iface != "" && !ValidIfaceName(iface) {
-			warnings = append(warnings, fmt.Sprintf("[giwifi-portal] 账号 %s 的接口名非法，跳过", name))
+			warnings = append(warnings, fmt.Sprintf("[giwifi-portal] Skipping account %s: invalid interface name", name))
 			continue
 		}
 		if iface != "" {
 			if owner, exists := ifaceOwner[iface]; exists {
 				warnings = append(warnings, fmt.Sprintf(
-					"[giwifi-portal] 接口 %s 已被账号 %s 绑定，跳过账号 %s（同一接口不可被多个账号绑定）",
+					"[giwifi-portal] Interface %s is already bound by account %s; skipping account %s (the same interface cannot be bound by multiple accounts)",
 					iface, owner, name))
 				continue
 			}

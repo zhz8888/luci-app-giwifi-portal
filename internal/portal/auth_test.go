@@ -334,12 +334,12 @@ func TestFailureMessage(t *testing.T) {
 		{
 			name: "reasoncode_with_info",
 			resp: AuthResponse{Info: "需要先绑定手机号", RC: 2, HasRC: true, ReasonCode: 41, HasReasonCode: true},
-			want: "需要先绑定手机号（reasoncode=41：需要先绑定手机号）",
+			want: "需要先绑定手机号 (reasoncode=41: Please bind a mobile phone number first)",
 		},
 		{
 			name: "reasoncode_without_info",
 			resp: AuthResponse{RC: 2, HasRC: true, ReasonCode: 43, HasReasonCode: true},
-			want: "登录失败 resultCode=2（reasoncode=43：需要重新绑定设备 MAC）",
+			want: "Login failed: resultCode=2 (reasoncode=43: The device MAC needs to be rebound)",
 		},
 		{
 			name: "unknown_reasoncode_with_info",
@@ -354,12 +354,12 @@ func TestFailureMessage(t *testing.T) {
 		{
 			name: "rc_only",
 			resp: AuthResponse{RC: 1, HasRC: true},
-			want: "登录失败 resultCode=1",
+			want: "Login failed: resultCode=1",
 		},
 		{
 			name: "empty_response",
 			resp: AuthResponse{},
-			want: "登录失败 resultCode=None",
+			want: "Login failed: resultCode=None",
 		},
 	}
 	for _, c := range cases {
@@ -374,13 +374,13 @@ func TestFailureMessage(t *testing.T) {
 // TestReasonCodeMeaning 验证原因码含义相关行为。
 func TestReasonCodeMeaning(t *testing.T) {
 	want := map[int]string{
-		1:  "认证拒绝（账号或密码错误）",
-		27: "密码错误，需要重新登录",
-		32: "该账号还未设置密码",
-		40: "需要先完善个人信息",
-		41: "需要先绑定手机号",
-		43: "需要重新绑定设备 MAC",
-		55: "热点/共享行为风控，需等待后重试",
+		1:  "Authentication rejected (invalid account or password)",
+		27: "Incorrect password; please log in again",
+		32: "No password is set for this account yet",
+		40: "Please complete your personal information first",
+		41: "Please bind a mobile phone number first",
+		43: "The device MAC needs to be rebound",
+		55: "Hotspot/tethering risk control triggered; wait before retrying",
 	}
 	for code, meaning := range want {
 		got, ok := ReasonCodeMeaning(code)

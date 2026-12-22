@@ -125,7 +125,7 @@ func TestForceReloginHTTPErrorDoesNotRecoverInterface(t *testing.T) {
 	app.Client = client
 	acct := firstLoadedAccount(t, app)
 	ok, info := app.forceRelogin(context.Background(), app.loadGlobal().BaseURL, acct, nil)
-	if ok || info != "登录请求失败 HTTP 503" {
+	if ok || info != "login request failed: HTTP 503" {
 		t.Fatalf("强制重登应返回业务协议失败文本: ok=%v info=%q", ok, info)
 	}
 	recovers, waits, _ := fn.stats()
@@ -135,10 +135,10 @@ func TestForceReloginHTTPErrorDoesNotRecoverInterface(t *testing.T) {
 	if client.hits != 1 || p.authCount != 0 {
 		t.Fatalf("应只尝试一次认证且不触发业务重试: hits=%d authCount=%d", client.hits, p.authCount)
 	}
-	if !strings.Contains(out.String(), "登录异常: 登录请求失败 HTTP 503") {
+	if !strings.Contains(out.String(), "Login error: login request failed: HTTP 503") {
 		t.Fatalf("输出应保留真实协议失败原因:\n%s", out.String())
 	}
-	if !strings.Contains(out.String(), "重登失败: 登录请求失败 HTTP 503") {
+	if !strings.Contains(out.String(), "Relogin failed: login request failed: HTTP 503") {
 		t.Fatalf("重登失败输出应保留原因:\n%s", out.String())
 	}
 }
@@ -153,11 +153,11 @@ func TestCLILoginHTTP403ReportsUAHint(t *testing.T) {
 		t.Fatalf("login rc=%d，期望 1；输出:\n%s", rc, out.String())
 	}
 	text := out.String()
-	if !strings.Contains(text, "登录失败: 登录请求失败 HTTP 403") || !strings.Contains(text, "Portal 拒绝了当前 User-Agent") {
+	if !strings.Contains(text, "Login failed: login request failed: HTTP 403") || !strings.Contains(text, "Portal rejected the current User-Agent") {
 		t.Fatalf("403 输出缺少真实原因或 UA 提示:\n%s", text)
 	}
 	lines, err := app.Logger.ReadRecent(0)
-	if err != nil || len(lines) != 1 || !strings.Contains(lines[0], "登录请求失败 HTTP 403") {
+	if err != nil || len(lines) != 1 || !strings.Contains(lines[0], "login request failed: HTTP 403") {
 		t.Fatalf("认证日志应记录真实原因而非“异常”: %v err=%v", lines, err)
 	}
 }
@@ -241,7 +241,7 @@ func TestBatchLogoutKeepsExceptionExitCode(t *testing.T) {
 	if client.calls != 2 {
 		t.Fatalf("应尝试注销两个账号，实际 authLogout 调用 %d 次", client.calls)
 	}
-	if text := out.String(); !strings.Contains(text, "注销异常") || !strings.Contains(text, "注销失败: 注销被拒") {
+	if text := out.String(); !strings.Contains(text, "Logout error") || !strings.Contains(text, "Logout failed: 注销被拒") {
 		t.Fatalf("应先输出异常再继续注销第二个账号:\n%s", text)
 	}
 }

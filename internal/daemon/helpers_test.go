@@ -72,27 +72,6 @@ func TestExitError(t *testing.T) {
 	}
 }
 
-// TestContainsAny 验证子串匹配的命中、未命中、空候选与短字符串边界。
-func TestContainsAny(t *testing.T) {
-	cases := []struct {
-		s    string
-		subs []string
-		want bool
-	}{
-		{"", nil, false},
-		{"abc", nil, false},
-		{"abc", []string{"x", "b"}, true},
-		{"abc", []string{"x", "y"}, false},
-		{"abc", []string{"", "z"}, true},
-		{"", []string{"a"}, false},
-	}
-	for _, tc := range cases {
-		if got := containsAny(tc.s, tc.subs...); got != tc.want {
-			t.Fatalf("containsAny(%q, %v) = %v，期望 %v", tc.s, tc.subs, got, tc.want)
-		}
-	}
-}
-
 // TestNewAppDefaultsAndInjectedDependencies 验证 NewApp 的环境变量回退、默认周期、默认钩子及小型委托辅助函数。
 func TestNewAppDefaultsAndInjectedDependencies(t *testing.T) {
 	t.Setenv("GIWIFI_UCI_PATH", "/tmp/giwifi-test-uci")
