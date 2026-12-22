@@ -41,35 +41,40 @@
 - **OpenWrt 25.12.x（apk）**：`giwifi-portal-1.0.0-r1-<ARCH>.apk`、`luci-app-giwifi-portal-1.0.0-r1.apk`、`luci-i18n-giwifi-*.apk`
 - **OpenWrt 24.10.x（opkg）**：`giwifi-portal-1.0.0-r1-<ARCH>.ipk`、`luci-app-giwifi-portal-1.0.0-r1.ipk`、`luci-i18n-giwifi-*.ipk`
 
+Release 同时提供项目公钥 `giwifi-apk-public-key.pem`、`giwifi-opkg-key-build.pub`、opkg 已签索引 `Packages` / `Packages.gz` / `Packages.sig`。请将对应格式的公钥与签名材料同发布包下载到同一目录后安装：
+
 ```sh
 # OpenWrt 25.12.x（apk），以 aarch64_generic 为例；请替换为设备实际架构
-apk add --allow-untrusted \
-  giwifi-portal-1.0.0-r1-aarch64_generic.apk \
-  luci-app-giwifi-portal-1.0.0-r1.apk \
-  luci-i18n-giwifi-*.apk
+mkdir -p /etc/apk/keys
+cp ./giwifi-apk-public-key.pem /etc/apk/keys/giwifi-portal.pem
+apk add \
+  ./giwifi-portal-1.0.0-r1-aarch64_generic.apk \
+  ./luci-app-giwifi-portal-1.0.0-r1.apk \
+  ./luci-i18n-giwifi-*.apk
 
-# OpenWrt 24.10.x（opkg），以 aarch64_generic 为例
+# OpenWrt 24.10.x（opkg），以 aarch64_generic 为例；需要 usign 校验已签索引
+usign -V -m ./Packages -p ./giwifi-opkg-key-build.pub -x ./Packages.sig
 opkg install \
   ./giwifi-portal-1.0.0-r1-aarch64_generic.ipk \
   ./luci-app-giwifi-portal-1.0.0-r1.ipk \
   ./luci-i18n-giwifi-*.ipk
 ```
 
-> 这些包不在官方 OpenWrt 软件源中：apk 系统安装时需 `--allow-untrusted`。如果当前尚无对应版本或格式的 Release 产物，请使用方式 B，或按 [构建文档](docs/BUILDING.md) 自行构建后手动安装。
+> APK 使用项目 ECDSA P-256 密钥重签，导入公钥后由 `apk` 按原生信任链校验，无需 `--allow-untrusted`；opkg 使用项目 usign 密钥签名 `Packages` 索引，安装前须验证签名并确认索引中的哈希/大小与发布包一致。若目标版本尚未发布，请按 [构建文档](docs/BUILDING.md) 自行构建后安装，或由维护者推送版本标签触发自动构建与 Release 发布。
 
 **方式 B：在线安装脚本**
 
-`scripts/install.sh` 会自动识别包管理器（24.10 使用 `opkg`/`.ipk`，25.12 使用 `apk`/`.apk`）与设备架构，仅从官方 GitHub 原始内容地址的 `artifacts/` 目录下载对应安装包。脚本先获取 `SHA256SUMS` 并据此发现翻译包的实际版本，三个包必须全部列于清单且逐个校验通过才会安装；清单、校验工具或任一包缺失都会中止。**使用前请确认目标分支或标签下已有对应版本、架构与包格式的 `artifacts/` 产物**：
+`scripts/install.sh` 会自动识别包管理器（24.10 使用 `opkg`/`.ipk`，25.12 使用 `apk`/`.apk`）与设备架构，默认从官方 GitHub Release 对应标签的附件地址 `https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/<标签>/<附件>` 下载安装包、公钥与签名索引（内置版本 `1.0.0` 默认标签为 `v1.0.0`），不再从源码分支的 `artifacts/` 目录取包。脚本先获取并校验 `SHA256SUMS`，再强制使用项目公钥验证每个 APK 的嵌入签名，或验证 opkg 的 `Packages.sig` 并逐包比对已签索引中的大小与 SHA256；任何清单、公钥、签名或包校验失败都会在调用包管理器前中止。安装前还会比较三个包的已装版本，**默认拒绝降级**。**使用前请确认对应版本标签已触发 Release 工作流并成功发布完整附件**：
 
 ```sh
 wget -qO- https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh | sh
 ```
 
-可选通过 `GIWIFI_REF`（分支/标签）、`GIWIFI_ARCH`（强制架构）、`GIWIFI_I18N_VERSION`（翻译包版本）覆盖默认行为。`GIWIFI_BASE` 只用于管理员显式指定**可信的 HTTPS 镜像根地址**，脚本不再自动回退第三方代理，也不会在缺少 `SHA256SUMS`、缺条目或缺少 `sha256sum` 时跳过校验。
+可选通过 `GIWIFI_REF`（Release 标签，默认 `v<GIWIFI_VERSION>`，例如预发布 `v1.0.0-rc1`）、`GIWIFI_ARCH`（强制架构）、`GIWIFI_I18N_VERSION`（翻译包版本）覆盖默认行为；如确需以低版本覆盖已装高版本，必须显式设置 `GIWIFI_ALLOW_DOWNGRADE=1`。`GIWIFI_BASE` 只用于管理员显式指定**可信的 HTTPS 附件镜像根地址**（替代 Release 附件前缀，明文地址会被拒绝，且不会自动回退第三方代理）。opkg 原生验签需要路由器已有 `usign`，缺失时会安全中止并提示先从 OpenWrt 官方源安装。
 
 **方式 C：手动安装（离线/自编译）**
 
-仓库 `scripts/` **仅保留在线安装脚本 `install.sh`**，不再提供本地安装脚本。离线环境或部署自编译产物时，请使用 Release 下载或按 [构建文档](docs/BUILDING.md) 自行打包，再在路由器上通过 `apk add --allow-untrusted`（25.12）或 `opkg install`（24.10）安装匹配版本、架构的 `.apk` / `.ipk`（同时安装 LuCI 与中文翻译包）。静态 ELF 的手动部署步骤见 [安装、配置与使用](docs/CONFIGURATION.md#2-安装)。镜像用法、在线安装可选变量与安装后检查同样见该文档。
+仓库 `scripts/` **仅保留在线安装脚本 `install.sh`**，不再提供本地安装脚本。离线环境或部署发布产物时，请按上面的原生公钥步骤在路由器安装匹配版本、架构的 `.apk` / `.ipk`（同时安装 LuCI 与中文翻译包）；自编译且未使用项目生产密钥签名的产物需要自行签名并导入对应公钥，仅对你明确信任的自编译文件才可使用 `--allow-untrusted`。静态 ELF 的手动部署步骤见 [安装、配置与使用](docs/CONFIGURATION.md#2-安装)。镜像用法、在线安装可选变量与安装后检查同样见该文档。
 
 ### 2. 配置账号
 

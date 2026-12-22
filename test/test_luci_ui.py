@@ -197,7 +197,11 @@ class LuCIPackageTest(unittest.TestCase):
         for forbidden in ("python3-light", "python3-urllib", "python3-openssl", "GIWIFI_LOCAL_PKG", "GIWIFI_LOCAL_IPK", "--binary"):
             self.assertNotIn(forbidden, text)
         for marker in ("opkg", "PKG_MGR", "PKG_EXT", "DISTRIB_ARCH", "opkg print-architecture",
-                       "opkg install", "apk add --allow-untrusted", "arch_normalize"):
+                       "opkg install", "apk verify --keys-dir", "apk add \"$@\"", "usign -V", "arch_normalize"):
+            self.assertIn(marker, text)
+        self.assertNotIn("apk add --allow-untrusted", text)
+        # 原生验签材料与防降级开关必须有明确文案。
+        for marker in ("APK_PUBLIC_KEY_ASSET", "OPKG_PUBLIC_KEY_ASSET", "Packages.sig", "GIWIFI_ALLOW_DOWNGRADE", "verify_opkg_signed_entry"):
             self.assertIn(marker, text)
         self.assertIn('PKG_MGR="apk"', text)
         self.assertIn('PKG_EXT="apk"', text)
@@ -215,6 +219,11 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("scripts/install.sh", text)
         # 自定义镜像根必须为 HTTPS；不可因一次错配把清单与安装包一起暴露给明文中间人。
         self.assertIn('https://?*) ;;', text)
+        # 默认资产来自版本标签对应的 GitHub Release 附件，不再从分支 raw/artifacts 取包。
+        self.assertIn('REF="${GIWIFI_REF:-v$VERSION}"', text)
+        self.assertIn('DEFAULT_BASE="https://github.com/$REPO/releases/download/$REF"', text)
+        self.assertIn('validate_token GIWIFI_REF "$REF"', text)
+        self.assertNotIn("raw.githubusercontent.com/$REPO/$REF/artifacts", text)
 
     def test_first_install_registration_and_release_i18n_contract(self):
         """验证全新安装会注册 procd 配置触发器，且发布门禁与安装器对 i18n 的要求一致。"""
@@ -230,6 +239,40 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("I18N_GLOB: 'luci-i18n-giwifi-portal-zh-cn-*'", release)
         self.assertIn('if [ "$i18n_count" -ne 1 ]', release)
         self.assertNotIn('if [ "$i18n_count" -lt 1 ]', release)
+        # 标签发布前必须真实复核 SHA256SUMS 与原生签名，而不是仅检查同名文件存在。
+        self.assertIn("build_release_artifacts.py --verify-only", release)
+        for asset in ("Packages", "Packages.sig", "giwifi-apk-public-key.pem", "giwifi-opkg-key-build.pub"):
+            self.assertIn("'artifacts/%s'" % asset, release)
+
+    def test_release_workflow_builds_signs_and_publishes_without_committing_artifacts(self):
+        """标签发布直接构建、签名、公钥复核并上传 GitHub Release，不向 Git 提交或推送生成产物。"""
+        text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        for marker in (
+            "  push:\n    tags:\n      - 'v*'",
+            "secrets.GIWIFI_APK_PRIVATE_KEY_B64",
+            "secrets.GIWIFI_OPKG_PRIVATE_KEY_B64",
+            "umask 077",
+            "chmod 600",
+            "python3 .github/scripts/build_release_artifacts.py \\",
+            "--verify-only",
+            "Remove temporary release signing keys",
+            "if: always()",
+            "sha256sum -c SHA256SUMS",
+            "uses: softprops/action-gh-release@v3",
+            "files: ${{ steps.release_assets.outputs.files }}",
+            "fail_on_unmatched_files: true",
+        ):
+            self.assertIn(marker, text)
+        for forbidden in ("git add", "git commit", "git push", "HEAD:main", "workflow_dispatch:", "Commit verified artifacts"):
+            self.assertNotIn(forbidden, text)
+        cleanup = text.index("name: Remove temporary release signing keys")
+        publish = text.index("name: Publish GitHub release")
+        self.assertLess(text.index("name: Build, sign and verify all architectures"), cleanup)
+        self.assertLess(text.index("name: Re-verify signed artifacts with public keys only"), cleanup)
+        self.assertLess(cleanup, publish)
+        self.assertFalse((ROOT / ".github" / "workflows" / "release-assets.yml").exists())
+        ignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("\nartifacts/\n", ignore)
 
     def test_openwrt_dual_version_support(self):
         """验证 Go 版本基线、CI 与发布流程同时覆盖 24.10.x（opkg/ipk）与 25.12.x（apk）。"""
@@ -242,7 +285,7 @@ class LuCIPackageTest(unittest.TestCase):
         for marker in ("APK_EXT: 'apk'", "IPK_EXT: 'ipk'", ".ipk", "24.10", "25.12"):
             self.assertIn(marker, release_text)
         notes_script = RELEASE_NOTES_SCRIPT.read_text(encoding="utf-8")
-        for marker in ("apk add --allow-untrusted", "opkg install", "SHA256SUMS"):
+        for marker in ("原生签名", "usign -V", "opkg install", "SHA256SUMS"):
             self.assertIn(marker, notes_script)
         for rel_path in ("README.md", "docs/CONFIGURATION.md", "docs/BUILDING.md",
                          "docs/ARCHITECTURE.md", "docs/TROUBLESHOOTING.md"):
@@ -306,9 +349,12 @@ class LuCIPackageTest(unittest.TestCase):
             "## 安装前校验",
             "OpenWrt 24.10.x（opkg/ipk）",
             "OpenWrt 25.12.x（apk）",
-            "apk add --allow-untrusted",
+            "mkdir -p /etc/apk/keys",
+            "cp ./giwifi-apk-public-key.pem /etc/apk/keys/giwifi-portal.pem",
+            "usign -V -m ./Packages",
             "opkg install",
             "scripts/install.sh",
+            "GitHub Release 标签",
             "scripts/build.sh",
             "scripts/build.ps1",
             "sha256sum -c SHA256SUMS",
@@ -374,7 +420,7 @@ class LuCIPackageTest(unittest.TestCase):
         for pattern in ("*.apk binary", "*.ipk binary", "*.zip binary", "*.exe binary"):
             self.assertIn(pattern, attrs)
         self.assertTrue((ROOT / ".editorconfig").is_file())
-        ignored_dirs = {".git", "dist", ".gocache", ".gotmp", "__pycache__", ".pytest_cache"}
+        ignored_dirs = {".git", "dist", ".gocache", ".gotmp", "__pycache__", ".pytest_cache", "artifacts", ".agents", ".work"}
         binary_suffixes = {".apk", ".ipk", ".zip", ".exe", ".dll", ".so", ".dylib", ".a", ".o",
                            ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".pdf",
                            ".woff", ".woff2", ".ttf", ".otf"}

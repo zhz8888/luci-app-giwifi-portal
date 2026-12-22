@@ -2,7 +2,7 @@
 # GiWiFi OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk）在线安装脚本。
 #
 # 后端自 1.0.0 起是静态 Go 二进制，因此 giwifi-portal 软件包按架构区分：
-# 本脚本自动识别包管理器与设备架构，从仓库产物目录选择对应格式和架构的
+# 本脚本自动识别包管理器与设备架构，从 GitHub Release 标签对应的附件下载
 # giwifi-portal-<版本>-r<发布号>-<架构>.<apk|ipk>，同时安装 LuCI 与中文翻译包。
 #
 # 用法（只从官方 GitHub 仓库或管理员显式指定的可信 HTTPS 源下载）：
@@ -14,10 +14,11 @@
 #   - 下载目录通过 mktemp -d 创建为当前 root 私有目录，只安装明确列出的三个文件。
 #
 # 可选覆盖项：
-#   GIWIFI_REF=v1.0.0   指定使用哪个 Git 分支/标签的 artifacts/ 产物目录
-#   GIWIFI_BASE=...     显式指定可信的 HTTPS 镜像前缀（不再自动回退第三方）
+#   GIWIFI_REF=v1.0.0   指定 GitHub Release 标签（默认 v<GIWIFI_VERSION>）
+#   GIWIFI_BASE=...     显式指定可信的 HTTPS 附件根地址（不再自动回退第三方）
 #   GIWIFI_ARCH=...     强制指定 OpenWrt ARCH_PACKAGES 值（跳过自动识别）
 #   GIWIFI_I18N_VERSION=... 覆盖翻译包版本（默认从 SHA256SUMS 读取实际版本）
+#   GIWIFI_ALLOW_DOWNGRADE=1 显式允许以低版本覆盖已安装的高版本（默认拒绝降级）
 set -eu
 
 fail() {
@@ -26,12 +27,17 @@ fail() {
 }
 
 REPO="${GIWIFI_REPO:-zhz8888/luci-app-giwifi-portal}"
-REF="${GIWIFI_REF:-main}"
 VERSION="${GIWIFI_VERSION:-1.0.0}"
 RELEASE="${GIWIFI_RELEASE:-1}"
+REF="${GIWIFI_REF:-v$VERSION}"
 I18N_VERSION="${GIWIFI_I18N_VERSION:-}"
+I18N_PKG="luci-i18n-giwifi-portal-zh-cn"
 I18N_PREFIX="luci-i18n-giwifi-portal-zh-cn-"
-DEFAULT_BASE="https://raw.githubusercontent.com/$REPO/$REF/artifacts"
+APK_PUBLIC_KEY_ASSET="giwifi-apk-public-key.pem"
+OPKG_PUBLIC_KEY_ASSET="giwifi-opkg-key-build.pub"
+APK_KEYS_DIR="${GIWIFI_APK_KEYS_DIR:-/etc/apk/keys}"
+# GitHub Release 的每个附件使用 /releases/download/<tag>/<asset>；GitHub 会重定向到对象存储。
+DEFAULT_BASE="https://github.com/$REPO/releases/download/$REF"
 BASE="${GIWIFI_BASE:-$DEFAULT_BASE}"
 BASE="${BASE%/}"
 
@@ -126,6 +132,50 @@ validate_token() {
     esac
 }
 
+# installed_version 读取已安装包的版本；未安装或查询失败返回空串。
+# apk-tools 3 的 --manifest 输出稳定为“包名 版本”；opkg status 使用 Version 字段。
+installed_version() {
+    pkg="$1"
+    if [ "$PKG_MGR" = "apk" ]; then
+        apk list --installed --manifest "$pkg" 2>/dev/null | awk -v p="$pkg" '$1 == p { print $2; exit }'
+    else
+        opkg status "$pkg" 2>/dev/null | awk '$1 == "Version:" { print $2; exit }'
+    fi
+}
+
+# version_gt 比较本项目发布的数字点分版本（可带 -r<数字> 发布号），left>right 返回 0。
+# 例：1.1.0-r1 > 1.0.0-r9；1.0.0-r2 > 1.0.0-r1；0.261221.* > 0.261220.*。
+version_gt() {
+    awk -v a="$1" -v b="$2" '
+        BEGIN {
+            a_rev = 0; b_rev = 0
+            if (match(a, /-r[0-9]+$/)) { a_rev = substr(a, RSTART + 2, RLENGTH - 2) + 0; a = substr(a, 1, RSTART - 1) }
+            if (match(b, /-r[0-9]+$/)) { b_rev = substr(b, RSTART + 2, RLENGTH - 2) + 0; b = substr(b, 1, RSTART - 1) }
+            na = split(a, A, "."); nb = split(b, B, ".")
+            n = (na > nb ? na : nb)
+            for (i = 1; i <= n; i++) {
+                av = A[i] + 0; bv = B[i] + 0
+                if (av > bv) exit 0
+                if (av < bv) exit 1
+            }
+            exit (a_rev > b_rev ? 0 : 1)
+        }' </dev/null
+}
+
+# check_downgrade 将已安装版本高于目标的包记录到 DOWNGRADES；显式允许时仅警告。
+check_downgrade() {
+    pkg="$1"; want="$2"
+    have=$(installed_version "$pkg" | tr -d '\r\n')
+    [ -n "$have" ] || return 0
+    if version_gt "$have" "$want"; then
+        if [ "${GIWIFI_ALLOW_DOWNGRADE:-0}" = "1" ]; then
+            echo "[WARN] $pkg 已安装 $have 高于目标 $want，因 GIWIFI_ALLOW_DOWNGRADE=1 继续降级" >&2
+        else
+            DOWNGRADES="${DOWNGRADES:+$DOWNGRADES；}$pkg 已安装 $have，目标 $want"
+        fi
+    fi
+}
+
 if command -v apk >/dev/null 2>&1; then
     PKG_MGR="apk"
     PKG_EXT="apk"
@@ -144,6 +194,7 @@ else
 fi
 validate_token GIWIFI_VERSION "$VERSION"
 validate_token GIWIFI_RELEASE "$RELEASE"
+validate_token GIWIFI_REF "$REF"
 echo "== 设备架构: $ARCH（包管理器: $PKG_MGR，格式: .$PKG_EXT） =="
 
 fetch() {
@@ -160,7 +211,7 @@ command -v sha256sum >/dev/null 2>&1 || fail "缺少 sha256sum，拒绝在无法
 SUMS_FILE="$TMP/SHA256SUMS"
 echo "== 从 $BASE 获取 SHA256SUMS =="
 if ! fetch "$BASE/SHA256SUMS" "$SUMS_FILE"; then
-    fail "无法下载 SHA256SUMS，拒绝在未校验的情况下安装。"
+    fail "无法下载 SHA256SUMS（Release $REF 尚未发布或缺少附件），拒绝在未校验的情况下安装。"
 fi
 [ -s "$SUMS_FILE" ] || fail "SHA256SUMS 为空或无效。"
 
@@ -181,9 +232,18 @@ if [ -z "$I18N_VERSION" ]; then
 fi
 validate_token GIWIFI_I18N_VERSION "$I18N_VERSION"
 
+# 防降级：在任何安装动作前比较三个包的已装版本；默认拒绝，管理员可显式覆盖。
+DOWNGRADES=""
+check_downgrade "giwifi-portal" "$VERSION-r$RELEASE"
+check_downgrade "luci-app-giwifi-portal" "$VERSION-r$RELEASE"
+check_downgrade "$I18N_PKG" "$I18N_VERSION"
+if [ -n "$DOWNGRADES" ]; then
+    fail "检测到已安装版本高于本次目标，已拒绝降级：$DOWNGRADES。如确需降级，请显式设置 GIWIFI_ALLOW_DOWNGRADE=1 后重试。"
+fi
+
 BACKEND_PACKAGE="giwifi-portal-$VERSION-r$RELEASE-$ARCH.$PKG_EXT"
 LUCI_PACKAGE="luci-app-giwifi-portal-$VERSION-r$RELEASE.$PKG_EXT"
-I18N_PACKAGE="${I18N_PREFIX}${I18N_VERSION}.$PKG_EXT"
+I18N_PACKAGE="${I18N_PKG}-${I18N_VERSION}.$PKG_EXT"
 PACKAGES="$BACKEND_PACKAGE
 $LUCI_PACKAGE
 $I18N_PACKAGE"
@@ -192,31 +252,102 @@ manifest_hash() {
     awk -v n="$1" '$2 == n || $2 == "*" n { print tolower($1); exit }' "$SUMS_FILE"
 }
 
+verify_file() {
+    file="$1"; name="$2"
+    [ -f "$file" ] && [ ! -L "$file" ] || fail "下载结果不是普通文件: $name"
+    want=$(manifest_hash "$name")
+    case "$want" in
+        ""|*[!0-9a-f]*) fail "SHA256SUMS 缺少或包含非法校验值: $name" ;;
+    esac
+    [ "${#want}" -eq 64 ] || fail "SHA256SUMS 校验值长度错误: $name"
+    got=$(sha256sum "$file" | awk '{ print tolower($1) }')
+    [ "$want" = "$got" ] || fail "校验失败: $name（期望 $want，实际 $got）"
+    echo "  [OK] $name"
+}
+
 verify_package() {
     pkg="$1"
-    [ -f "$TMP/$pkg" ] && [ ! -L "$TMP/$pkg" ] || fail "下载结果不是普通文件: $pkg"
-    want=$(manifest_hash "$pkg")
-    case "$want" in
-        ""|*[!0-9a-f]*) fail "SHA256SUMS 缺少或包含非法校验值: $pkg" ;;
+    verify_file "$TMP/$pkg" "$pkg"
+}
+
+# 下载并校验某个发布附件；附件也必须列入 SHA256SUMS。
+fetch_asset() {
+    rel="$1"; local_name="$2"
+    fetch "$BASE/$rel" "$TMP/$local_name" || fail "下载失败: $rel"
+    verify_file "$TMP/$local_name" "$rel"
+}
+
+# opkg_index_field 从已通过 usign 验证的 Packages 索引中读取指定 IPK 的字段值。
+opkg_index_field() {
+    awk -v target="$1" -v field="$2" '
+        BEGIN { RS=""; FS="\n" }
+        {
+            filename = ""; value = ""
+            for (i = 1; i <= NF; i++) {
+                line = $i
+                if (index(line, "Filename: ") == 1) filename = substr(line, 11)
+                else if (index(line, field ": ") == 1) value = substr(line, length(field) + 3)
+            }
+            if (filename == target) { print value; exit }
+        }' "$TMP/Packages"
+}
+
+verify_opkg_signed_entry() {
+    pkg="$1"
+    idx_sha=$(opkg_index_field "$pkg" "SHA256sum")
+    idx_size=$(opkg_index_field "$pkg" "Size" | tr -d ' \r\n')
+    manifest_sha=$(manifest_hash "$pkg")
+    actual_size=$(wc -c < "$TMP/$pkg" | tr -d ' \r\n')
+    idx_sha=$(printf '%s' "$idx_sha" | tr 'A-F' 'a-f')
+    case "$idx_sha" in
+        ""|*[!0-9a-f]*) fail "已签 opkg 索引缺少或包含非法 SHA256sum: $pkg" ;;
     esac
-    [ "${#want}" -eq 64 ] || fail "SHA256SUMS 校验值长度错误: $pkg"
-    got=$(sha256sum "$TMP/$pkg" | awk '{ print tolower($1) }')
-    [ "$want" = "$got" ] || fail "校验失败: $pkg（期望 $want，实际 $got）"
-    echo "  [OK] $pkg"
+    [ "${#idx_sha}" -eq 64 ] || fail "已签 opkg 索引 SHA256sum 非法: $pkg"
+    [ "$idx_sha" = "$manifest_sha" ] || fail "已签 opkg 索引与 SHA256SUMS 不一致: $pkg"
+    [ "$idx_size" = "$actual_size" ] || fail "已签 opkg 索引大小不匹配: $pkg（索引 $idx_size，实际 $actual_size）"
+    echo "  [OK] opkg 已签索引匹配: $pkg"
 }
 
 echo "== 从 $BASE 下载并强制校验安装包（$REF） =="
 for pkg in $PACKAGES; do
     echo "  -> $pkg"
-    fetch "$BASE/$pkg" "$TMP/$pkg" || fail "下载失败: $pkg（架构 $ARCH，包格式 .$PKG_EXT；请确认发布清单包含该变体）"
+    fetch "$BASE/$pkg" "$TMP/$pkg" || fail "下载失败: $pkg（架构 $ARCH，包格式 .$PKG_EXT；请确认 Release $REF 包含该变体）"
     verify_package "$pkg"
 done
 
-echo "== 安装（$PKG_MGR，仅安装已校验的三个明确文件） =="
+if [ "$PKG_MGR" = "apk" ]; then
+    echo "== 验证 APK 原生签名（项目公钥） =="
+    fetch_asset "$APK_PUBLIC_KEY_ASSET" "apk-public-key.pem"
+    APK_TRUST_DIR="$TMP/apk-trust"
+    mkdir -p "$APK_TRUST_DIR"
+    cp "$TMP/apk-public-key.pem" "$APK_TRUST_DIR/public-key.pem"
+    for pkg in $PACKAGES; do
+        apk verify --keys-dir "$APK_TRUST_DIR" "$TMP/$pkg" >/dev/null 2>&1 || fail "APK 原生签名验证失败: $pkg"
+        echo "  [OK] APK 签名: $pkg"
+    done
+else
+    echo "== 验证 opkg 已签软件源索引（项目公钥） =="
+    command -v usign >/dev/null 2>&1 || fail "opkg 原生验签需要 usign 工具；请先从 OpenWrt 官方软件源安装 usign 后重试。"
+    fetch_asset "Packages" "Packages"
+    fetch_asset "Packages.sig" "Packages.sig"
+    fetch_asset "$OPKG_PUBLIC_KEY_ASSET" "opkg-key-build.pub"
+    usign -V -m "$TMP/Packages" -p "$TMP/opkg-key-build.pub" -x "$TMP/Packages.sig" >/dev/null 2>&1 || fail "opkg Packages.sig 原生签名验证失败。"
+    echo "  [OK] opkg Packages.sig 签名与项目公钥匹配"
+    for pkg in $PACKAGES; do
+        verify_opkg_signed_entry "$pkg"
+    done
+fi
+
+echo "== 安装（$PKG_MGR，仅安装已校验并完成原生验签的三个明确文件） =="
 set -- "$TMP/$BACKEND_PACKAGE" "$TMP/$LUCI_PACKAGE" "$TMP/$I18N_PACKAGE"
 if [ "$PKG_MGR" = "apk" ]; then
-    apk add --allow-untrusted "$@"
+    # 安装项目公钥后不带 --allow-untrusted，由 apk 使用项目公钥校验签名。
+    mkdir -p "$APK_KEYS_DIR"
+    cp "$TMP/apk-public-key.pem" "$APK_KEYS_DIR/giwifi-portal.pem"
+    chmod 0644 "$APK_KEYS_DIR/giwifi-portal.pem"
+    apk add "$@"
 else
+    # IPK 字节不可改；三包已逐一核对至经项目公钥验证的 Packages 签名索引。
     opkg install "$@"
 fi
 
