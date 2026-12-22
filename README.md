@@ -64,7 +64,7 @@ opkg install \
 
 **方式 B：在线安装脚本**
 
-`scripts/install.sh` 会自动识别包管理器（24.10 使用 `opkg`/`.ipk`，25.12 使用 `apk`/`.apk`）与设备架构，默认从官方 GitHub Release 对应标签的附件地址 `https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/<标签>/<附件>` 下载安装包、公钥与签名索引（内置版本 `1.0.0` 默认标签为 `v1.0.0`），不再从源码分支的 `artifacts/` 目录取包。脚本先获取并校验 `SHA256SUMS`，再强制使用项目公钥验证每个 APK 的嵌入签名，或验证 opkg 的 `Packages.sig` 并逐包比对已签索引中的大小与 SHA256；任何清单、公钥、签名或包校验失败都会在调用包管理器前中止。安装前还会比较三个包的已装版本，**默认拒绝降级**。**使用前请确认对应版本标签已触发 Release 工作流并成功发布完整附件**：
+`scripts/install.sh` 会自动识别包管理器（24.10 使用 `opkg`/`.ipk`，25.12 使用 `apk`/`.apk`）与设备架构，默认从官方 GitHub Release 对应标签的附件地址 `https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/<标签>/<附件>` 下载安装包、公钥与签名索引（内置版本 `1.0.0` 默认标签为 `v1.0.0`），不再从源码分支的 `artifacts/` 目录取包。脚本先获取并校验 `SHA256SUMS`，再要求下载的公钥 SHA-256 与脚本内置的仓库公钥指纹一致，使用该固定信任锚验证每个 APK 的嵌入签名，或验证 opkg 的 `Packages.sig` 并逐包比对已签索引中的大小与 SHA256；任何清单、公钥指纹、签名或包校验失败都会在调用包管理器前中止。安装前还会比较三个包的已装版本，**默认拒绝降级**。**使用前请确认对应版本标签已触发 Release 工作流并成功发布完整附件**：
 
 ```sh
 wget -qO- https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh | sh

@@ -80,8 +80,12 @@ func TestPlatformControlUnknownDeviceFails(t *testing.T) {
 	if !errors.As(err, &be) {
 		t.Fatalf("错误类型 = %T，期望 *BindError", err)
 	}
-	if !errors.Is(err, syscall.ENODEV) && !errors.Is(err, syscall.EPERM) {
-		t.Logf("底层错误: %v", err)
+	// 无 CAP_NET_RAW 的环境只会得到 EPERM/EACCES，此时该用例无法验证设备名校验。
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+		t.Skipf("当前环境无权限校验未知设备名，底层错误: %v", err)
+	}
+	if !errors.Is(err, syscall.ENODEV) {
+		t.Fatalf("未知设备必须返回 ENODEV，实际底层错误: %v", err)
 	}
 	if kind := New(Options{}).classify(err, "dial").Kind; kind != KindBind {
 		t.Fatalf("分类 = %q，期望 %q", kind, KindBind)
@@ -127,14 +131,20 @@ func TestDoBindsToLoopback(t *testing.T) {
 		w.WriteHeader(200)
 		_, _ = w.Write([]byte("lo"))
 	})
-	c := New(Options{})
+	// 某些系统给 lo 配了多个 IPv4（如 WSL 的 10.255.255.254）；固定回环源地址，
+	// 避免源地址选择依赖 net.Interface.Addrs 的返回顺序。
+	c := New(Options{InterfaceIPv4: func(iface string) string {
+		if iface == "lo" {
+			return "127.0.0.1"
+		}
+		return ""
+	}})
 	resp, err := c.Do(context.Background(), Request{URL: srv.URL, Interface: "lo", Timeout: 5 * time.Second})
 	if err != nil {
-		var be *BindError
-		if errors.As(err, &be) {
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 			t.Skipf("当前环境无 CAP_NET_RAW，无法绑定 lo: %v", err)
 		}
-		t.Fatalf("绑定 lo 请求失败: %v", err)
+		t.Fatalf("绑定 lo 请求出现非权限类失败: %v", err)
 	}
 	if string(resp.Body) != "lo" {
 		t.Fatalf("body = %q", resp.Body)

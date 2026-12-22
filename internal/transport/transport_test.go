@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -410,6 +411,9 @@ func TestDoDefaultTimeoutAndBodyLimit(t *testing.T) {
 
 // TestDoInterfaceIgnoredOnNonLinux 验证执行接口IgnoredOn非Linux相关行为。
 func TestDoInterfaceIgnoredOnNonLinux(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("Linux 会真实绑定接口，忽略接口的语义仅适用于非 Linux")
+	}
 	// 非 Linux 上 Interface 非空不得报错，也不得尝试绑定：现有 Python 端到端
 	// 测试在 Windows 上用 interface=lo 访问 mock Portal。
 	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -446,26 +450,30 @@ func TestProbeTCPSuccessAndFailure(t *testing.T) {
 
 // TestProbeTCPTimeout 验证TCP 探活超时相关行为。
 func TestProbeTCPTimeout(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("监听失败: %v", err)
-	}
-	defer ln.Close()
-	// 不 Accept，仅让内核完成三次握手；用不可路由地址验证超时更稳定。
-	c := New(Options{})
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
+	// 注入始终等到 ctx 结束的拨号桩，不依赖外网路由或防火墙行为。
+	const timeout = 30 * time.Millisecond
+	dialCalled := false
+	c := New(Options{DialContext: func(dctx context.Context, network, address string) (net.Conn, error) {
+		dialCalled = true
+		<-dctx.Done()
+		return nil, dctx.Err()
+	}})
 	start := time.Now()
-	err = c.ProbeTCP(ctx, "203.0.113.1:80", "", 20*time.Millisecond)
+	err := c.ProbeTCP(context.Background(), "192.0.2.1:80", "", timeout)
 	if err == nil {
-		t.Skip("本机对该地址立即可达，跳过超时断言")
+		t.Fatal("阻塞拨号应按超时返回错误")
 	}
-	kind := KindOf(err)
-	if kind != KindTimeout && kind != KindNetwork && kind != KindHostUnreach {
-		t.Fatalf("错误类别 = %q（err=%v）", kind, err)
+	if !dialCalled {
+		t.Fatal("ProbeTCP 未调用注入的拨号函数")
 	}
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("探测未按时超时: %v", elapsed)
+	if kind := KindOf(err); kind != KindTimeout {
+		t.Fatalf("错误类别 = %q，期望 %q（err=%v）", kind, KindTimeout, err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("超时应保留 context.DeadlineExceeded 错误链: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < timeout/2 || elapsed > 2*time.Second {
+		t.Fatalf("探测应在约 %v 超时，实际耗时 %v", timeout, elapsed)
 	}
 }
 
