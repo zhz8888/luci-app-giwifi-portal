@@ -50,14 +50,15 @@ func isRecoverableLoginError(err error) bool {
 	if errors.As(err, &protocolErr) {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
 	switch transport.KindOf(err) {
 	case transport.KindInvalidURL, transport.KindTLS, transport.KindBodyTooLarge, transport.KindCanceled:
 		return false
 	case transport.KindTimeout, transport.KindNetwork, transport.KindHostUnreach, transport.KindBind:
 		return true
+	}
+	// 裸 context 错误（非 transport 包装）仍视为调用方取消/截止，不属于网络恢复。
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
 	}
 	// 测试桩或非 *transport.Error 的传输实现返回的普通错误按网络故障处理，
 	// 以保留“网络异常时恢复接口并重试一次”的既有行为。
@@ -498,7 +499,9 @@ func (a *App) tryLogin(ctx context.Context, baseURL string, acct config.Account,
 	if err != nil {
 		reason := a.netErrorText(baseURL, acct, err)
 		a.printf("[%s] 登录异常: %s\n", accountLabel(acct), reason)
-		if isRecoverableLoginError(err) {
+		// 仅当调用方上下文仍有效时才把传输错误视为可通过恢复 WAN 重试的故障；
+		// 服务停止/调用方 deadline 到期时不得触发接口恢复。
+		if ctx.Err() == nil && isRecoverableLoginError(err) {
 			return false, "异常"
 		}
 		return false, reason

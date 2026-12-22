@@ -305,8 +305,8 @@ func (n *NetState) IfaceReady(ctx context.Context, iface, portalURL string) (boo
 }
 
 // EnsureDefaultRoute 在 netifd 报告了默认路由但内核缺失时显式补一条。
-// 已有网关直接返回 true；否则从 netifd dump 取网关并以 metric 10 安装，
-// 安装后再次确认网关存在。
+// 已有网关直接返回 true；否则从 netifd dump 取网关，以大于现有默认路由
+// metric 的空闲值 add 一条，安装后再次确认网关存在。
 func (n *NetState) EnsureDefaultRoute(ctx context.Context, iface string) bool {
 	if n == nil || !ValidIfaceName(iface) {
 		return false
@@ -318,11 +318,54 @@ func (n *NetState) EnsureDefaultRoute(ctx context.Context, iface string) bool {
 	if gateway == "" {
 		return false
 	}
-	if _, err := n.runner(ctx, linkTimeout, "ip", "route", "replace", "default",
-		"via", gateway, "dev", iface, "metric", "10"); err != nil {
+	// 不复用固定 metric 10：其他 WAN 往往也用 metric 10，盲目 replace 会把
+	// 对方的默认路由改到本接口。基于主表全部默认路由选择一个更大的空闲值，
+	// 再用 add 安装，绝不覆盖已有项；并发 add 冲突时下次重试再选。
+	routeOut, err := n.runner(ctx, routeTimeout, "ip", "-4", "route", "show", "default")
+	if err != nil {
+		return false
+	}
+	metric := nextDefaultRouteMetric(string(routeOut))
+	if metric <= 0 {
+		return false
+	}
+	if _, err := n.runner(ctx, linkTimeout, "ip", "route", "add", "default",
+		"via", gateway, "dev", iface, "metric", strconv.Itoa(metric)); err != nil {
 		return false
 	}
 	return n.IfaceGateway(ctx, iface) != ""
+}
+
+// nextDefaultRouteMetric 返回严格大于当前所有默认路由 metric 的新值（至少 10）。
+// 缺失 metric 的内核路线按 0 处理；输出异常或超出安全范围返回 0 表示放弃安装。
+func nextDefaultRouteMetric(out string) int {
+	maxMetric := 0
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "default" {
+			continue
+		}
+		metric := 0
+		if raw := parseField(line, "metric"); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 {
+				return 0
+			}
+			metric = v
+		}
+		if metric > maxMetric {
+			maxMetric = metric
+		}
+	}
+	if maxMetric < 10 {
+		return 10
+	}
+	// 限制在 32 位有符号整数范围，保证 32 位 OpenWrt 目标也能安全计算。
+	const maxRouteMetric = 1<<31 - 1
+	if maxMetric >= maxRouteMetric {
+		return 0
+	}
+	return maxMetric + 1
 }
 
 // WaitIfaceReady 轮询直到接口就绪或超时（参考实现每 2s 重试）。
@@ -443,7 +486,12 @@ func (n *NetState) RestartLink(ctx context.Context, iface string) error {
 	n.recoveryMu.Lock()
 	defer n.recoveryMu.Unlock()
 	if _, err := n.runner(ctx, restartTimeout, "ip", "link", "set", iface, "down"); err != nil {
-		return err
+		// down 返回错误不代表网卡仍为 up（可能在超时/退出前已生效）；
+		// 与 RecoverInterface 一样，用独立取消的超时上下文尽力拉起。
+		if upErr := n.restoreLinkUp(ctx, restartTimeout, "ip", "link", "set", iface, "up"); upErr != nil {
+			return fmt.Errorf("接口 %s 置 down 失败(%v)，拉起失败: %w", iface, err, upErr)
+		}
+		return fmt.Errorf("接口 %s 置 down 失败: %w", iface, err)
 	}
 	n.sleep(ctx, 2*time.Second)
 	if err := n.restoreLinkUp(ctx, restartTimeout, "ip", "link", "set", iface, "up"); err != nil {

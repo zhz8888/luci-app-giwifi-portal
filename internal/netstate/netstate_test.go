@@ -433,7 +433,7 @@ func TestEnsureDefaultRouteAlreadyPresent(t *testing.T) {
 		t.Fatal("已有网关应返回 true")
 	}
 	for _, c := range r.snapshot() {
-		if strings.Contains(argsOf(c), "route replace") {
+		if strings.Contains(argsOf(c), "route add") || strings.Contains(argsOf(c), "route replace") {
 			t.Fatalf("已有网关不应重复安装: %s", argsOf(c))
 		}
 	}
@@ -442,14 +442,14 @@ func TestEnsureDefaultRouteAlreadyPresent(t *testing.T) {
 // TestEnsureDefaultRouteFromNetifd 验证确保默认路由来自netifd 相关行为。
 func TestEnsureDefaultRouteFromNetifd(t *testing.T) {
 	dump := `{"interface":[{"interface":"wan2","device":"mwan2","l3_device":"mwan2","route":[{"target":"0.0.0.0","nexthop":"10.50.0.1"}]}]}`
-	var replaced int
+	var added int
 	var gatewayInstalled bool
 	n, r, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
 		switch {
 		case name == "ubus":
 			return []byte(dump), nil
-		case args[0] == "route" && args[1] == "replace":
-			replaced++
+		case args[0] == "route" && args[1] == "add":
+			added++
 			gatewayInstalled = true
 			return nil, nil
 		case args[0] == "-4" && args[1] == "route" && args[2] == "show":
@@ -463,17 +463,77 @@ func TestEnsureDefaultRouteFromNetifd(t *testing.T) {
 	if !n.EnsureDefaultRoute(context.Background(), "mwan2") {
 		t.Fatal("应成功恢复默认路由")
 	}
-	if replaced != 1 {
-		t.Fatalf("ip route replace 调用次数 = %d", replaced)
+	if added != 1 {
+		t.Fatalf("ip route add 调用次数 = %d", added)
 	}
 	var found bool
 	for _, c := range r.snapshot() {
-		if argsOf(c) == "ip route replace default via 10.50.0.1 dev mwan2 metric 10" {
+		if argsOf(c) == "ip route add default via 10.50.0.1 dev mwan2 metric 10" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("未按 metric 10 安装默认路由: %v", r.snapshot())
+		t.Fatalf("未用空闲 metric 10 安全新增默认路由: %v", r.snapshot())
+	}
+}
+
+// TestEnsureDefaultRouteUsesFreeMetricPastOtherWAN 模拟另一条 WAN 已占用 metric 10。
+func TestEnsureDefaultRouteUsesFreeMetricPastOtherWAN(t *testing.T) {
+	dump := `{"interface":[{"interface":"wan2","device":"mwan2","l3_device":"mwan2","route":[{"target":"0.0.0.0","nexthop":"10.50.0.1"}]}]}`
+	installed := false
+	n, r, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		switch {
+		case name == "ubus":
+			return []byte(dump), nil
+		case len(args) >= 2 && args[0] == "route" && args[1] == "replace":
+			return nil, errors.New("不得执行会覆盖其他 WAN 的 route replace")
+		case len(args) >= 2 && args[0] == "route" && args[1] == "add":
+			installed = true
+			return nil, nil
+		case len(args) >= 3 && args[0] == "-4" && args[1] == "route" && args[2] == "show":
+			out := "default via 10.40.0.1 dev mwan1 proto static metric 10\n"
+			if installed {
+				out += "default via 10.50.0.1 dev mwan2 metric 11\n"
+			}
+			return []byte(out), nil
+		}
+		return nil, nil
+	})
+	if !n.EnsureDefaultRoute(context.Background(), "mwan2") {
+		t.Fatal("应为缺少路由的 mwan2 新增默认路由")
+	}
+	var found bool
+	for _, c := range r.snapshot() {
+		if argsOf(c) == "ip route add default via 10.50.0.1 dev mwan2 metric 11" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("应为 mwan2 选择大于现有 metric 10 的空闲值 11: %v", r.snapshot())
+	}
+}
+
+// TestNextDefaultRouteMetric 校验默认路由 metric 选择严格大于当前已有值且异常失败关闭。
+func TestNextDefaultRouteMetric(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		want int
+	}{
+		{"空输出", "", 10},
+		{"没有 metric 按 0", "default via 10.50.0.1 dev mwan1\n", 10},
+		{"已有 metric10", "default via 10.40.0.1 dev mwan1 metric 10\n", 11},
+		{"多个 WAN 取最大值", "default via 10.40.0.1 dev mwan1 metric 10\ndefault via 10.60.0.1 dev mwan3 metric 20\n", 21},
+		{"多路径首行 metric0", "default proto 199 metric 0\n\tnexthop via 10.40.0.1 dev mwan1 weight 1\n\tnexthop via 10.60.0.1 dev mwan3 weight 1\n", 10},
+		{"非法 metric 失败关闭", "default via 10.40.0.1 dev mwan1 metric bad\n", 0},
+		{"指标达到安全上限", "default via 10.40.0.1 dev mwan1 metric 2147483647\n", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nextDefaultRouteMetric(tc.out); got != tc.want {
+				t.Fatalf("nextDefaultRouteMetric(%q) = %d，期望 %d", tc.out, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -707,11 +767,31 @@ func TestRestartLink(t *testing.T) {
 	if err := n.RestartLink(context.Background(), "-x"); !errors.Is(err, ErrInvalidIface) {
 		t.Fatalf("错误 = %v，期望 ErrInvalidIface", err)
 	}
+	// down 命令报错也可能是在内核已置 down 后才超时；必须尽力执行 up。
+	downCause := errors.New("down timeout after netlink applied")
+	nDown, rDown, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		if name == "ip" && len(args) == 4 && args[0] == "link" && args[2] == "mwan2" && args[3] == "down" {
+			return nil, downCause
+		}
+		return nil, nil
+	})
+	nDown.sleep = func(context.Context, time.Duration) {}
+	err := nDown.RestartLink(context.Background(), "mwan2")
+	if err == nil || !errors.Is(err, downCause) || !strings.Contains(err.Error(), "置 down 失败") {
+		t.Fatalf("down 报错应保留底层错误并报告失败: %v", err)
+	}
+	gotDown := make([]string, 0, len(rDown.snapshot()))
+	for _, c := range rDown.snapshot() {
+		gotDown = append(gotDown, argsOf(c))
+	}
+	if strings.Join(gotDown, " | ") != "ip link set mwan2 down | ip link set mwan2 up" {
+		t.Fatalf("down 报错后未尽力拉起接口: %v", gotDown)
+	}
 	n2, _, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
 		return nil, &CmdError{Name: name, Args: args, Stderr: "Cannot find device", Err: errors.New("exit status 1")}
 	})
 	n2.sleep = func(context.Context, time.Duration) {}
-	err := n2.RestartLink(context.Background(), "mwan2")
+	err = n2.RestartLink(context.Background(), "mwan2")
 	if err == nil || !strings.Contains(err.Error(), "Cannot find device") {
 		t.Fatalf("错误 = %v，应包含 stderr", err)
 	}
@@ -1101,7 +1181,7 @@ func TestEnsureDefaultRouteMultipathMember(t *testing.T) {
 		t.Fatal("已参与多路径默认路由的接口应返回 true")
 	}
 	for _, c := range r.snapshot() {
-		if strings.Contains(argsOf(c), "route replace") {
+		if strings.Contains(argsOf(c), "route add") || strings.Contains(argsOf(c), "route replace") {
 			t.Fatalf("已有 ECMP 默认路由不应再安装单路径默认路由: %s", argsOf(c))
 		}
 	}

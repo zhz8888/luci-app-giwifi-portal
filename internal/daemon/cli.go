@@ -101,6 +101,7 @@ func (a *App) cmdLogin(ctx context.Context, name string) int {
 		targets = allAccounts
 	}
 	overallOK := true
+	daemonRuns := a.IsDaemonRunning()
 	for _, acct := range targets {
 		label := accountLabel(acct)
 		ready, why := a.Net.IfaceReady(ctx, acct.Interface, baseURL)
@@ -121,7 +122,12 @@ func (a *App) cmdLogin(ctx context.Context, name string) int {
 			online = false
 		}
 		if online {
-			if a.IsDaemonRunning() && a.enqueueRelogin(acct) {
+			if daemonRuns {
+				if !a.enqueueRelogin(acct) {
+					a.printf("[%s] 提交重登任务失败: 守护进程正在运行，但重登队列不可用\n", label)
+					overallOK = false
+					continue
+				}
 				a.printf("[%s] 当前已在线，已提交重登任务\n", label)
 			} else {
 				ok, _ := a.forceRelogin(ctx, baseURL, acct, nil)
@@ -129,6 +135,16 @@ func (a *App) cmdLogin(ctx context.Context, name string) int {
 					overallOK = false
 				}
 			}
+			continue
+		}
+		if daemonRuns {
+			// 离线账号同样交给账号专属监控协程处理，绝不在 CLI 进程与守护并发登录。
+			if !a.enqueueRelogin(acct) {
+				a.printf("[%s] 提交重登任务失败: 守护进程正在运行，但重登队列不可用\n", label)
+				overallOK = false
+				continue
+			}
+			a.printf("[%s] 当前离线，已提交重登任务\n", label)
 			continue
 		}
 		ok, info := a.loginWithRetry(ctx, baseURL, acct, nil)
