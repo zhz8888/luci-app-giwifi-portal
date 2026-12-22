@@ -79,13 +79,28 @@ def render_release_notes(version, release, architectures):
     release = _validate_identifier("PKG_RELEASE", release.strip())
     architectures = resolve_architectures(" ".join(architectures))
     full_version = "%s-r%s" % (version, release)
-    tag = "v%s" % version
+    # OpenWrt apk 包版本用下划线表达候选后缀（如 1.0.0_rc1-r1），GitHub 标签按常见写法显示为 v1.0.0-rc1；
+    # 发布附件名仍严格使用实际包版本，避免安装器按清单找不到文件。
+    tag_version = version.split("+", 1)[0].replace("_", "-")
+    tag = "v%s" % tag_version
+    prerelease = "-" in tag_version
+    final_tag = "v%s" % tag_version.split("-", 1)[0]
+    heading = "候选版发布说明" if prerelease else "发布说明"
 
     lines = [
-        "# GiWiFi LuCI %s 发布说明" % tag,
+        "# GiWiFi LuCI %s %s" % (tag, heading),
         "",
         "本版本为 GiWiFi 校园网自动认证插件，同时支持 **OpenWrt 24.10.x（opkg/ipk）** 与 **OpenWrt 25.12.x（apk）**，当前发布号为 **%s**。" % full_version,
         "",
+    ]
+    if prerelease:
+        lines.extend([
+            "> **候选版（Pre-release）声明**：`%s` 是正式版 `%s` 的发布候选，不是正式稳定版。它用于验证构建、签名、安装和升级流程，并供真实设备与真实校园网环境独立验收；在正式版发布前请不要将其作为生产环境的稳定版本。该 GitHub Release 会被标记为预发布，不会被设为 Latest 正式版。" % (tag, final_tag),
+            "",
+            "本次候选版仍需独立完成真实设备兼容性与稳定性验收；通过后再以同一代码基线发布正式版。",
+            "",
+        ])
+    lines.extend([
         "## 版本亮点",
         "",
         "- 后端采用纯 Go 静态二进制（`CGO_ENABLED=0`、`GOOS=linux`），无需 Python 运行时，也不依赖 OpenSSL。",
@@ -96,7 +111,7 @@ def render_release_notes(version, release, architectures):
         "## 发布包清单",
         "",
         "- **后端程序**（每个架构分别提供 `.apk` 与 `.ipk`，请按设备架构选择）：",
-    ]
+    ])
     for arch in architectures:
         lines.append("  - `giwifi-portal-%s-%s.apk`（OpenWrt 25.12.x，apk）" % (full_version, arch))
         lines.append("  - `giwifi-portal-%s-%s.ipk`（OpenWrt 24.10.x，opkg）" % (full_version, arch))
@@ -202,20 +217,21 @@ def _build_parser():
 def main(argv=None):
     args = _build_parser().parse_args(argv)
     try:
+        # 工作流使用 GIWIFI_ 前缀避免覆盖 SDK 第三方 Makefile 的 PKG_VERSION；无前缀旧变量仅作兼容回退。
         version = _pick(
             args.pkg_version,
-            "PKG_VERSION",
-            lambda: _read_makefile_value("PKG_VERSION"),
+            "GIWIFI_PKG_VERSION",
+            lambda: _pick(None, "PKG_VERSION", lambda: _read_makefile_value("PKG_VERSION")),
         )
         release = _pick(
             args.pkg_release,
-            "PKG_RELEASE",
-            lambda: _read_makefile_value("PKG_RELEASE"),
+            "GIWIFI_PKG_RELEASE",
+            lambda: _pick(None, "PKG_RELEASE", lambda: _read_makefile_value("PKG_RELEASE")),
         )
         if args.arch_list is not None:
             raw_architectures = args.arch_list
         else:
-            env_architectures = os.environ.get("ARCH_LIST", "").strip()
+            env_architectures = (os.environ.get("GIWIFI_ARCH_LIST") or os.environ.get("ARCH_LIST") or "").strip()
             raw_architectures = env_architectures or None
         architectures = resolve_architectures(raw_architectures)
         notes = render_release_notes(version, release, architectures)

@@ -2,6 +2,8 @@
 
 本文覆盖 OpenWrt 上的安装方式、LuCI 界面、UCI 配置参考、CLI 子命令、原生 ECMP 使用与升级卸载。架构原理见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
+> **候选版提示**：当前候选版的 GitHub 标签为 `v1.0.0-rc1`，OpenWrt 包版本为 `1.0.0_rc1-r1`（APK 规范要求候选标识使用下划线），不是正式稳定版。文中的包名与安装器默认值均对应当前候选版；正式版发布后请按实际版本标签替换。
+
 > 上游原始参考项目：[shihao618/openwrt-giwifi](https://github.com/shihao618/openwrt-giwifi)。本项目在协议、UCI 配置与 CLI 行为上参考该项目；该参考项目不是本项目的旧版本回退方案，本仓库不提供旧版本回退包或回退流程。
 
 ## 1. 适用环境与依赖
@@ -36,7 +38,7 @@ Go 静态二进制必须按目标架构编译，因此**每个受支持架构、
 - **OpenWrt 25.12.x（apk）**：`giwifi-portal-<版本>-r<发布号>-<ARCH_PACKAGES>.apk`、`luci-app-giwifi-portal-<版本>-r<发布号>.apk`、`luci-i18n-giwifi-*.apk`
 - **OpenWrt 24.10.x（opkg）**：`giwifi-portal-<版本>-r<发布号>-<ARCH_PACKAGES>.ipk`、`luci-app-giwifi-portal-<版本>-r<发布号>.ipk`、`luci-i18n-giwifi-*.ipk`
 
-以 `1.0.0-r1`、`aarch64_generic` 为例：
+以 `1.0.0_rc1-r1`、`aarch64_generic` 为例：
 
 ```sh
 # OpenWrt 25.12.x（apk）
@@ -44,16 +46,16 @@ cat /etc/apk/arch          # 确认架构，例如 aarch64_generic
 mkdir -p /etc/apk/keys
 cp ./giwifi-apk-public-key.pem /etc/apk/keys/giwifi-portal.pem
 apk add \
-  ./giwifi-portal-1.0.0-r1-aarch64_generic.apk \
-  ./luci-app-giwifi-portal-1.0.0-r1.apk \
+  ./giwifi-portal-1.0.0_rc1-r1-aarch64_generic.apk \
+  ./luci-app-giwifi-portal-1.0.0_rc1-r1.apk \
   ./luci-i18n-giwifi-*.apk   # 简体中文界面；只需英文界面时可省略
 
 # OpenWrt 24.10.x（opkg）
 cat /etc/openwrt_release   # 查看 DISTRIB_ARCH
 usign -V -m ./Packages -p ./giwifi-opkg-key-build.pub -x ./Packages.sig
 opkg install \
-  ./giwifi-portal-1.0.0-r1-aarch64_generic.ipk \
-  ./luci-app-giwifi-portal-1.0.0-r1.ipk \
+  ./giwifi-portal-1.0.0_rc1-r1-aarch64_generic.ipk \
+  ./luci-app-giwifi-portal-1.0.0_rc1-r1.ipk \
   ./luci-i18n-giwifi-*.ipk
 ```
 
@@ -61,7 +63,7 @@ opkg install \
 
 ### 方式二：在线安装脚本
 
-`scripts/install.sh` 同时支持 OpenWrt **24.10.x（opkg）**与 **25.12.x（apk）**：自动识别包管理器与设备架构，默认从官方 GitHub Release 的版本标签附件地址 `https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/<标签>/<附件>` 下载对应格式的后端、LuCI、中文翻译包、项目公钥及已签索引（内置 `1.0.0` 默认标签 `v1.0.0`）；发布资产只作为 Release 附件与 CI 中间产物，不再提交到源码分支的 `artifacts/`。脚本先校验 `SHA256SUMS`，再用项目公钥验证每个 APK 的嵌入签名，或验证 opkg `Packages.sig` 并逐包比对已签索引的大小与 SHA256；全部通过后才调用 `opkg install` 或无 `--allow-untrusted` 的 `apk add`。**使用前需确认所选版本标签已由 Release 工作流成功构建、签名并发布，且其附件包含目标版本、架构与格式的软件包、公钥和签名索引**：
+`scripts/install.sh` 同时支持 OpenWrt **24.10.x（opkg）**与 **25.12.x（apk）**：自动识别包管理器与设备架构，默认从官方 GitHub Release 的版本标签附件地址 `https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/<标签>/<附件>` 下载对应格式的后端、LuCI、中文翻译包、项目公钥及已签索引（内置候选包版本 `1.0.0_rc1`，默认标签由安装器映射为 `v1.0.0-rc1`）；发布资产只作为 Release 附件与 CI 中间产物，不再提交到源码分支的 `artifacts/`。脚本先校验 `SHA256SUMS`，再用项目公钥验证每个 APK 的嵌入签名，或验证 opkg `Packages.sig` 并逐包比对已签索引的大小与 SHA256；全部通过后才调用 `opkg install` 或无 `--allow-untrusted` 的 `apk add`。**使用前需确认所选版本标签已由 Release 工作流成功构建、签名并发布，且其附件包含目标版本、架构与格式的软件包、公钥和签名索引**：
 
 ```sh
 wget -qO- https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh | sh
@@ -77,7 +79,7 @@ curl -fsSL https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main
 
 | 变量 | 说明 |
 |:---|:---|
-| `GIWIFI_REF` | 指定下载哪个 GitHub Release 标签的附件（默认 `v<GIWIFI_VERSION>`；内置版本对应 `v1.0.0`），例如预发布 `v1.0.0-rc1` |
+| `GIWIFI_REF` | 指定下载哪个 GitHub Release 标签的附件（默认将 `GIWIFI_VERSION` 中的 `_rcN` 映射为 `-rcN` 后加 `v`；内置候选包版本 `1.0.0_rc1` 对应标签 `v1.0.0-rc1`）；安装正式版时可指定 `v1.0.0` 并同时设置 `GIWIFI_VERSION=1.0.0` |
 | `GIWIFI_BASE` | 显式指定管理员确认可信的 HTTPS 附件镜像根地址，替代默认 GitHub Release 附件前缀（不自动回退第三方；镜像须保持 `<根地址>/<附件名>` 布局） |
 | `GIWIFI_I18N_VERSION` | 覆盖中文翻译包版本（默认从 `SHA256SUMS` 读取实际版本） |
 | `GIWIFI_ARCH` | 强制指定 OpenWrt `ARCH_PACKAGES` 值，跳过自动识别 |
@@ -103,12 +105,12 @@ SSL error: error:00000005:lib(0)::reason(5)
 
    ```sh
    # 未使用项目密钥签名的自编译 APK（仅限你信任的产物）
-   apk add --allow-untrusted ./giwifi-portal-1.0.0-r1-aarch64_generic.apk \
-     ./luci-app-giwifi-portal-1.0.0-r1.apk ./luci-i18n-giwifi-*.apk
+   apk add --allow-untrusted ./giwifi-portal-1.0.0_rc1-r1-aarch64_generic.apk \
+     ./luci-app-giwifi-portal-1.0.0_rc1-r1.apk ./luci-i18n-giwifi-*.apk
 
    # 自编译 IPK（未纳入项目已签索引时）
-   opkg install ./giwifi-portal-1.0.0-r1-aarch64_generic.ipk \
-     ./luci-app-giwifi-portal-1.0.0-r1.ipk ./luci-i18n-giwifi-*.ipk
+   opkg install ./giwifi-portal-1.0.0_rc1-r1-aarch64_generic.ipk \
+     ./luci-app-giwifi-portal-1.0.0_rc1-r1.ipk ./luci-i18n-giwifi-*.ipk
    ```
 
    软件包会声明并安装 `ip-full`、`ca-bundle`、LuCI 依赖并部署服务/配置文件；请确保路由器软件源可用。
@@ -204,7 +206,7 @@ config account 'campus'
 /usr/bin/giwifi-portal sync-ua3f          # 将 main.ua3f_sync_ua 同步给已安装的 UA3F
 /usr/bin/giwifi-portal check-config       # 检查重复接口绑定：0=通过，1=存在冲突
 /usr/bin/giwifi-portal run                # procd 使用的常驻监控循环
-/usr/bin/giwifi-portal --version          # 显示 giwifi-portal 1.0.0（亦支持 version/-version/-v）
+/usr/bin/giwifi-portal --version          # 显示 giwifi-portal 1.0.0_rc1（亦支持 version/-version/-v）
 ```
 
 - 未知子命令输出用法并返回退出码 `2`；

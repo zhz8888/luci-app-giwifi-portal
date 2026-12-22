@@ -148,6 +148,9 @@ jobs:
     name: OpenWrt packages (${{ matrix.version }})
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    env:
+      # SDK 的 GitHub 归档时间戳查询认证后享有更高限额；CI 顶层权限已限制为 contents: read。
+      GITHUB_TOKEN: ${{ github.token }}
     strategy:
       fail-fast: false
       matrix:

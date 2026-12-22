@@ -269,14 +269,18 @@ class RealArtifactSigningTest(unittest.TestCase):
                     self.assertEqual((output_dir / ipk.name).read_bytes(), ipk.read_bytes(), "IPK 本体必须保持原始字节")
             for path in apks + ipks:
                 self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before[path.name], "原始构建产物不得被修改")
-            # 篡改副本必须被拒绝：APK 改写末尾字节，opkg 索引追加一行。
+            # 篡改副本必须被拒绝：APK 改写内容块中段的字节；adbsign 的尾部可能包含
+            # 不对应已签内容的填充或签名包装字节，翻转末尾字节不能稳定证明完整性校验有效。
+            # opkg 索引追加一行。
             tampered = root / "tampered"
             shutil.copytree(str(output_dir), str(tampered))
             tamper_verify = [part if part != str(output_dir) else str(tampered) for part in verify_args]
             if apks:
                 target = tampered / apks[0].name
                 data = bytearray(target.read_bytes())
-                data[-1] ^= 0x01
+                index = len(data) // 2
+                self.assertGreater(index, 0, "篡改样本过小，无法定位内容块")
+                data[index] ^= 0x01
                 target.write_bytes(bytes(data))
             else:
                 with (tampered / "Packages").open("ab") as handle:

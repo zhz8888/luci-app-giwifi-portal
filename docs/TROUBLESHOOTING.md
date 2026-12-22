@@ -47,7 +47,7 @@ uci show giwifi-portal
 
 - 改用 GitHub Release 中对应格式（25.12 用 `.apk`，24.10 用 `.ipk`）的安装包手动安装，并按 Release 附带的 `SHA256SUMS` 校验；
 - 安装器不再自动回退第三方加速镜像，避免 root 安装经不可信代理下载的包。若内网已有管理员确认可信的 HTTPS 镜像，可在取得可信脚本后显式设置 `GIWIFI_BASE`；`http://` 根地址会被直接拒绝，脚本仍要求 `SHA256SUMS` 完整覆盖安装包、公钥与签名索引并全部校验通过；
-- 确认 `GIWIFI_REF` 指向的是已成功发布的**版本标签**（默认 `v<GIWIFI_VERSION>`，例如 `v1.0.0`），且该 GitHub Release 的附件确实包含对应版本、架构与格式的已签 `.apk`/`.ipk`、两代 `Packages*`/公钥与 `SHA256SUMS`；清单缺失、缺条目、缺少 `sha256sum` 或签名不匹配都会按设计中止安装。若 Release 不存在或附件不全，请检查该标签的 Release 工作流日志；维护者重新运行发布流程后附件会发布到对应 Release，无需、也不应把产物提交回源码仓库。
+- 确认 `GIWIFI_REF` 指向的是已成功发布的**版本标签**（当前内置候选包版本为 `1.0.0_rc1`，安装器默认映射到标签 `v1.0.0-rc1`），且该 GitHub Release 的附件确实包含对应版本、架构与格式的已签 `.apk`/`.ipk`、两代 `Packages*`/公钥与 `SHA256SUMS`；清单缺失、缺条目、缺少 `sha256sum` 或签名不匹配都会按设计中止安装。若 Release 不存在或附件不全，请检查该标签的 Release 工作流日志；维护者重新运行发布流程后附件会发布到对应 Release，无需、也不应把产物提交回源码仓库。
 
 ### LuCI 菜单没有出现
 
@@ -148,4 +148,4 @@ logread -f | grep giwifi-portal
 
 ## 8. 上游原始参考项目
 
-本项目参考上游原始参考项目 [shihao618/openwrt-giwifi](https://github.com/shihao618/openwrt-giwifi) 的协议流程与早期实现。该参考项目用于追溯协议与实现来源，**不是本项目的旧版本回退方案**；当前仓库只分发 1.0.0 的 Go 实现，不提供旧版本回退包或回退流程。上游历史 Python 实现仅作为协议回归测试夹具保留在测试目录中，不会安装到路由器。
+本项目参考上游原始参考项目 [shihao618/openwrt-giwifi](https://github.com/shihao618/openwrt-giwifi) 的协议流程与早期实现。该参考项目用于追溯协议与实现来源，**不是本项目的旧版本回退方案**；当前仓库只分发 1.0.0 系列的 Go 实现（当前候选包版本 `1.0.0_rc1`，GitHub 标签 `v1.0.0-rc1`），不提供旧版本回退包或回退流程。上游历史 Python 实现仅作为协议回归测试夹具保留在测试目录中，不会安装到路由器。

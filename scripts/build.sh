@@ -15,7 +15,7 @@
 #
 # 环境变量（均可选，默认值如下）：
 #   PKG_NAME=giwifi-portal
-#   PKG_VERSION=1.0.0
+#   PKG_VERSION=1.0.0_rc1
 #   GO=go                  GOFMT=gofmt
 #   GOOS / GOARCH         默认取 go env GOOS / go env GOARCH
 #   GOARM / GOMIPS / GOMIPS64
@@ -58,7 +58,7 @@ for action in $ACTIONS; do
 done
 
 PKG_NAME=${PKG_NAME:-giwifi-portal}
-PKG_VERSION=${PKG_VERSION:-1.0.0}
+PKG_VERSION=${PKG_VERSION:-1.0.0_rc1}
 GO_PKG=${GO_PKG:-github.com/zhz8888/luci-app-giwifi-portal}
 GO=${GO:-go}
 GOFMT=${GOFMT:-gofmt}

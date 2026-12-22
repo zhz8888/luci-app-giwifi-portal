@@ -2,6 +2,8 @@
 
 面向 OpenWrt 的 GiWiFi 校园网 Web Portal 自动认证插件：路由器登录校园网后，内网设备即可通过共享的 WAN 连接上网。后端使用 Go 静态二进制，带 LuCI 可视化管理、多账号独立认证与多 WAN 原生 ECMP 负载均衡。
 
+> **当前为候选版（Pre-release）**：标签 `v1.0.0-rc1`（OpenWrt 包版本 `1.0.0_rc1`，APK 规范使用下划线候选标识）用于验证完整构建、原生签名、安装升级与真实环境兼容性，GitHub Release 会标记为预发布，不代表已经完成 1.0.0 正式版的实机验收。本文安装命令默认使用当前候选版；生产环境请等待正式版。
+
 ## 主要特性
 
 - **自动认证与掉线重登**：轮询在线状态，掉线后自动重新登录；连续失败采用指数退避，并支持热点共享/配额耗尽类提示的长退避。
@@ -38,8 +40,8 @@
 
 从 [Releases](https://github.com/zhz8888/luci-app-giwifi-portal/releases) 下载与设备架构、OpenWrt 版本匹配的发布包：
 
-- **OpenWrt 25.12.x（apk）**：`giwifi-portal-1.0.0-r1-<ARCH>.apk`、`luci-app-giwifi-portal-1.0.0-r1.apk`、`luci-i18n-giwifi-*.apk`
-- **OpenWrt 24.10.x（opkg）**：`giwifi-portal-1.0.0-r1-<ARCH>.ipk`、`luci-app-giwifi-portal-1.0.0-r1.ipk`、`luci-i18n-giwifi-*.ipk`
+- **OpenWrt 25.12.x（apk）**：`giwifi-portal-1.0.0_rc1-r1-<ARCH>.apk`、`luci-app-giwifi-portal-1.0.0_rc1-r1.apk`、`luci-i18n-giwifi-*.apk`
+- **OpenWrt 24.10.x（opkg）**：`giwifi-portal-1.0.0_rc1-r1-<ARCH>.ipk`、`luci-app-giwifi-portal-1.0.0_rc1-r1.ipk`、`luci-i18n-giwifi-*.ipk`
 
 Release 同时提供项目公钥 `giwifi-apk-public-key.pem`、`giwifi-opkg-key-build.pub`、opkg 已签索引 `Packages` / `Packages.gz` / `Packages.sig`。请将对应格式的公钥与签名材料同发布包下载到同一目录后安装：
 
@@ -48,15 +50,15 @@ Release 同时提供项目公钥 `giwifi-apk-public-key.pem`、`giwifi-opkg-key-
 mkdir -p /etc/apk/keys
 cp ./giwifi-apk-public-key.pem /etc/apk/keys/giwifi-portal.pem
 apk add \
-  ./giwifi-portal-1.0.0-r1-aarch64_generic.apk \
-  ./luci-app-giwifi-portal-1.0.0-r1.apk \
+  ./giwifi-portal-1.0.0_rc1-r1-aarch64_generic.apk \
+  ./luci-app-giwifi-portal-1.0.0_rc1-r1.apk \
   ./luci-i18n-giwifi-*.apk
 
 # OpenWrt 24.10.x（opkg），以 aarch64_generic 为例；需要 usign 校验已签索引
 usign -V -m ./Packages -p ./giwifi-opkg-key-build.pub -x ./Packages.sig
 opkg install \
-  ./giwifi-portal-1.0.0-r1-aarch64_generic.ipk \
-  ./luci-app-giwifi-portal-1.0.0-r1.ipk \
+  ./giwifi-portal-1.0.0_rc1-r1-aarch64_generic.ipk \
+  ./luci-app-giwifi-portal-1.0.0_rc1-r1.ipk \
   ./luci-i18n-giwifi-*.ipk
 ```
 
@@ -64,13 +66,13 @@ opkg install \
 
 **方式 B：在线安装脚本**
 
-`scripts/install.sh` 会自动识别包管理器（24.10 使用 `opkg`/`.ipk`，25.12 使用 `apk`/`.apk`）与设备架构，默认从官方 GitHub Release 对应标签的附件地址 `https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/<标签>/<附件>` 下载安装包、公钥与签名索引（内置版本 `1.0.0` 默认标签为 `v1.0.0`），不再从源码分支的 `artifacts/` 目录取包。脚本先获取并校验 `SHA256SUMS`，再要求下载的公钥 SHA-256 与脚本内置的仓库公钥指纹一致，使用该固定信任锚验证每个 APK 的嵌入签名，或验证 opkg 的 `Packages.sig` 并逐包比对已签索引中的大小与 SHA256；任何清单、公钥指纹、签名或包校验失败都会在调用包管理器前中止。安装前还会比较三个包的已装版本，**默认拒绝降级**。**使用前请确认对应版本标签已触发 Release 工作流并成功发布完整附件**：
+`scripts/install.sh` 会自动识别包管理器（24.10 使用 `opkg`/`.ipk`，25.12 使用 `apk`/`.apk`）与设备架构，默认从官方 GitHub Release 对应标签的附件地址 `https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/<标签>/<附件>` 下载安装包、公钥与签名索引（内置候选包版本 `1.0.0_rc1`，默认标签为映射后的 `v1.0.0-rc1`；安装正式版时可通过 `GIWIFI_VERSION` / `GIWIFI_REF` 指定），不再从源码分支的 `artifacts/` 目录取包。脚本先获取并校验 `SHA256SUMS`，再要求下载的公钥 SHA-256 与脚本内置的仓库公钥指纹一致，使用该固定信任锚验证每个 APK 的嵌入签名，或验证 opkg 的 `Packages.sig` 并逐包比对已签索引中的大小与 SHA256；任何清单、公钥指纹、签名或包校验失败都会在调用包管理器前中止。安装前还会比较三个包的已装版本，**默认拒绝降级**。**使用前请确认对应版本标签已触发 Release 工作流并成功发布完整附件**：
 
 ```sh
 wget -qO- https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh | sh
 ```
 
-可选通过 `GIWIFI_REF`（Release 标签，默认 `v<GIWIFI_VERSION>`，例如预发布 `v1.0.0-rc1`）、`GIWIFI_ARCH`（强制架构）、`GIWIFI_I18N_VERSION`（翻译包版本）覆盖默认行为；如确需以低版本覆盖已装高版本，必须显式设置 `GIWIFI_ALLOW_DOWNGRADE=1`。`GIWIFI_BASE` 只用于管理员显式指定**可信的 HTTPS 附件镜像根地址**（替代 Release 附件前缀，明文地址会被拒绝，且不会自动回退第三方代理）。opkg 原生验签需要路由器已有 `usign`，缺失时会安全中止并提示先从 OpenWrt 官方源安装。
+可选通过 `GIWIFI_REF`（Release 标签，默认由包版本的 `_rcN` 映射为 `-rcN` 后加 `v`；内置包版本 `1.0.0_rc1` 对应标签 `v1.0.0-rc1`；正式版发布后可指定 `GIWIFI_REF=v1.0.0` 且建议同步设置 `GIWIFI_VERSION=1.0.0`）、`GIWIFI_ARCH`（强制架构）、`GIWIFI_I18N_VERSION`（翻译包版本）覆盖默认行为；如确需以低版本覆盖已装高版本，必须显式设置 `GIWIFI_ALLOW_DOWNGRADE=1`。`GIWIFI_BASE` 只用于管理员显式指定**可信的 HTTPS 附件镜像根地址**（替代 Release 附件前缀，明文地址会被拒绝，且不会自动回退第三方代理）。opkg 原生验签需要路由器已有 `usign`，缺失时会安全中止并提示先从 OpenWrt 官方源安装。
 
 **方式 C：手动安装（离线/自编译）**
 
@@ -127,7 +129,7 @@ ECMP 按连接做哈希，因此多连接下载可以叠加总带宽，但单个
 
 ## 开发与测试
 
-环境要求：Go 1.23+（CI 同时验证 Go 1.23 与 1.26，对应 OpenWrt 24.10 与 25.12 的工具链基线）；POSIX `sh` 或 PowerShell 7+（两套构建脚本行为等价，任选其一）；Python 3 用于回归测试、仓库质量检查、发布说明生成与 OpenWrt 软件包签名；完整的 OpenWrt 软件包构建校验需要 Linux x86_64 SDK 环境，软件包签名另需 SDK 主机工具 apk-tools 3.x（APK）和 usign（opkg）。
+环境要求：Go 1.23+（CI 同时验证 Go 1.23 与 1.26，对应 OpenWrt 24.10 与 25.12 的工具链基线）；POSIX `sh` 或 PowerShell 7+（两套构建脚本行为等价，任选其一）；Python 3 用于回归测试、仓库质量检查、发布说明生成与 OpenWrt 软件包签名；完整的 OpenWrt 软件包构建校验需要 Linux x86_64 SDK 环境，且 PATH 上的 Python 3 需可 `import setuptools`（部分目标 SDK 的 u-boot 主机工具 prereq 所需），软件包签名另需 SDK 主机工具 apk-tools 3.x（APK）和 usign（opkg）。
 
 ```sh
 python -m pip install -r requirements-dev.txt   # YAML、拼写等质量检查的开发依赖（仅开发/CI）

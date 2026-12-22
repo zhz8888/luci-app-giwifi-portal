@@ -14,7 +14,7 @@
 #   - 下载目录通过 mktemp -d 创建为当前 root 私有目录，只安装明确列出的三个文件。
 #
 # 可选覆盖项：
-#   GIWIFI_REF=v1.0.0   指定 GitHub Release 标签（默认 v<GIWIFI_VERSION>）
+#   GIWIFI_REF=v1.0.0-rc1 指定 GitHub Release 标签（默认由包版本映射：_rcN 转为 -rcN）
 #   GIWIFI_BASE=...     显式指定可信的 HTTPS 附件根地址（不再自动回退第三方）
 #   GIWIFI_ARCH=...     强制指定 OpenWrt ARCH_PACKAGES 值（跳过自动识别）
 #   GIWIFI_I18N_VERSION=... 覆盖翻译包版本（默认从 SHA256SUMS 读取实际版本）
@@ -27,9 +27,12 @@ fail() {
 }
 
 REPO="${GIWIFI_REPO:-zhz8888/luci-app-giwifi-portal}"
-VERSION="${GIWIFI_VERSION:-1.0.0}"
+VERSION="${GIWIFI_VERSION:-1.0.0_rc1}"
 RELEASE="${GIWIFI_RELEASE:-1}"
-REF="${GIWIFI_REF:-v$VERSION}"
+# OpenWrt apk 的包版本只接受下划线候选标识（如 1.0.0_rc1-r1），GitHub 标签保持常见的连字符写法
+# （如 v1.0.0-rc1）。安装器仅对标签做此映射；发行附件名仍严格使用清单中的包版本。
+TAG_VERSION=$(printf '%s' "$VERSION" | sed 's/_rc\([0-9][0-9]*\)$/-rc\1/')
+REF="${GIWIFI_REF:-v$TAG_VERSION}"
 I18N_VERSION="${GIWIFI_I18N_VERSION:-}"
 I18N_PKG="luci-i18n-giwifi-portal-zh-cn"
 I18N_PREFIX="luci-i18n-giwifi-portal-zh-cn-"
@@ -165,20 +168,47 @@ installed_version() {
     fi
 }
 
-# version_gt 比较本项目发布的数字点分版本（可带 -r<数字> 发布号），left>right 返回 0。
-# 例：1.1.0-r1 > 1.0.0-r9；1.0.0-r2 > 1.0.0-r1；0.261221.* > 0.261220.*。
+# version_gt 比较本项目使用的 OpenWrt 包版本（可带 _rc1 等预发布后缀与 -r<数字> 发布号），
+# left>right 返回 0。主版本数字相同时，正式版高于同版本候选版；同为候选版时按标识符规则
+# 比较；最后比较发布号。例：1.0.0 > 1.0.0_rc2 > 1.0.0_rc1 > 1.0.0_beta1，与 apk version 语义一致。
 version_gt() {
     awk -v a="$1" -v b="$2" '
         BEGIN {
             a_rev = 0; b_rev = 0
             if (match(a, /-r[0-9]+$/)) { a_rev = substr(a, RSTART + 2, RLENGTH - 2) + 0; a = substr(a, 1, RSTART - 1) }
             if (match(b, /-r[0-9]+$/)) { b_rev = substr(b, RSTART + 2, RLENGTH - 2) + 0; b = substr(b, 1, RSTART - 1) }
+            a_pre = ""; b_pre = ""
+            # OpenWrt apk 用下划线引入候选标识；同时识别连字符兼容外部或旧式版本字符串。
+            a_pos = index(a, "_"); b_pos = index(b, "_")
+            a_dash = index(a, "-"); b_dash = index(b, "-")
+            if (a_dash > 0 && (a_pos == 0 || a_dash < a_pos)) a_pos = a_dash
+            if (b_dash > 0 && (b_pos == 0 || b_dash < b_pos)) b_pos = b_dash
+            if (a_pos > 0) { a_pre = substr(a, a_pos + 1); a = substr(a, 1, a_pos - 1) }
+            if (b_pos > 0) { b_pre = substr(b, b_pos + 1); b = substr(b, 1, b_pos - 1) }
             na = split(a, A, "."); nb = split(b, B, ".")
             n = (na > nb ? na : nb)
             for (i = 1; i <= n; i++) {
-                av = A[i] + 0; bv = B[i] + 0
+                av = (i <= na ? A[i] + 0 : 0); bv = (i <= nb ? B[i] + 0 : 0)
                 if (av > bv) exit 0
                 if (av < bv) exit 1
+            }
+            # 主版本相同：没有预发布后缀的正式版高于同版本候选版。
+            if (a_pre == "" && b_pre != "") exit 0
+            if (a_pre != "" && b_pre == "") exit 1
+            if (a_pre != "" || b_pre != "") {
+                na = split(a_pre, A, "."); nb = split(b_pre, B, ".")
+                n = (na > nb ? na : nb)
+                for (i = 1; i <= n; i++) {
+                    if (i > na) exit 1
+                    if (i > nb) exit 0
+                    x = A[i]; y = B[i]
+                    if (x == y) continue
+                    nx = (x ~ /^[0-9]+$/); ny = (y ~ /^[0-9]+$/)
+                    if (nx && ny) exit (x + 0 > y + 0 ? 0 : 1)
+                    # 纯数字标识符优先级低于含字母的标识符。
+                    if (nx != ny) exit (nx ? 1 : 0)
+                    exit (x > y ? 0 : 1)
+                }
             }
             exit (a_rev > b_rev ? 0 : 1)
         }' </dev/null
