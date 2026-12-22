@@ -511,6 +511,12 @@ class LuCIPackageTest(unittest.TestCase):
         login_fn = login_fn[:login_fn.index("handleAccountToggle = function")]
         self.assertIn("res.code === -1", login_fn)
         self.assertIn("execFailureText(res, _('Failed to execute command", login_fn)
+        # 单账号登录必须发送带字段类型的标识，不能把接口/用户名的裸值按错误优先级匹配。
+        self.assertIn("'@interface:' + iface", login_fn)
+        self.assertIn("'@username:' + username", login_fn)
+        self.assertIn("'@section:' + section_id", login_fn)
+        self.assertIn("[ 'login', loginTarget ]", login_fn)
+        self.assertNotIn("[ 'login', target ]", login_fn)
 
     def test_no_custom_css_or_theme_overrides(self):
         """验证视图不引入自定义 CSS、主题选择器或内联样式。"""

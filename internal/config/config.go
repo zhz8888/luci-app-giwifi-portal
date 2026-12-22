@@ -525,48 +525,70 @@ func CheckConfig(path string) []Conflict {
 	return conflicts
 }
 
-// AccountsMatching 按段名 → 绑定接口 → 用户名的优先级精确匹配账号，
-// 同优先级命中多个时全部返回；均未命中返回空切片。
-func AccountsMatching(accounts []Account, target string) []Account {
-	matches := func(pred func(a Account) bool) []Account {
-		matched := make([]Account, 0)
-		for _, a := range accounts {
-			if pred(a) {
-				matched = append(matched, a)
-			}
+const (
+	selectorInterface = "@interface:"
+	selectorUsername  = "@username:"
+	selectorSection   = "@section:"
+)
+
+// matchAccountsBy 返回满足字段精确匹配的全部账号。
+func matchAccountsBy(accounts []Account, pred func(Account) bool) []Account {
+	matched := make([]Account, 0)
+	for _, a := range accounts {
+		if pred(a) {
+			matched = append(matched, a)
 		}
-		return matched
 	}
-	if m := matches(func(a Account) bool { return a.Name == target }); len(m) > 0 {
+	return matched
+}
+
+// AccountsMatching 精确匹配账号：
+//   - 显式类型选择器 @interface:<接口>、@username:<用户名>、@section:<段名>
+//     只按对应字段匹配，避免不同字段同名时误操作其他账号；
+//   - 旧式裸标识保留段名 → 接口 → 用户名的优先级，命中多个时全部返回。
+//
+// 均未命中返回空切片。
+func AccountsMatching(accounts []Account, target string) []Account {
+	if value, ok := strings.CutPrefix(target, selectorInterface); ok {
+		return matchAccountsBy(accounts, func(a Account) bool { return a.Interface == value })
+	}
+	if value, ok := strings.CutPrefix(target, selectorUsername); ok {
+		return matchAccountsBy(accounts, func(a Account) bool { return a.Username == value })
+	}
+	if value, ok := strings.CutPrefix(target, selectorSection); ok {
+		return matchAccountsBy(accounts, func(a Account) bool { return a.Name == value })
+	}
+	if m := matchAccountsBy(accounts, func(a Account) bool { return a.Name == target }); len(m) > 0 {
 		return m
 	}
-	if m := matches(func(a Account) bool { return a.Interface == target }); len(m) > 0 {
+	if m := matchAccountsBy(accounts, func(a Account) bool { return a.Interface == target }); len(m) > 0 {
 		return m
 	}
-	if m := matches(func(a Account) bool { return a.Username == target }); len(m) > 0 {
+	if m := matchAccountsBy(accounts, func(a Account) bool { return a.Username == target }); len(m) > 0 {
 		return m
 	}
 	return []Account{}
 }
 
-// ResolveAccounts 先按段名/接口/用户名匹配；都未命中时调用 lookup(target)
-// 反查匿名段用户名，再按 username 匹配全部同账号。lookup 可为 nil。
+// ResolveAccounts 先使用 AccountsMatching 的显式选择器或旧式优先级；
+// @section:<匿名段ID> 或旧式裸标识未命中时，调用 lookup(target) 反查匿名段
+// 用户名，再按 username 匹配全部同账号。lookup 可为 nil。
 func ResolveAccounts(accounts []Account, target string, lookup func(sectionID string) (string, bool)) []Account {
 	if matched := AccountsMatching(accounts, target); len(matched) > 0 {
 		return matched
 	}
+	// 显式 @interface:/@username: 未命中不得再按其他字段回退；@section:
+	// 允许查匿名段内部 ID，其余显式前缀直接视为无匹配。
+	if strings.HasPrefix(target, "@") && !strings.HasPrefix(target, selectorSection) {
+		return []Account{}
+	}
 	if lookup == nil {
 		return []Account{}
 	}
+	target = strings.TrimPrefix(target, selectorSection)
 	resolved, ok := lookup(target)
 	if !ok || resolved == "" {
 		return []Account{}
 	}
-	matched := make([]Account, 0)
-	for _, a := range accounts {
-		if a.Username == resolved {
-			matched = append(matched, a)
-		}
-	}
-	return matched
+	return matchAccountsBy(accounts, func(a Account) bool { return a.Username == resolved })
 }
