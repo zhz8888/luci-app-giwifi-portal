@@ -35,6 +35,10 @@ I18N_PKG="luci-i18n-giwifi-portal-zh-cn"
 I18N_PREFIX="luci-i18n-giwifi-portal-zh-cn-"
 APK_PUBLIC_KEY_ASSET="giwifi-apk-public-key.pem"
 OPKG_PUBLIC_KEY_ASSET="giwifi-opkg-key-build.pub"
+# 固定信任锚：与仓库 keys/ 中项目公钥文件的 SHA-256 一致。签名密钥轮换时
+# 必须同步更新这两项；绝不信任只由同一可替换下载源提供的公钥。
+APK_PUBLIC_KEY_SHA256='39a9057559efcf1311ebef3259f70b7ccc4858b3cc769128966f4046067a5b57'
+OPKG_PUBLIC_KEY_SHA256='702ceeec6f10dbedd121b259782ef5075db8d2ae96d44b7e6eb8fcbeb79d3f94'
 APK_KEYS_DIR="${GIWIFI_APK_KEYS_DIR:-/etc/apk/keys}"
 # GitHub Release 的每个附件使用 /releases/download/<tag>/<asset>；GitHub 会重定向到对象存储。
 DEFAULT_BASE="https://github.com/$REPO/releases/download/$REF"
@@ -80,7 +84,7 @@ TABLE
 arch_normalize() {
     case "$1" in
         x86_64|amd64|x86-64|x64) echo x86_64 ;;
-        aarch64_generic|aarch64|arm64|armv8*) echo aarch64_generic ;;
+        aarch64_generic|aarch64|arm64) echo aarch64_generic ;;
         arm_cortex-a7_neon-vfpv4|armv7l|armv7|armv8l) echo arm_cortex-a7_neon-vfpv4 ;;
         mipsel_24kc|mipsel|mipsle|mips32el) echo mipsel_24kc ;;
         mips64el_mips64r2|mips64el|mips64le) echo mips64el_mips64r2 ;;
@@ -132,14 +136,32 @@ validate_token() {
     esac
 }
 
-# installed_version 读取已安装包的版本；未安装或查询失败返回空串。
-# apk-tools 3 的 --manifest 输出稳定为“包名 版本”；opkg status 使用 Version 字段。
+# installed_version 读取已安装包的版本；查询成功但未安装时返回空串，
+# 包管理器查询本身失败时返回非零，由调用方 fail closed。
+# apk-tools 3 的 --manifest 输出稳定为“包名 版本”；opkg status 使用状态段落。
 installed_version() {
     pkg="$1"
     if [ "$PKG_MGR" = "apk" ]; then
-        apk list --installed --manifest "$pkg" 2>/dev/null | awk -v p="$pkg" '$1 == p { print $2; exit }'
+        # 查询全量已安装清单：包未安装时命令仍成功，仅 awk 无精确匹配。
+        if ! query_output=$(apk list --installed --manifest 2>/dev/null); then
+            return 1
+        fi
+        printf '%s\n' "$query_output" | awk -v p="$pkg" '$1 == p { print $2; exit }'
     else
-        opkg status "$pkg" 2>/dev/null | awk '$1 == "Version:" { print $2; exit }'
+        if ! query_output=$(opkg status 2>/dev/null); then
+            return 1
+        fi
+        printf '%s\n' "$query_output" | awk -v p="$pkg" '
+            BEGIN { RS=""; FS="\n" }
+            {
+                name = ""; version = ""; installed = 0
+                for (i = 1; i <= NF; i++) {
+                    if (index($i, "Package: ") == 1) name = substr($i, 10)
+                    else if (index($i, "Version: ") == 1) version = substr($i, 10)
+                    else if (index($i, "Status: ") == 1 && index($i, " installed") > 0) installed = 1
+                }
+                if (name == p && installed) { print version; exit }
+            }'
     fi
 }
 
@@ -165,7 +187,11 @@ version_gt() {
 # check_downgrade 将已安装版本高于目标的包记录到 DOWNGRADES；显式允许时仅警告。
 check_downgrade() {
     pkg="$1"; want="$2"
-    have=$(installed_version "$pkg" | tr -d '\r\n')
+    if have=$(installed_version "$pkg"); then
+        have=$(printf '%s' "$have" | tr -d '\r\n')
+    else
+        fail "无法查询 $pkg 的已安装版本，不能确认是否降级，已拒绝安装。"
+    fi
     [ -n "$have" ] || return 0
     if version_gt "$have" "$want"; then
         if [ "${GIWIFI_ALLOW_DOWNGRADE:-0}" = "1" ]; then
@@ -270,6 +296,16 @@ verify_package() {
     verify_file "$TMP/$pkg" "$pkg"
 }
 
+# verify_pinned_public_key 将下载公钥与脚本内固定 SHA-256 比较，防止同时替换
+# 清单、公钥和签名来伪造整个信任链。
+verify_pinned_public_key() {
+    pkey_file="$1"; pkey_name="$2"; pkey_expected="$3"
+    [ -f "$pkey_file" ] && [ ! -L "$pkey_file" ] || fail "下载的公钥不是普通文件: $pkey_name"
+    pkey_got=$(sha256sum "$pkey_file" | awk '{ print tolower($1) }')
+    [ "$pkey_got" = "$pkey_expected" ] || fail "项目公钥固定指纹不匹配: $pkey_name（期望 $pkey_expected，实际 $pkey_got），拒绝信任该来源。"
+    echo "  [OK] 项目公钥固定指纹: $pkey_name"
+}
+
 # 下载并校验某个发布附件；附件也必须列入 SHA256SUMS。
 fetch_asset() {
     rel="$1"; local_name="$2"
@@ -318,6 +354,7 @@ done
 if [ "$PKG_MGR" = "apk" ]; then
     echo "== 验证 APK 原生签名（项目公钥） =="
     fetch_asset "$APK_PUBLIC_KEY_ASSET" "apk-public-key.pem"
+    verify_pinned_public_key "$TMP/apk-public-key.pem" "$APK_PUBLIC_KEY_ASSET" "$APK_PUBLIC_KEY_SHA256"
     APK_TRUST_DIR="$TMP/apk-trust"
     mkdir -p "$APK_TRUST_DIR"
     cp "$TMP/apk-public-key.pem" "$APK_TRUST_DIR/public-key.pem"
@@ -331,6 +368,7 @@ else
     fetch_asset "Packages" "Packages"
     fetch_asset "Packages.sig" "Packages.sig"
     fetch_asset "$OPKG_PUBLIC_KEY_ASSET" "opkg-key-build.pub"
+    verify_pinned_public_key "$TMP/opkg-key-build.pub" "$OPKG_PUBLIC_KEY_ASSET" "$OPKG_PUBLIC_KEY_SHA256"
     usign -V -m "$TMP/Packages" -p "$TMP/opkg-key-build.pub" -x "$TMP/Packages.sig" >/dev/null 2>&1 || fail "opkg Packages.sig 原生签名验证失败。"
     echo "  [OK] opkg Packages.sig 签名与项目公钥匹配"
     for pkg in $PACKAGES; do

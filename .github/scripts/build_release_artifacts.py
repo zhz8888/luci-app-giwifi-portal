@@ -280,11 +280,14 @@ def build_release(args):
         for arch in args.arches:
             if arch not in builder.KNOWN_ARCH_SDKS[sdk_version]:
                 raise ReleaseFailure("SDK %s 缺少架构 %s 的官方校验信息" % (sdk_version, arch))
-    for description, path in (("APK 私钥", Path(args.apk_key).expanduser()), ("opkg 私钥", Path(args.opkg_key).expanduser()),
-                              ("APK 公钥", Path(args.apk_public_key)), ("opkg 公钥", Path(args.opkg_public_key))):
+    for description, path in (("APK 公钥", Path(args.apk_public_key)), ("opkg 公钥", Path(args.opkg_public_key))):
         if not path.is_file():
             raise ReleaseFailure("缺少%s: %s" % (description, path))
     if not args.verify_only:
+        # 私钥只在真正签名/重签时需要；--verify-only 必须能在只有公钥的机器上独立验收。
+        for description, path in (("APK 私钥", Path(args.apk_key).expanduser()), ("opkg 私钥", Path(args.opkg_key).expanduser())):
+            if not path.is_file():
+                raise ReleaseFailure("缺少%s: %s" % (description, path))
         for sdk_version in args.versions:
             for arch in args.arches:
                 output_dir = args.build_dir / sdk_version / arch

@@ -92,6 +92,15 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("restore_original_defaults", script)
         self.assertIn("restore_hash_policy", script)
         self.assertNotIn("ip route del default 2>/dev/null", script)
+        # 状态与锁不能使用可预测的共享 /tmp 目录；目录创建与使用前必须校验属主/权限。
+        self.assertNotIn("/tmp/giwifi-policy", script)
+        self.assertIn("STATE_ROOT=/run/giwifi-policy", script)
+        self.assertIn("ensure_private_dir", script)
+        self.assertIn("umask 077; mkdir -m 700", script)
+        # DHCP 续租后的新原始路由要刷新快照；恢复旧网关前必须校验仍在接口 on-link 子网。
+        self.assertIn("capture_original_defaults", script)
+        self.assertIn("gateway_on_link", script)
+        self.assertIn("not on-link", script)
         # 恢复只允许 0..3 的合法 sysctl 原值；陈旧快照只能用 add 补缺，不能 replace 覆盖现行默认路由。
         self.assertIn("0|1|2|3)", script)
         self.assertIn("ip -4 route add $line", script)

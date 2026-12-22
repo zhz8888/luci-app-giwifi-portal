@@ -10,16 +10,40 @@
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-STATE_DIR=/tmp/giwifi-policy
+# 状态与锁只能位于 root 私有目录；/run 在 OpenWrt 指向 /tmp，不能仅靠换路径，
+# 必须原子创建并校验属主/权限，拒绝预置的符号链接或他人目录。
+STATE_ROOT=/run/giwifi-policy
+STATE_DIR=$STATE_ROOT/state
 STATE_FILE=$STATE_DIR/state
 DESIRED_FILE=$STATE_DIR/desired
 ORIGINAL_DEFAULTS_FILE=$STATE_DIR/original-defaults
 HASH_POLICY_ORIG_FILE=$STATE_DIR/fib_multipath_hash_policy.orig
 LOG_TAG=giwifi-policy
-POLICY_LOCK=/var/run/giwifi-policy.lock
+POLICY_LOCK=$STATE_ROOT/lock
 ROUTE_PROTO=199
 ROUTE_METRIC=0
 
+ensure_private_dir() {
+    local dir="$1" owner mode
+    [ ! -L "$dir" ] || return 1
+    if [ ! -d "$dir" ]; then
+        [ ! -L "$dir" ] && [ ! -e "$dir" ] || return 1
+        if ! (umask 077; mkdir -m 700 "$dir" 2>/dev/null); then
+            # 并发首次启动可能由另一个 root 进程刚创建成功；继续统一验证。
+            [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+        fi
+    fi
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+    owner=$(stat -c '%u' "$dir" 2>/dev/null) || return 1
+    mode=$(stat -c '%a' "$dir" 2>/dev/null) || return 1
+    [ "$owner" = "$(id -u)" ] || return 1
+    case "$mode" in
+        700|0700) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ensure_private_dir "$STATE_ROOT" || exit 1
 # 串行化执行 apply/cleanup：两个账号线程可能同时改变就绪状态（例如 ARP 恢复后），
 # 并发生成重写否则可能让 ECMP 默认路由只剩一个 nexthop（100M，无法聚合带宽）。
 exec 9>"$POLICY_LOCK"
@@ -60,16 +84,23 @@ enable_hash_policy() {
 
 restore_original_defaults() {
     [ -f "$ORIGINAL_DEFAULTS_FILE" ] || return 0
-    local line dev state
+    local line dev state via
     while IFS= read -r line || [ -n "$line" ]; do
         [ -n "$line" ] || continue
         dev=$(printf '%s\n' "$line" | awk '{ for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i+1); exit } }')
+        via=$(printf '%s\n' "$line" | awk '{ for (i = 1; i <= NF; i++) if ($i == "via") { print $(i+1); exit } }')
         [ -n "$dev" ] && [ -e "/sys/class/net/$dev" ] || continue
         state=$(cat "/sys/class/net/$dev/operstate" 2>/dev/null || true)
         case "$state" in
             down|lowerlayerdown|notpresent|dormant) continue ;;
         esac
         ip -4 -o addr show dev "$dev" scope global 2>/dev/null | grep -q . || continue
+        # 旧快照可能早于最近一次 DHCP 续租/重拨；网关不在当前接口任何全局
+        # IPv4 子网内时绝不回放，让 netifd 安装它当前掌握的网关。
+        if [ -n "$via" ] && ! gateway_on_link "$dev" "$via"; then
+            log "skip restoring stale default route for $dev: gateway $via is not on-link"
+            continue
+        fi
         # 当前 netifd/其它组件已为同一设备安装默认路由时以现行路由为准，不回放旧网关。
         if ip -4 route show default table main 2>/dev/null | awk -v d="$dev" '{ for (i = 1; i <= NF; i++) if ($i == "dev" && $(i+1) == d) found=1 } END { exit !found }'; then
             continue
@@ -80,27 +111,105 @@ restore_original_defaults() {
     rm -f "$ORIGINAL_DEFAULTS_FILE"
 }
 
-save_original_defaults() {
-    [ -f "$ORIGINAL_DEFAULTS_FILE" ] && return 0
-    # 若已存在本插件的标记路由却没有快照，说明来自旧的覆盖式版本，不能把自身当原始路由保存。
-    owns_ecmp_route && return 1
-    local raw="$ORIGINAL_DEFAULTS_FILE.raw" tmp="$ORIGINAL_DEFAULTS_FILE.tmp"
+# ipv4_on_link 判断 IPv4 地址是否属于指定 CIDR；非法输入返回非零。
+ipv4_on_link() {
+    local addr="$1" cidr="$2"
+    awk -v addr="$addr" -v cidr="$cidr" '
+        function ipv4num(s, p, i, v, n) {
+            n = split(s, p, ".")
+            if (n != 4) return -1
+            v = 0
+            for (i = 1; i <= 4; i++) {
+                if (p[i] !~ /^[0-9]+$/ || p[i] + 0 > 255) return -1
+                v = v * 256 + p[i]
+            }
+            return v
+        }
+        BEGIN {
+            if (split(cidr, c, "/") != 2 || c[2] !~ /^[0-9]+$/) exit 1
+            prefix = c[2] + 0
+            if (prefix < 0 || prefix > 32) exit 1
+            a = ipv4num(addr)
+            n = ipv4num(c[1])
+            if (a < 0 || n < 0) exit 1
+            block = 2 ^ (32 - prefix)
+            exit (int(a / block) == int(n / block) ? 0 : 1)
+        }'
+}
+
+# gateway_on_link 判断接口任一全局 IPv4 前缀是否包含网关。
+gateway_on_link() {
+    local dev="$1" gw="$2" cidr
+    for cidr in $(ip -4 -o addr show dev "$dev" scope global 2>/dev/null | awk '{ print $4 }'); do
+        if ipv4_on_link "$gw" "$cidr"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# capture_original_defaults 读取当前默认路由，排除本插件自己的多路径项以及
+# 不会被 metric 0 覆盖的非零 metric 项，把真正需要备份的原路由写到指定文件。
+capture_original_defaults() {
+    local out="$1" raw="$ORIGINAL_DEFAULTS_FILE.raw"
     if ! ip -4 route show default table main > "$raw" 2>/dev/null; then
         rm -f "$raw"
         return 1
     fi
-    # 本插件用 metric 0 的 proto 199 多路径路由替换主表默认路由，只会挤掉同 metric
-    # 的原始项；metric 非 0 的原路由仍留在内核中，不应写入快照、日后被旧值回放。
-    awk '{
-        metric = ""
-        for (i = 1; i <= NF; i++) if ($i == "metric") metric = $(i+1)
-        if (metric == "" || metric == "0") print
-    }' "$raw" > "$tmp" || {
-        rm -f "$raw" "$tmp"
+    if ! awk '
+        /^[[:space:]]+nexthop / { next }
+        $1 == "default" && $0 ~ / proto 199( |$)/ { next }
+        {
+            metric = ""
+            for (i = 1; i <= NF; i++) if ($i == "metric") metric = $(i+1)
+            if (metric == "" || metric == "0") print
+        }' "$raw" > "$out"; then
+        rm -f "$raw" "$out"
         return 1
-    }
+    fi
     rm -f "$raw"
-    mv "$tmp" "$ORIGINAL_DEFAULTS_FILE"
+}
+
+save_original_defaults() {
+    # 若已存在本插件的标记路由却没有快照，说明来自旧的覆盖式版本，不能把自身当原始路由保存。
+    if [ ! -f "$ORIGINAL_DEFAULTS_FILE" ] && owns_ecmp_route; then
+        return 1
+    fi
+    local fresh="$ORIGINAL_DEFAULTS_FILE.next" merged="$ORIGINAL_DEFAULTS_FILE.tmp"
+    if ! capture_original_defaults "$fresh"; then
+        return 1
+    fi
+    if [ ! -f "$ORIGINAL_DEFAULTS_FILE" ]; then
+        mv "$fresh" "$ORIGINAL_DEFAULTS_FILE" || { rm -f "$fresh"; return 1; }
+        return 0
+    fi
+    if [ ! -s "$fresh" ]; then
+        rm -f "$fresh"
+        return 0
+    fi
+    # 同一设备出现新的非插件原始路由（典型为 DHCP 续租/重拨后的新网关）时，
+    # 替换旧快照中该设备的条目；未出现新路由的设备保留既有备份。
+    if ! awk '
+        FNR == NR {
+            d = ""
+            for (i = 1; i <= NF; i++) if ($i == "dev") { d = $(i+1); break }
+            if (d != "") { seen[d] = 1; lines[d] = lines[d] $0 "\n" }
+            next
+        }
+        {
+            d = ""
+            for (i = 1; i <= NF; i++) if ($i == "dev") { d = $(i+1); break }
+            if (d != "" && (d in seen)) next
+            if ($0 != "") print
+        }
+        END { for (d in seen) printf "%s", lines[d] }
+    ' "$fresh" "$ORIGINAL_DEFAULTS_FILE" > "$merged"; then
+        rm -f "$fresh" "$merged"
+        return 1
+    fi
+    rm -f "$fresh"
+    mv "$merged" "$ORIGINAL_DEFAULTS_FILE" || { rm -f "$merged"; return 1; }
+    return 0
 }
 
 cleanup_ecmp() {
@@ -211,7 +320,10 @@ _collect_account() {
 apply_all() {
     local main_enabled ecmp_enabled count dev table src gw weight
 
-    mkdir -p "$STATE_DIR" || exit 1
+    ensure_private_dir "$STATE_DIR" || {
+        log 'refusing insecure or non-private state directory'
+        exit 1
+    }
 
     # 删除 2.1.11 之前旧代的 UA3F 标记旁路。认证套接字使用
     # SO_BINDTODEVICE + 源地址绑定；LAN/UA3F 流量走普通 ECMP 默认路由，

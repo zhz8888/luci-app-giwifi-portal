@@ -140,9 +140,8 @@ printf 'apk %s\\n' "$*" >> "$FAKE_LOG"
 cmd="$1"; shift
 case "$cmd" in
     list)
-        while [ "$#" -gt 1 ]; do shift; done
-        pkg="$1"
-        awk -v p="$pkg" '$1 == p { print $1, $2; exit }' "$FAKE_DB"
+        [ "${FAKE_APK_QUERY_FAIL:-0}" = "1" ] && exit 1
+        awk '{ print $1, $2 }' "$FAKE_DB"
         ;;
     verify) [ "${FAKE_APK_VERIFY_FAIL:-0}" = "1" ] && exit 1; exit 0 ;;
     add) exit 0 ;;
@@ -154,7 +153,8 @@ printf 'opkg %s\\n' "$*" >> "$FAKE_LOG"
 cmd="$1"; shift
 case "$cmd" in
     status)
-        awk -v p="$1" '$1 == p { printf "Package: %s\\nVersion: %s\\nStatus: install user installed\\n", $1, $2; exit }' "$FAKE_DB"
+        [ "${FAKE_OPKG_QUERY_FAIL:-0}" = "1" ] && exit 1
+        awk '{ printf "Package: %s\\nVersion: %s\\nStatus: install user installed\\n\\n", $1, $2 }' "$FAKE_DB"
         ;;
     install) exit 0 ;;
 esac
@@ -180,8 +180,9 @@ exit 0
             package_payloads.append((name, payload))
             sums.append("%s  %s" % (hashlib.sha256(payload).hexdigest(), name))
         extras = {
-            "giwifi-apk-public-key.pem": b"-----BEGIN PUBLIC KEY-----\nFAKE-APK-KEY\n-----END PUBLIC KEY-----\n",
-            "giwifi-opkg-key-build.pub": b"FAKE-USIGN-PUBLIC-KEY\n",
+            # 安装器固定项目公钥指纹；桩产物使用仓库真实公钥字节（伪造签名工具不做密码验证）。
+            "giwifi-apk-public-key.pem": (ROOT / "keys" / "apk" / "public-key.pem").read_bytes(),
+            "giwifi-opkg-key-build.pub": (ROOT / "keys" / "opkg" / "key-build.pub").read_bytes(),
         }
         if ext == "ipk":
             stanzas = []
@@ -334,7 +335,7 @@ exit 0
             self.assertNotEqual(rc, 0)
             self.assertIn("拒绝降级", output)
             self.assertIn("giwifi-portal 已安装 1.0.0-r2，目标 1.0.0-r1", output)
-            self.assertIn("opkg status giwifi-portal", log.read_text(encoding="utf-8"))
+            self.assertIn("opkg status", log.read_text(encoding="utf-8"))
             self.assertNotIn("opkg install", log.read_text(encoding="utf-8"))
             env["GIWIFI_ALLOW_DOWNGRADE"] = "1"
             rc, output = self._run(env)
@@ -368,6 +369,69 @@ exit 0
             self.assertTrue(any(line.startswith("apk verify --keys-dir ") for line in calls))
             self.assertFalse(any(line.startswith("apk add ") for line in calls))
             self.assertFalse((root / "apk-keys" / "giwifi-portal.pem").exists())
+
+    def test_armv8l_normalizes_to_32bit_openwrt_arch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _ = self._prepare(Path(tmp), "apk", {})
+            env["GIWIFI_ARCH"] = "armv8l"
+            rc, output = self._run(env)
+            # 夹具仅包含 x86_64 后端包，因此会在下载阶段失败；关键是请求的目标架构。
+            self.assertNotEqual(rc, 0, output)
+            urls = Path(env["FAKE_URLS"]).read_text(encoding="utf-8").splitlines()
+            backend = [u for u in urls if u.endswith(".apk") and "/giwifi-portal-1.0.0-r1-" in u]
+            self.assertEqual(len(backend), 1, urls)
+            self.assertTrue(backend[0].endswith("-arm_cortex-a7_neon-vfpv4.apk"), backend[0])
+            self.assertNotIn("aarch64_generic", output)
+
+    def test_installed_version_query_failure_fails_closed(self):
+        for manager, fail_env in (("apk", "FAKE_APK_QUERY_FAIL"), ("opkg", "FAKE_OPKG_QUERY_FAIL")):
+            with self.subTest(manager=manager), tempfile.TemporaryDirectory() as tmp:
+                env, log, _ = self._prepare(Path(tmp), manager, {})
+                env[fail_env] = "1"
+                rc, output = self._run(env)
+                self.assertNotEqual(rc, 0, output)
+                self.assertIn("无法查询", output)
+                self.assertIn("已拒绝安装", output)
+                calls = log.read_text(encoding="utf-8") if log.exists() else ""
+                self.assertNotIn("apk add ", calls)
+                self.assertNotIn("opkg install ", calls)
+
+    def test_public_key_must_match_pinned_fingerprint(self):
+        # 同时替换公钥和 SHA256SUMS 时清单仍自洽，但固定指纹必须拦截。
+        for manager, asset in (("apk", "giwifi-apk-public-key.pem"), ("opkg", "giwifi-opkg-key-build.pub")):
+            with self.subTest(manager=manager), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                env, log, _ = self._prepare(root, manager, {})
+                key_path = root / "source" / asset
+                tampered = key_path.read_bytes() + b"attacker-key"
+                key_path.write_bytes(tampered)
+                manifest = root / "source" / "SHA256SUMS"
+                lines = []
+                for line in manifest.read_text(encoding="utf-8").splitlines():
+                    if line.endswith("  " + asset):
+                        line = hashlib.sha256(tampered).hexdigest() + "  " + asset
+                    lines.append(line)
+                manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                rc, output = self._run(env)
+                self.assertNotEqual(rc, 0, output)
+                self.assertIn("项目公钥固定指纹不匹配", output)
+                calls = log.read_text(encoding="utf-8") if log.exists() else ""
+                self.assertNotIn("apk verify", calls)
+                self.assertNotIn("apk add ", calls)
+                self.assertNotIn("usign -V", calls)
+                self.assertNotIn("opkg install ", calls)
+                self.assertFalse((root / "apk-keys" / "giwifi-portal.pem").exists())
+
+    def test_installer_exposes_repo_key_pin_hashes(self):
+        text = INSTALL_SCRIPT.read_text(encoding="utf-8")
+        assignments = {}
+        for line in text.splitlines():
+            if line.startswith(("APK_PUBLIC_KEY_SHA256=", "OPKG_PUBLIC_KEY_SHA256=")):
+                key, value = line.split("=", 1)
+                assignments[key] = value.strip("'\"")
+        for variable, relative in (("APK_PUBLIC_KEY_SHA256", "keys/apk/public-key.pem"),
+                                   ("OPKG_PUBLIC_KEY_SHA256", "keys/opkg/key-build.pub")):
+            self.assertEqual(assignments.get(variable), hashlib.sha256((ROOT / relative).read_bytes()).hexdigest(), variable)
 
     def test_missing_key_manifest_entry_rejected_before_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -503,6 +567,34 @@ class ReleaseAssetBuilderTest(unittest.TestCase):
             tool.release_package_name("backend", "giwifi-portal-1.0.0-r1.apk", "1.0.0", "1", "apk", "arm_cortex-a7_neon-vfpv4"),
             "giwifi-portal-1.0.0-r1-arm_cortex-a7_neon-vfpv4.apk",
         )
+
+
+    def test_verify_only_needs_public_keys_but_no_private_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = self.builder.parse_args([
+                "--verify-only",
+                "--output-dir", str(root / "artifacts"),
+                "--build-dir", str(root / "build"),
+                "--apk-key", str(root / "missing-apk-private-key.pem"),
+                "--opkg-key", str(root / "missing-opkg-private-key"),
+                "--apk-public-key", str(ROOT / "keys" / "apk" / "public-key.pem"),
+                "--opkg-public-key", str(ROOT / "keys" / "opkg" / "key-build.pub"),
+            ])
+            self.assertFalse(Path(args.apk_key).exists())
+            self.assertFalse(Path(args.opkg_key).exists())
+            verified = {}
+            original = self.builder.verify_release
+            def fake_verify(current_args, directory):
+                verified["directory"] = Path(directory)
+                return {"apk": [], "opkg": {}}
+            self.builder.verify_release = fake_verify
+            try:
+                rc = self.builder.build_release(args)
+            finally:
+                self.builder.verify_release = original
+            self.assertEqual(rc, 0)
+            self.assertEqual(verified.get("directory"), args.output_dir)
 
 
 if __name__ == "__main__":
