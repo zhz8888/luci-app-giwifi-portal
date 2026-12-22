@@ -17,6 +17,12 @@ import (
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/transport"
 )
 
+// loginFailureNetwork 标记可恢复的网络类登录失败，供重登流程识别并触发接口恢复。
+const loginFailureNetwork = "network error"
+
+// reloginFailureIfaceUnavailable 标记绑定接口尚未就绪，供重登流程决定是否等待接口恢复。
+const reloginFailureIfaceUnavailable = "interface unavailable"
+
 // protocolFailureError 标记 Portal 业务协议类失败（HTTP 状态码、非 JSON、
 // 表单/响应解析、本地加密参数等），与传输层网络故障区分开。
 // 强制重登只在真正的网络/发送失败时恢复 WAN，不能因 Portal 5xx、403 或页面改版而闪断健康接口。
@@ -162,7 +168,7 @@ func (a *App) fetchLoginPage(ctx context.Context, baseURL, ua, iface string) (st
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return "", "", protocolFailure(fmt.Errorf("获取登录页失败 HTTP %d", resp.StatusCode))
+			return "", "", protocolFailure(fmt.Errorf("failed to fetch login page: HTTP %d", resp.StatusCode))
 		}
 		sid := ""
 		cookie := resp.GetHeader("set-cookie")
@@ -171,7 +177,7 @@ func (a *App) fetchLoginPage(ctx context.Context, baseURL, ua, iface string) (st
 		}
 		return sid, validUTF8(resp.Body), nil
 	}
-	return "", "", protocolFailure(fmt.Errorf("获取登录页失败 HTTP 403（所选 UA 被 Portal 拒绝）"))
+	return "", "", protocolFailure(fmt.Errorf("failed to fetch login page: HTTP 403 (the selected User-Agent was rejected by Portal)"))
 }
 
 // ensureFresh 在会话过期时重新获取登录页并刷新 sign、userIp 与 PHPSESSID 缓存。
@@ -212,12 +218,12 @@ func (a *App) postAuthRaw(ctx context.Context, baseURL string, acct config.Accou
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, protocolFailure(fmt.Errorf("登录请求失败 HTTP %d", resp.StatusCode))
+		return nil, protocolFailure(fmt.Errorf("login request failed: HTTP %d", resp.StatusCode))
 	}
 	raw := []byte(validUTF8(resp.Body))
 	var probe any
 	if err := jsonUnmarshal(raw, &probe); err != nil {
-		return nil, protocolFailure(fmt.Errorf("登录返回非 JSON: %s", truncateRunes(string(raw), 200)))
+		return nil, protocolFailure(fmt.Errorf("login returned non-JSON: %s", truncateRunes(string(raw), 200)))
 	}
 	return raw, nil
 }
@@ -248,7 +254,7 @@ func failureFallback(r portal.AuthResponse) string {
 	if r.Info != "" {
 		return r.Info
 	}
-	return "登录失败 resultCode=" + rcText(r)
+	return "Login failed: resultCode=" + rcText(r)
 }
 
 // doLogin 执行一次完整登录（含 403 回退、自动换绑和换绑后重新认证）。
@@ -281,19 +287,19 @@ func (a *App) doLogin(ctx context.Context, baseURL string, acct config.Account, 
 	if resp.OK {
 		info := resp.Info
 		if info == "" {
-			info = "登录成功"
+			info = "Login succeeded"
 		}
 		return true, info, nil
 	}
 
-	a.printf("[giwifi-portal] authLogin 原始响应: %s\n", truncateRunes(string(raw), 500))
+	a.printf("[giwifi-portal] authLogin raw response: %s\n", truncateRunes(string(raw), 500))
 
 	if acct.AutoRebind && resp.NeedsRebind() {
 		bindmac := resp.BindMAC
 		if bindmac == "" {
-			return false, fmt.Sprintf("换绑失败: Portal 未返回 bindmac（原失败: %s）", failureFallback(resp)), nil
+			return false, fmt.Sprintf("Rebind failed: Portal did not return bindmac (original failure: %s)", failureFallback(resp)), nil
 		}
-		a.printf("[giwifi-portal] 检测到绑定/换绑提示（resultCode=%s reasoncode=%s bindmac=%s），调用 reBindMac 换绑\n", rcText(resp), reasonCodeText(resp), bindmac)
+		a.printf("[giwifi-portal] Bind/rebind hint detected (resultCode=%s reasoncode=%s bindmac=%s); calling reBindMac to rebind\n", rcText(resp), reasonCodeText(resp), bindmac)
 		rbRaw, err := a.postAuthRaw(ctx, baseURL, acct, loginURL, rebindURL, sid, inputs, textCred, pwdCred, localMAC, iv, bindmac)
 		if err != nil {
 			return false, "", err
@@ -303,7 +309,7 @@ func (a *App) doLogin(ctx context.Context, baseURL string, acct config.Account, 
 			return false, "", protocolFailure(err)
 		}
 		if rbOK {
-			a.printf("[giwifi-portal] reBindMac 成功，冷却 6 秒后重新认证\n")
+			a.printf("[giwifi-portal] reBindMac succeeded; waiting 6 seconds before re-authentication\n")
 			if err := a.Sleep(ctx, 6*time.Second); err != nil {
 				return false, "", err
 			}
@@ -318,20 +324,20 @@ func (a *App) doLogin(ctx context.Context, baseURL string, acct config.Account, 
 			if resp2.OK {
 				info2 := resp2.Info
 				if info2 == "" {
-					info2 = "登录成功"
+					info2 = "Login succeeded"
 				}
-				return true, info2 + "（已换绑并重新认证）", nil
+				return true, info2 + " (rebound and re-authenticated)", nil
 			}
 			info2 := resp2.Info
 			if info2 == "" {
 				info2 = "resultCode=" + rcText(resp2)
 			}
-			return false, fmt.Sprintf("换绑成功但重新认证失败: %s", info2), nil
+			return false, fmt.Sprintf("Rebind succeeded but re-authentication failed: %s", info2), nil
 		}
 		if rbInfo == "" {
-			rbInfo = fmt.Sprintf("reBindMac 失败 data=%s", portal.JSONNumberText(rbData))
+			rbInfo = fmt.Sprintf("reBindMac failed: data=%s", portal.JSONNumberText(rbData))
 		}
-		return false, fmt.Sprintf("reBindMac 换绑失败: %s（原始失败: %s）", rbInfo, failureFallback(resp)), nil
+		return false, fmt.Sprintf("reBindMac rebind failed: %s (original failure: %s)", rbInfo, failureFallback(resp)), nil
 	}
 	return false, resp.FailureMessage(), nil
 }
@@ -395,7 +401,7 @@ func (a *App) queryOnlineState(ctx context.Context, baseURL string, acct config.
 	raw := []byte(validUTF8(resp.Body))
 	online, onlineTime, err := portal.ParseQueryAuthState(raw)
 	if err != nil {
-		return false, nil, fmt.Errorf("queryAuthState 返回非 JSON")
+		return false, nil, fmt.Errorf("queryAuthState response is not JSON")
 	}
 	return online, onlineTime, nil
 }
@@ -428,9 +434,9 @@ func (a *App) netErrorText(baseURL string, acct config.Account, err error) strin
 		host, _ := baseHostPort(baseURL)
 		iface := acct.Interface
 		if iface == "" {
-			iface = "默认路由"
+			iface = "default route"
 		}
-		return fmt.Sprintf("无法到达 Portal %s（接口=%s；检查 WAN 是否拿到默认网关/路由）", host, iface)
+		return fmt.Sprintf("Unable to reach Portal %s (interface=%s; check that WAN has a default gateway/route)", host, iface)
 	}
 	return err.Error()
 }
@@ -440,8 +446,8 @@ func (a *App) cmdLogout(ctx context.Context, baseURL string, acct config.Account
 	label := accountLabel(acct)
 	rc, err := a.logoutAttempt(ctx, baseURL, acct)
 	if err != nil {
-		a.printf("[%s] 注销异常: %s\n", label, err.Error())
-		a.recordLog(false, "注销异常: "+err.Error(), "logout", label)
+		a.printf("[%s] Logout error: %s\n", label, err.Error())
+		a.recordLog(false, "Logout error: "+err.Error(), "logout", label)
 		return 2
 	}
 	return rc
@@ -475,34 +481,34 @@ func (a *App) logoutAttempt(ctx context.Context, baseURL string, acct config.Acc
 		return 2, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 2, fmt.Errorf("注销请求失败 HTTP %d", resp.StatusCode)
+		return 2, fmt.Errorf("logout request failed: HTTP %d", resp.StatusCode)
 	}
 	raw := []byte(validUTF8(resp.Body))
 	ok, msg, perr := portal.ParseLogoutResponse(raw)
 	if perr != nil {
-		return 2, fmt.Errorf("注销返回非 JSON: %s", truncateRunes(string(raw), 200))
+		return 2, fmt.Errorf("logout returned non-JSON: %s", truncateRunes(string(raw), 200))
 	}
 	if ok {
-		a.printf("[%s] 已下线\n", label)
-		a.recordLog(true, "已下线", "logout", label)
+		a.printf("[%s] Logged out\n", label)
+		a.recordLog(true, "Logged out", "logout", label)
 		return 0, nil
 	}
-	a.printf("[%s] 注销失败: %s\n", label, msg)
-	a.recordLog(false, "注销失败: "+msg, "logout", label)
+	a.printf("[%s] Logout failed: %s\n", label, msg)
+	a.recordLog(false, "Logout failed: "+msg, "logout", label)
 	return 1, nil
 }
 
-// tryLogin 执行一次登录尝试。真正的网络异常返回 (false,"异常") 以触发接口恢复重试；
+// tryLogin 执行一次登录尝试。可恢复的网络失败返回 (false, loginFailureNetwork) 以触发接口恢复重试；
 // HTTP/协议等非网络失败保留真实原因作为 info，不再伪装成网络异常。
 func (a *App) tryLogin(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
 	ok, info, err := a.doLogin(ctx, baseURL, acct, sess)
 	if err != nil {
 		reason := a.netErrorText(baseURL, acct, err)
-		a.printf("[%s] 登录异常: %s\n", accountLabel(acct), reason)
+		a.printf("[%s] Login error: %s\n", accountLabel(acct), reason)
 		// 仅当调用方上下文仍有效时才把传输错误视为可通过恢复 WAN 重试的故障；
 		// 服务停止/调用方 deadline 到期时不得触发接口恢复。
 		if ctx.Err() == nil && isRecoverableLoginError(err) {
-			return false, "异常"
+			return false, loginFailureNetwork
 		}
 		return false, reason
 	}
@@ -510,13 +516,14 @@ func (a *App) tryLogin(ctx context.Context, baseURL string, acct config.Account,
 }
 
 // loginWithRetry 在 Portal 限流提示时等待 6 秒重试一次。
+// 限流提示来自 Portal 返回的原始 info（中文），匹配词保持原样，不随日志文案翻译。
 func (a *App) loginWithRetry(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
 	ok, info := a.tryLogin(ctx, baseURL, acct, sess)
 	if ok {
 		return true, info
 	}
 	if strings.Contains(info, "频繁") || strings.Contains(info, "5秒后再试") {
-		a.printf("[%s] 操作过于频繁，等待 6 秒后重试认证\n", accountLabel(acct))
+		a.printf("[%s] Too many attempts; waiting 6 seconds before retrying authentication\n", accountLabel(acct))
 		if err := a.Sleep(ctx, 6*time.Second); err != nil {
 			return false, info
 		}
@@ -530,8 +537,8 @@ func (a *App) reloginOnce(ctx context.Context, baseURL string, acct config.Accou
 	label := accountLabel(acct)
 	ready, why := a.Net.IfaceReady(ctx, acct.Interface, baseURL)
 	if !ready {
-		a.printf("[%s] 重登跳过: %s\n", label, why)
-		return false, "接口不可用"
+		a.printf("[%s] Relogin skipped: %s\n", label, why)
+		return false, reloginFailureIfaceUnavailable
 	}
 	online := false
 	var err error
@@ -541,17 +548,17 @@ func (a *App) reloginOnce(ctx context.Context, baseURL string, acct config.Accou
 		online, _, err = a.queryOnlineState(ctx, baseURL, acct, &portal.Session{MaxAge: portal.DefaultSessionMaxAge})
 	}
 	if err != nil {
-		a.printf("[%s] 重登前检查异常: %s\n", label, err.Error())
+		a.printf("[%s] Pre-relogin check error: %s\n", label, err.Error())
 		online = false
 	}
 	if online {
-		a.printf("[%s] 当前在线，开始重登\n", label)
+		a.printf("[%s] Currently online; starting relogin\n", label)
 		a.cmdLogout(ctx, baseURL, acct)
 		if err := a.Sleep(ctx, 3*time.Second); err != nil {
-			return false, "异常"
+			return false, loginFailureNetwork
 		}
 	} else {
-		a.printf("[%s] 当前离线，直接登录\n", label)
+		a.printf("[%s] Currently offline; logging in directly\n", label)
 	}
 	return a.loginWithRetry(ctx, baseURL, acct, sess)
 }
@@ -560,27 +567,27 @@ func (a *App) reloginOnce(ctx context.Context, baseURL string, acct config.Accou
 func (a *App) forceRelogin(ctx context.Context, baseURL string, acct config.Account, sess *portal.Session) (bool, string) {
 	label := accountLabel(acct)
 	ok, info := a.reloginOnce(ctx, baseURL, acct, sess)
-	if !ok && (info == "异常" || info == "接口不可用") {
-		a.printf("[%s] 重登失败(%s)，重启接口 %s 后重试\n", label, info, acct.Interface)
+	if !ok && (info == loginFailureNetwork || info == reloginFailureIfaceUnavailable) {
+		a.printf("[%s] Relogin failed (%s); restarting interface %s and retrying\n", label, info, acct.Interface)
 		if executed, recoverErr := a.Net.RecoverInterface(ctx, acct.Interface); recoverErr != nil {
-			a.printf("[%s] 接口 %s 恢复失败: %s\n", label, acct.Interface, recoverErr.Error())
+			a.printf("[%s] Interface %s recovery failed: %s\n", label, acct.Interface, recoverErr.Error())
 		} else if !executed {
-			a.printf("[%s] 接口 %s 正由其他账号恢复，等待其完成\n", label, acct.Interface)
+			a.printf("[%s] Interface %s is being recovered by another account; waiting for recovery to finish\n", label, acct.Interface)
 		}
 		ready, why := a.Net.WaitIfaceReady(ctx, acct.Interface, baseURL, 30*time.Second)
 		if ready {
 			ok, info = a.reloginOnce(ctx, baseURL, acct, sess)
 		} else {
-			info = "接口恢复失败: " + why
+			info = "Interface recovery failed: " + why
 		}
 	}
 	a.recordLog(ok, info, "relogin", label)
 	if ok {
 		a.policyApply(ctx)
 	}
-	result := "重登失败"
+	result := "Relogin failed"
 	if ok {
-		result = "重登成功"
+		result = "Relogin succeeded"
 	}
 	a.printf("[%s] %s: %s\n", label, result, info)
 	return ok, info
@@ -611,18 +618,18 @@ func (a *App) syncUA3F(ctx context.Context) error {
 		return nil
 	}
 	if _, err := a.runCommand(ctx, 5*time.Second, "uci", "set", "ua3f.main.ua="+ua); err != nil {
-		return fmt.Errorf("写入 UA3F 配置失败: %w", err)
+		return fmt.Errorf("failed to write UA3F configuration: %w", err)
 	}
 	if _, err := a.runCommand(ctx, 5*time.Second, "uci", "commit", "ua3f"); err != nil {
-		return fmt.Errorf("提交 UA3F 配置失败: %w", err)
+		return fmt.Errorf("failed to commit UA3F configuration: %w", err)
 	}
 	if _, err := a.runCommand(ctx, 15*time.Second, "/etc/init.d/ua3f", "restart"); err != nil {
-		return fmt.Errorf("重启 UA3F 失败: %w", err)
+		return fmt.Errorf("failed to restart UA3F: %w", err)
 	}
 	if isPreset {
-		a.printf("UA3F 联动: UA 已同步为终端类型 %s\n", raw)
+		a.printf("UA3F sync: UA updated to device type %s\n", raw)
 	} else {
-		a.printf("UA3F 联动: UA 已同步\n")
+		a.printf("UA3F sync: UA updated\n")
 	}
 	return nil
 }

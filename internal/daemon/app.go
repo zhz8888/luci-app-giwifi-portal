@@ -270,16 +270,6 @@ func (a *App) ensureDefaultRoute(ctx context.Context, iface string) {
 	_ = a.Net.EnsureDefaultRoute(ctx, iface)
 }
 
-// containsAny 判断字符串是否包含任一候选子串。
-func containsAny(s string, subs ...string) bool {
-	for _, sub := range subs {
-		if strings.Contains(s, sub) {
-			return true
-		}
-	}
-	return false
-}
-
 // recordLog 写认证日志；日志失败不影响业务。
 func (a *App) recordLog(ok bool, info, action, label string) {
 	if a.Logger != nil {

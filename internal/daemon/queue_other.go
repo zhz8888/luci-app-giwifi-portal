@@ -21,7 +21,7 @@ func openQueueDir(path string) (*queueDir, error) {
 		return nil, err
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return nil, errors.New("重登队列路径不是普通目录")
+		return nil, errors.New("relogin queue path is not a regular directory")
 	}
 	return &queueDir{path: path}, nil
 }

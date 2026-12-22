@@ -9,11 +9,12 @@ import (
 
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/config"
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/logfile"
+	"github.com/zhz8888/luci-app-giwifi-portal/internal/netstate"
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/version"
 )
 
 // usageText 是未知子命令时输出的用法说明。
-const usageText = "用法: giwifi-portal {login [name]|logout [name]|status|log|check|sync-ua3f|check-config|run}"
+const usageText = "Usage: giwifi-portal {login [name]|logout [name]|status|log|check|sync-ua3f|check-config|run}"
 
 // uciSectionPattern 限定传给 uci CLI 的段名只含字母、数字与下划，防注入。
 var uciSectionPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
@@ -45,7 +46,7 @@ func (a *App) Execute(ctx context.Context, args []string) int {
 		return a.cmdStatus(ctx)
 	case "sync-ua3f":
 		if err := a.syncUA3F(ctx); err != nil {
-			a.printf("[giwifi-portal] UA3F 同步失败: %s\n", err.Error())
+			a.printf("[giwifi-portal] UA3F sync failed: %s\n", err.Error())
 			return 1
 		}
 		return 0
@@ -91,11 +92,11 @@ func (a *App) cmdLogin(ctx context.Context, name string) int {
 			return a.uciSectionUsername(ctx, sid)
 		})
 		if len(targets) == 0 {
-			a.printf("错误: 账号 %s 不存在或未启用\n", name)
+			a.printf("Error: account %s does not exist or is not enabled\n", name)
 			return 3
 		}
 	} else if len(allAccounts) == 0 {
-		a.printf("错误: 没有已启用且配置完整的账号\n")
+		a.printf("Error: no enabled accounts with complete configuration\n")
 		return 3
 	} else {
 		targets = allAccounts
@@ -105,30 +106,30 @@ func (a *App) cmdLogin(ctx context.Context, name string) int {
 	for _, acct := range targets {
 		label := accountLabel(acct)
 		ready, why := a.Net.IfaceReady(ctx, acct.Interface, baseURL)
-		if !ready && strings.Contains(why, "没有默认网关") {
+		if !ready && netstate.IsMissingDefaultGateway(why) {
 			a.Net.EnsureDefaultRoute(ctx, acct.Interface)
 			ready, why = a.Net.IfaceReady(ctx, acct.Interface, baseURL)
 		}
 		if !ready {
-			a.printf("[%s] 警告: %s\n", label, why)
-			if containsAny(why, "ARP", "网关", "路由") {
+			a.printf("[%s] Warning: %s\n", label, why)
+			if netstate.IsGatewayOrRouteFailure(why) {
 				overallOK = false
 				continue
 			}
 		}
 		online, _, err := a.queryOnlineState(ctx, baseURL, acct, nil)
 		if err != nil {
-			a.printf("[%s] 在线状态检查异常: %s（继续尝试登录）\n", label, a.netErrorText(baseURL, acct, err))
+			a.printf("[%s] Online status check error: %s (continuing with login)\n", label, a.netErrorText(baseURL, acct, err))
 			online = false
 		}
 		if online {
 			if daemonRuns {
 				if !a.enqueueRelogin(acct) {
-					a.printf("[%s] 提交重登任务失败: 守护进程正在运行，但重登队列不可用\n", label)
+					a.printf("[%s] Failed to submit relogin task: daemon is running but the relogin queue is unavailable\n", label)
 					overallOK = false
 					continue
 				}
-				a.printf("[%s] 当前已在线，已提交重登任务\n", label)
+				a.printf("[%s] Already online; relogin task submitted\n", label)
 			} else {
 				ok, _ := a.forceRelogin(ctx, baseURL, acct, nil)
 				if !ok {
@@ -140,23 +141,23 @@ func (a *App) cmdLogin(ctx context.Context, name string) int {
 		if daemonRuns {
 			// 离线账号同样交给账号专属监控协程处理，绝不在 CLI 进程与守护并发登录。
 			if !a.enqueueRelogin(acct) {
-				a.printf("[%s] 提交重登任务失败: 守护进程正在运行，但重登队列不可用\n", label)
+				a.printf("[%s] Failed to submit relogin task: daemon is running but the relogin queue is unavailable\n", label)
 				overallOK = false
 				continue
 			}
-			a.printf("[%s] 当前离线，已提交重登任务\n", label)
+			a.printf("[%s] Currently offline; relogin task submitted\n", label)
 			continue
 		}
 		ok, info := a.loginWithRetry(ctx, baseURL, acct, nil)
 		a.recordLog(ok, info, "login", label)
 		if ok {
-			a.printf("[%s] 登录成功: %s\n", label, info)
+			a.printf("[%s] Login succeeded: %s\n", label, info)
 			a.policyApply(ctx)
 		} else {
-			a.printf("[%s] 登录失败: %s\n", label, info)
+			a.printf("[%s] Login failed: %s\n", label, info)
 			overallOK = false
 			if strings.Contains(info, "403") || strings.Contains(info, "Forbidden") {
-				a.printf("[%s] 提示: Portal 拒绝了当前 User-Agent。\n", label)
+				a.printf("[%s] Hint: Portal rejected the current User-Agent.\n", label)
 			}
 		}
 	}
@@ -176,7 +177,7 @@ func (a *App) cmdLogoutCommand(ctx context.Context, name string) int {
 			return a.uciSectionUsername(ctx, sid)
 		})
 		if len(targets) == 0 {
-			a.printf("未找到账号: %s\n", name)
+			a.printf("Account not found: %s\n", name)
 			return 1
 		}
 	} else {
@@ -198,7 +199,7 @@ func (a *App) cmdStatus(ctx context.Context) int {
 	baseURL := a.loadGlobal().BaseURL
 	accounts := a.loadAccounts()
 	if len(accounts) == 0 {
-		a.printf("无已启用账号\n")
+		a.printf("No enabled accounts\n")
 		return 1
 	}
 	allOnline := true
@@ -207,21 +208,21 @@ func (a *App) cmdStatus(ctx context.Context) int {
 		online, ot, err := a.queryOnlineState(ctx, baseURL, acct, nil)
 		if err != nil {
 			if a.probeConnectivity(ctx, baseURL, acct.Interface) {
-				a.printf("[%s] 在线（Portal 会话查询受限，链路正常）\n", label)
+				a.printf("[%s] Online (Portal session query limited; link is healthy)\n", label)
 				continue
 			}
-			a.printf("[%s] 状态查询异常: %s\n", label, err.Error())
+			a.printf("[%s] Status query error: %s\n", label, err.Error())
 			allOnline = false
 			continue
 		}
 		if online {
 			if ot != nil {
-				a.printf("[%s] 在线，当前在线时长 %s\n", label, formatDuration(*ot))
+				a.printf("[%s] Online, current online duration %s\n", label, formatDuration(*ot))
 			} else {
-				a.printf("[%s] 在线\n", label)
+				a.printf("[%s] Online\n", label)
 			}
 		} else {
-			a.printf("[%s] 掉线\n", label)
+			a.printf("[%s] Offline\n", label)
 			allOnline = false
 		}
 	}
@@ -244,13 +245,13 @@ func (a *App) cmdCheck(ctx context.Context) int {
 		label := accountLabel(acct)
 		online, err := a.checkOnline(ctx, baseURL, acct, nil)
 		if err != nil {
-			a.printf("[%s] 检查异常: %s\n", label, err.Error())
+			a.printf("[%s] Check error: %s\n", label, err.Error())
 			hasError = true
 			continue
 		}
-		stateText := "掉线"
+		stateText := "Offline"
 		if online {
-			stateText = "在线"
+			stateText = "Online"
 		} else {
 			allOnline = false
 		}
@@ -270,7 +271,7 @@ func (a *App) cmdLog(ctx context.Context) int {
 	_ = ctx
 	lines, err := a.Logger.ReadRecent(logfile.Keep)
 	if err != nil || len(lines) == 0 {
-		a.printf("暂无认证日志\n")
+		a.printf("No authentication log entries\n")
 		return 1
 	}
 	for _, line := range lines {
@@ -284,7 +285,7 @@ func (a *App) cmdCheckConfig(ctx context.Context) int {
 	_ = ctx
 	conflicts := config.CheckConfig(a.UCIPath)
 	for _, c := range conflicts {
-		a.printf("接口 %s 同时被账号 %s 与 %s 绑定\n", c.Interface, c.First, c.Second)
+		a.printf("Interface %s is bound by both accounts %s and %s\n", c.Interface, c.First, c.Second)
 	}
 	if len(conflicts) > 0 {
 		return 1

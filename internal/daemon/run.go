@@ -12,6 +12,7 @@ import (
 
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/config"
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/logfile"
+	"github.com/zhz8888/luci-app-giwifi-portal/internal/netstate"
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/portal"
 )
 
@@ -43,7 +44,7 @@ func waitForTrigger(ctx context.Context, trigger chan struct{}, timeout time.Dur
 func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct config.Account, trigger chan struct{}) {
 	label := accountLabel(acct)
 	startCfg := a.loadGlobal()
-	a.printf("[giwifi-portal] 启动账号监控: %s 间隔=%ds 账号=%s\n", label, startCfg.Interval, logfile.MaskAccount(acct.Username))
+	a.printf("[giwifi-portal] Starting account monitor: %s interval=%ds account=%s\n", label, startCfg.Interval, logfile.MaskAccount(acct.Username))
 	sess := &portal.Session{MaxAge: portal.DefaultSessionMaxAge}
 	backoff := 0
 	lastReady := false
@@ -57,7 +58,7 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 		}
 		cfg := a.loadGlobal()
 		if !cfg.Enabled {
-			a.printf("[giwifi-portal] 配置已禁用（enabled=0），停止守护\n")
+			a.printf("[giwifi-portal] Configuration disabled (enabled=0); stopping daemon\n")
 			a.StopService(ctx)
 			cancel()
 			return
@@ -81,7 +82,7 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 
 		start := a.Now()
 		ready, why := a.Net.IfaceReady(ctx, acct.Interface, cfg.BaseURL)
-		if !ready && strings.Contains(why, "没有默认网关") {
+		if !ready && netstate.IsMissingDefaultGateway(why) {
 			a.Net.EnsureDefaultRoute(ctx, acct.Interface)
 			ready, why = a.Net.IfaceReady(ctx, acct.Interface, cfg.BaseURL)
 		}
@@ -91,25 +92,25 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 		lastReady = ready
 		hasLastReady = true
 		if !ready {
-			if containsAny(why, "ARP", "网关", "路由") {
+			if netstate.IsGatewayOrRouteFailure(why) {
 				arpFailures++
 			} else {
 				arpFailures = 0
 			}
 			now := a.Now()
 			if arpFailures >= 3 && (lastRecovery.IsZero() || now.Sub(lastRecovery) >= 300*time.Second) {
-				a.printf("[%s] 网关 ARP 连续 %d 次失败，尝试重启接口 %s\n", label, arpFailures, acct.Interface)
+				a.printf("[%s] Gateway ARP failed %d consecutive times; attempting to restart interface %s\n", label, arpFailures, acct.Interface)
 				executed, err := a.Net.RecoverInterface(ctx, acct.Interface)
 				if !executed {
-					a.printf("[%s] 接口 %s 的恢复已由其他账号执行，保留 %d 次失败计数\n", label, acct.Interface, arpFailures)
+					a.printf("[%s] Interface %s recovery was already performed by another account; keeping failure count %d\n", label, acct.Interface, arpFailures)
 				} else if err != nil {
-					a.printf("[%s] 接口 %s 恢复失败: %s\n", label, acct.Interface, err.Error())
+					a.printf("[%s] Interface %s recovery failed: %s\n", label, acct.Interface, err.Error())
 				} else {
 					arpFailures = 0
 					lastRecovery = now
 				}
 			}
-			a.printf("[%s] %s，%d 秒后重试\n", label, why, interval)
+			a.printf("[%s] %s; retrying in %d seconds\n", label, why, interval)
 			_, stopped := waitForTrigger(ctx, trigger, time.Duration(interval)*time.Second)
 			if stopped {
 				return
@@ -121,7 +122,7 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 		state := onlineUnknown
 		online, _, err := a.queryOnlineState(ctx, cfg.BaseURL, acct, sess)
 		if err != nil {
-			a.printf("[%s] 检查异常: %s\n", label, a.netErrorText(cfg.BaseURL, acct, err))
+			a.printf("[%s] Check error: %s\n", label, a.netErrorText(cfg.BaseURL, acct, err))
 			state = onlineUnknown
 		} else if online {
 			state = onlineTrue
@@ -137,20 +138,20 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 
 		switch state {
 		case onlineFalse:
-			a.printf("[%s] 掉线，尝试登录\n", label)
+			a.printf("[%s] Offline; attempting login\n", label)
 			ok, info, loginErr := a.doLogin(ctx, cfg.BaseURL, acct, sess)
 			if loginErr != nil {
 				if ctx.Err() != nil {
 					return
 				}
-				a.printf("[%s] 登录异常: %s\n", label, a.netErrorText(cfg.BaseURL, acct, loginErr))
-				fd := decideAfterLoginFailure(backoff, "异常")
+				a.printf("[%s] Login error: %s\n", label, a.netErrorText(cfg.BaseURL, acct, loginErr))
+				fd := decideAfterLoginFailure(backoff, loginFailureNetwork)
 				backoff = fd.backoff
 				delay = fd.delay
 			} else {
-				resultText := "登录失败"
+				resultText := "Login failed"
 				if ok {
-					resultText = "登录成功"
+					resultText = "Login succeeded"
 				}
 				a.printf("[%s] %s: %s\n", label, resultText, info)
 				a.recordLog(ok, info, "auto", label)
@@ -162,14 +163,14 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 					backoff = fd.backoff
 					delay = fd.delay
 					if fd.longLimit {
-						a.printf("[%s] Portal 限制，等待 %d 分钟后重试\n", label, LongBackoffSeconds(info)/60)
+						a.printf("[%s] Portal restriction; waiting %d minutes before retry\n", label, LongBackoffSeconds(info)/60)
 					}
 				}
 			}
 		case onlineTrue:
 			backoff = 0
 		default:
-			a.printf("[%s] 检查失败（网络异常），稍后重试\n", label)
+			a.printf("[%s] Check failed (network error); retrying later\n", label)
 		}
 		elapsed := a.Now().Sub(start)
 		if elapsed < 0 {
@@ -201,12 +202,12 @@ func (a *App) runIfaceRestartLoop(ctx context.Context) {
 			if !config.ValidIfaceName(iface) {
 				continue
 			}
-			a.printf("[giwifi-portal] 定时重启接口 %s\n", iface)
+			a.printf("[giwifi-portal] Scheduled interface restart: %s\n", iface)
 			if err := a.Net.RestartLink(ctx, iface); err != nil {
-				a.printf("[giwifi-portal] 接口 %s 重启失败: %s\n", iface, err.Error())
+				a.printf("[giwifi-portal] Interface %s restart failed: %s\n", iface, err.Error())
 				continue
 			}
-			a.printf("[giwifi-portal] 接口 %s 已重启\n", iface)
+			a.printf("[giwifi-portal] Interface %s restarted\n", iface)
 		}
 	}
 	check()
@@ -240,7 +241,7 @@ func (a *App) runReloginScheduleLoop(ctx context.Context, triggers map[string]ch
 			if ch == nil {
 				continue
 			}
-			a.printf("[giwifi-portal] 定时重登: %s\n", accountLabel(acc))
+			a.printf("[giwifi-portal] Scheduled relogin: %s\n", accountLabel(acc))
 			select {
 			case ch <- struct{}{}:
 			default:
@@ -387,7 +388,7 @@ func (a *App) enqueueRelogin(acct config.Account) bool {
 func (a *App) runWatchdog(ctx context.Context, triggers map[string]chan struct{}) {
 	q, err := openQueueDir(a.reloginTriggerDir())
 	if err != nil {
-		a.printf("[giwifi-portal] 重登队列不可用: %s\n", err.Error())
+		a.printf("[giwifi-portal] Relogin queue unavailable: %s\n", err.Error())
 		return
 	}
 	defer q.Close()
@@ -419,7 +420,7 @@ func (a *App) runWatchdog(ctx context.Context, triggers map[string]chan struct{}
 				continue
 			}
 			if ch, ok := triggers[name]; ok {
-				a.printf("[giwifi-portal] 收到重登请求: %s\n", name)
+				a.printf("[giwifi-portal] Relogin request received: %s\n", name)
 				select {
 				case ch <- struct{}{}:
 				default:
@@ -445,16 +446,16 @@ func (a *App) runWatchdog(ctx context.Context, triggers map[string]chan struct{}
 func (a *App) Run(ctx context.Context) error {
 	cfg := a.loadGlobal()
 	if !cfg.Enabled {
-		a.printf("[giwifi-portal] 配置已禁用（enabled=0），停止守护\n")
+		a.printf("[giwifi-portal] Configuration disabled (enabled=0); stopping daemon\n")
 		a.StopService(ctx)
 		return nil
 	}
 	accounts := a.loadAccounts()
 	if len(accounts) == 0 {
-		a.printf("[giwifi-portal] 无已启用账号，退出\n")
+		a.printf("[giwifi-portal] No enabled accounts; exiting\n")
 		return nil
 	}
-	a.printf("[giwifi-portal] 启动 %d 个账号监控线程 + 定时接口重启/重登线程\n", len(accounts))
+	a.printf("[giwifi-portal] Starting %d account monitor goroutines + scheduled interface restart/relogin goroutines\n", len(accounts))
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	triggers := make(map[string]chan struct{}, len(accounts)*2)
@@ -481,7 +482,7 @@ func (a *App) Run(ctx context.Context) error {
 	go func() { defer wg.Done(); a.runWatchdog(runCtx, triggers) }()
 	<-runCtx.Done()
 	if ctx.Err() != nil {
-		a.printf("[giwifi-portal] 收到中断信号，退出\n")
+		a.printf("[giwifi-portal] Interrupt signal received; exiting\n")
 	}
 	cancel()
 	wg.Wait()

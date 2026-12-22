@@ -255,36 +255,36 @@ func (n *NetState) NeighborState(ctx context.Context, iface, gateway string) str
 
 // IfaceReady 判断绑定接口是否可用于认证：存在、有 IPv4、有到 Portal 的路由、
 // 有默认网关、网关邻居项不是 INCOMPLETE/FAILED。
-// 返回 (ready, reason)：ready=true 时 reason 为空串；否则 reason 为简短中文原因。
+// 返回 (ready, reason)：ready=true 时 reason 为空串；否则 reason 为简短英文原因。
 // iface 为空表示未绑定接口，视为就绪（沿用由系统默认出口发包的旧行为）。
 //
-// 原因文案与参考实现一致，上层按 “没有默认网关/ARP/网关/路由” 子串判定是否
-// 阻塞本轮登录，因此不要随意改写。
+// 原因文案为英文，daemon 层通过 IsMissingDefaultGateway 与 IsGatewayOrRouteFailure
+// 判定原因类别，因此不要随意改写固定句式。
 func (n *NetState) IfaceReady(ctx context.Context, iface, portalURL string) (bool, string) {
 	if iface == "" {
 		return true, ""
 	}
 	if n == nil || !ValidIfaceName(iface) {
-		return false, "接口名非法"
+		return false, "invalid interface name"
 	}
 	if _, err := os.Stat(filepath.Join(n.sysClassNet, iface)); err != nil {
-		return false, fmt.Sprintf("接口 %s 不存在", iface)
+		return false, fmt.Sprintf("interface %s does not exist", iface)
 	}
 	if n.IfaceIPv4(iface) == "" {
-		return false, fmt.Sprintf("接口 %s 尚无 IPv4 地址（未 DHCP 或未 up）", iface)
+		return false, fmt.Sprintf("interface %s has no IPv4 address yet (DHCP not completed or interface is down)", iface)
 	}
 	if host := portalHost(portalURL); host != "" {
 		dev, available := n.RouteDev(ctx, host, iface)
 		if available && dev == "" {
-			return false, fmt.Sprintf("接口 %s 暂无到 Portal %s 的路由（检查 WAN 默认网关）", iface, host)
+			return false, fmt.Sprintf("interface %s has no route to Portal %s yet (check the WAN default gateway)", iface, host)
 		}
 		if dev != "" && dev != iface {
-			return false, fmt.Sprintf("到 Portal %s 的路由出口是 %s，不是绑定接口 %s", host, dev, iface)
+			return false, fmt.Sprintf("route to Portal %s exits via %s, not the bound interface %s", host, dev, iface)
 		}
 	}
 	gateway, hasDefault := n.ifaceDefaultRoute(ctx, iface)
 	if !hasDefault {
-		return false, fmt.Sprintf("接口 %s 没有默认网关", iface)
+		return false, fmt.Sprintf("interface %s has no default gateway", iface)
 	}
 	if gateway == "" {
 		// PPPoE/WireGuard 等点对点默认路由没有 via，也没有可校验的链路层邻居。
@@ -298,10 +298,32 @@ func (n *NetState) IfaceReady(ctx context.Context, iface, portalURL string) (boo
 		state = n.NeighborState(ctx, iface, gateway)
 	}
 	if state == "INCOMPLETE" || state == "FAILED" {
-		return false, fmt.Sprintf("接口 %s 的网关 %s ARP %s（检查 macvlan/VLAN/上游端口及默认路由）",
-			iface, gateway, state)
+		return false, fmt.Sprintf("gateway %s on interface %s has ARP state %s (check macvlan/VLAN/upstream port and the default route)",
+			gateway, iface, state)
 	}
 	return true, ""
+}
+
+// IsMissingDefaultGateway 判断 IfaceReady 的原因是否为缺少默认网关。
+// 只匹配带前导空格的固定后缀，接口名本身包含 gateway 等词时不会误判。
+func IsMissingDefaultGateway(reason string) bool {
+	return strings.HasSuffix(reason, " has no default gateway")
+}
+
+// IsGatewayOrRouteFailure 判断 IfaceReady 的原因是否属于默认网关、路由或 ARP 类故障，
+// 这类故障可能通过重启或恢复接口消除。匹配模式的词边界均含空格，而合法接口名不含空格。
+func IsGatewayOrRouteFailure(reason string) bool {
+	for _, pattern := range []string{
+		" has no default gateway",
+		" has no route to Portal ",
+		" exits via ",
+		" has ARP state ",
+	} {
+		if strings.Contains(reason, pattern) {
+			return true
+		}
+	}
+	return false
 }
 
 // EnsureDefaultRoute 在 netifd 报告了默认路由但内核缺失时显式补一条。
@@ -375,10 +397,10 @@ func (n *NetState) WaitIfaceReady(ctx context.Context, iface, portalURL string, 
 		timeout = 0
 	}
 	if n == nil {
-		return false, "接口未就绪"
+		return false, "interface not ready"
 	}
 	deadline := n.now().Add(timeout)
-	why := "接口未就绪"
+	why := "interface not ready"
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, why
@@ -443,26 +465,26 @@ func (n *NetState) RecoverInterface(ctx context.Context, iface string) (executed
 		if downErr != nil {
 			// down 命令失败不等于接口仍为 up（可能已生效后超时）；无条件尽力拉起。
 			if upErr := n.restoreLinkUp(ctx, ifdownTimeout, "ifup", netifdIface); upErr != nil {
-				return true, fmt.Errorf("恢复接口 %s 失败: 置 down 失败(%v)，拉起失败: %w", iface, downErr, upErr)
+				return true, fmt.Errorf("failed to recover interface %s: failed to bring it down (%v); failed to bring it up: %w", iface, downErr, upErr)
 			}
-			return true, fmt.Errorf("恢复接口 %s 失败: 置 down 失败: %w", iface, downErr)
+			return true, fmt.Errorf("failed to recover interface %s: failed to bring it down: %w", iface, downErr)
 		}
 		n.sleep(ctx, time.Second)
 		if upErr := n.restoreLinkUp(ctx, ifdownTimeout, "ifup", netifdIface); upErr != nil {
-			return true, fmt.Errorf("恢复接口 %s 失败: %w", iface, upErr)
+			return true, fmt.Errorf("failed to recover interface %s: failed to bring it up: %w", iface, upErr)
 		}
 		n.sleep(ctx, 3*time.Second)
 	} else {
 		_, downErr := n.runner(ctx, linkTimeout, "ip", "link", "set", iface, "down")
 		if downErr != nil {
 			if upErr := n.restoreLinkUp(ctx, linkTimeout, "ip", "link", "set", iface, "up"); upErr != nil {
-				return true, fmt.Errorf("恢复接口 %s 失败: 置 down 失败(%v)，拉起失败: %w", iface, downErr, upErr)
+				return true, fmt.Errorf("failed to recover interface %s: failed to bring it down (%v); failed to bring it up: %w", iface, downErr, upErr)
 			}
-			return true, fmt.Errorf("恢复接口 %s 失败: 置 down 失败: %w", iface, downErr)
+			return true, fmt.Errorf("failed to recover interface %s: failed to bring it down: %w", iface, downErr)
 		}
 		n.sleep(ctx, 2*time.Second)
 		if upErr := n.restoreLinkUp(ctx, linkTimeout, "ip", "link", "set", iface, "up"); upErr != nil {
-			return true, fmt.Errorf("恢复接口 %s 失败: %w", iface, upErr)
+			return true, fmt.Errorf("failed to recover interface %s: failed to bring it up: %w", iface, upErr)
 		}
 		n.sleep(ctx, 2*time.Second)
 	}
@@ -489,13 +511,13 @@ func (n *NetState) RestartLink(ctx context.Context, iface string) error {
 		// down 返回错误不代表网卡仍为 up（可能在超时/退出前已生效）；
 		// 与 RecoverInterface 一样，用独立取消的超时上下文尽力拉起。
 		if upErr := n.restoreLinkUp(ctx, restartTimeout, "ip", "link", "set", iface, "up"); upErr != nil {
-			return fmt.Errorf("接口 %s 置 down 失败(%v)，拉起失败: %w", iface, err, upErr)
+			return fmt.Errorf("failed to bring interface %s down (%v); failed to bring it back up: %w", iface, err, upErr)
 		}
-		return fmt.Errorf("接口 %s 置 down 失败: %w", iface, err)
+		return fmt.Errorf("failed to bring interface %s down: %w", iface, err)
 	}
 	n.sleep(ctx, 2*time.Second)
 	if err := n.restoreLinkUp(ctx, restartTimeout, "ip", "link", "set", iface, "up"); err != nil {
-		return fmt.Errorf("接口 %s 已置 down，拉起失败: %w", iface, err)
+		return fmt.Errorf("interface %s was taken down, but bringing it back up failed: %w", iface, err)
 	}
 	return nil
 }

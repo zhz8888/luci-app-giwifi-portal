@@ -14,6 +14,7 @@ const maxErrorSnippet = 200
 
 // BindHints 是 Portal 返回的绑定/换绑/设备数超限类提示关键词（小写匹配），
 // 命中且不含封禁词时触发自动换绑。完整移植自参考实现 _BIND_HINTS。
+// 这些词用于识别 Portal 原始中文 info，属于外部协议数据，不参与日志文案英文化。
 var BindHints = []string{
 	"绑定", "换绑", "设备数", "终端", "超限", "已满",
 	"在线数", "rebind", "bind", "force", "replace", "kick",
@@ -26,22 +27,22 @@ var BanHints = []string{
 	"投诉", "异常使用", "限制使用", "风控", "热点", "15分钟",
 }
 
-// rcMeanings 是 Portal reasoncode 的中文含义，登录失败时附加到提示里帮助排查。
+// rcMeanings 是 Portal reasoncode 的英文含义，登录失败时附加到提示里帮助排查。
 var rcMeanings = map[int]string{
-	1:  "认证拒绝（账号或密码错误）",
-	27: "密码错误，需要重新登录",
-	32: "该账号还未设置密码",
-	40: "需要先完善个人信息",
-	41: "需要先绑定手机号",
-	43: "需要重新绑定设备 MAC",
-	55: "热点/共享行为风控，需等待后重试",
+	1:  "Authentication rejected (invalid account or password)",
+	27: "Incorrect password; please log in again",
+	32: "No password is set for this account yet",
+	40: "Please complete your personal information first",
+	41: "Please bind a mobile phone number first",
+	43: "The device MAC needs to be rebound",
+	55: "Hotspot/tethering risk control triggered; wait before retrying",
 }
 
 // noRebindRC 是明确不属于设备 MAC 换绑场景的 reasoncode，出现时绝不触发 reBindMac。
 // 注意 41 的文案含「绑定」二字（绑定手机号），必须显式排除。
 var noRebindRC = map[int]bool{1: true, 27: true, 32: true, 40: true, 41: true, 55: true}
 
-// ReasonCodeMeaning 返回 Portal reasoncode 的中文含义，未知时返回空串与 false。
+// ReasonCodeMeaning 返回 Portal reasoncode 的英文含义，未知时返回空串与 false。
 func ReasonCodeMeaning(code int) (string, bool) {
 	m, ok := rcMeanings[code]
 	return m, ok
@@ -350,9 +351,9 @@ func (r AuthResponse) ShouldAutoRebind(autoRebind bool) bool {
 }
 
 // FailureMessage 生成登录失败提示，与参考实现一致：
-// reasoncode 有已知含义时输出 "info（reasoncode=X：含义）"（info 为空时用
-// "登录失败 resultCode=X"），否则返回 info；info 也为空时返回
-// "登录失败 resultCode=X"。换绑相关分支由调用方处理。
+// reasoncode 有已知含义时输出 "info (reasoncode=X: meaning)"（info 为空时用
+// "Login failed: resultCode=X"），否则返回 info；info 也为空时返回
+// "Login failed: resultCode=X"。换绑相关分支由调用方处理。
 func (r AuthResponse) FailureMessage() string {
 	if r.HasReasonCode {
 		if meaning, ok := ReasonCodeMeaning(r.ReasonCode); ok {
@@ -360,7 +361,7 @@ func (r AuthResponse) FailureMessage() string {
 			if base == "" {
 				base = r.failureBase()
 			}
-			return fmt.Sprintf("%s（reasoncode=%d：%s）", base, r.ReasonCode, meaning)
+			return fmt.Sprintf("%s (reasoncode=%d: %s)", base, r.ReasonCode, meaning)
 		}
 	}
 	if r.Info != "" {
@@ -370,12 +371,12 @@ func (r AuthResponse) FailureMessage() string {
 }
 
 // failureBase 返回不带 reasoncode 含义的兜底文案，与参考实现
-// "登录失败 resultCode=%s" % rc 对齐（rc 缺失时 Python 输出 None）。
+// "Login failed: resultCode=%s" % rc 对齐（rc 缺失时 Python 输出 None）。
 func (r AuthResponse) failureBase() string {
 	if r.HasRC {
-		return fmt.Sprintf("登录失败 resultCode=%d", r.RC)
+		return fmt.Sprintf("Login failed: resultCode=%d", r.RC)
 	}
-	return "登录失败 resultCode=None"
+	return "Login failed: resultCode=None"
 }
 
 // ParseQueryAuthState 解析 queryAuthState 响应：
@@ -430,7 +431,7 @@ func ParseLogoutResponse(raw []byte) (ok bool, msg string, err error) {
 //	ok = 顶层 status 为数值 1，或顶层 data 为数值 1（字符串 "1"、bool 均不算）
 //
 // info 为顶层 info 文本，data 为顶层 data 原值（缺失为 nil），便于调用方在失败
-// 时输出 "reBindMac 失败 data=<值>"。非 JSON 或顶层非对象返回
+// 时输出 "reBindMac failed: data=<value>"。非 JSON 或顶层非对象返回
 // ErrInvalidAuthResponse。
 func ParseRebindResponse(raw []byte) (ok bool, info string, data any, err error) {
 	obj, err := decodeJSONObject(raw)

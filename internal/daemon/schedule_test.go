@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/zhz8888/luci-app-giwifi-portal/internal/portal"
 )
 
 // TestNextBackoff 验证下次退避相关行为。
@@ -37,6 +39,19 @@ func TestLongBackoffSeconds(t *testing.T) {
 		if got := LongBackoffSeconds(c.info); got != c.want {
 			t.Errorf("LongBackoffSeconds(%q)=%d want %d", c.info, got, c.want)
 		}
+	}
+}
+
+// TestLongBackoffForTranslatedReasonMeaning 验证 reasoncode=55 的英文兜底提示仍触发长退避。
+func TestLongBackoffForTranslatedReasonMeaning(t *testing.T) {
+	resp := portal.AuthResponse{RC: 2, HasRC: true, ReasonCode: 55, HasReasonCode: true}
+	info := resp.FailureMessage()
+	if got := LongBackoffSeconds(info); got != longBackoffRate {
+		t.Fatalf("LongBackoffSeconds(%q) = %d，期望 %d", info, got, longBackoffRate)
+	}
+	dec := decideAfterLoginFailure(0, info)
+	if dec.backoff != longBackoffRate || dec.delay != time.Duration(longBackoffRate)*time.Second || !dec.longLimit {
+		t.Fatalf("decideAfterLoginFailure(0, %q) = %+v，期望触发长退避", info, dec)
 	}
 }
 

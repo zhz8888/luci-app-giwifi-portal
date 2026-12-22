@@ -24,7 +24,7 @@ func openQueueDir(path string) (*queueDir, error) {
 	}
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, fmt.Errorf("安全打开重登队列目录失败: %w", err)
+		return nil, fmt.Errorf("failed to safely open relogin queue directory: %w", err)
 	}
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {
@@ -33,7 +33,7 @@ func openQueueDir(path string) (*queueDir, error) {
 	}
 	if st.Uid != uint32(os.Geteuid()) || st.Mode&0o022 != 0 {
 		_ = syscall.Close(fd)
-		return nil, errors.New("重登队列目录必须由当前用户所有且组/其他用户不可写")
+		return nil, errors.New("relogin queue directory must be owned by the current user and not be group- or world-writable")
 	}
 	return &queueDir{fd: fd, path: "/proc/self/fd/" + strconv.Itoa(fd)}, nil
 }

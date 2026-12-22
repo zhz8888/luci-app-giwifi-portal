@@ -74,7 +74,7 @@ func TestCLILoginCheckStatusAndLog(t *testing.T) {
 	if len(p.gotCookies) == 0 || p.gotCookies[len(p.gotCookies)-1] != "PHPSESSID=testsid" {
 		t.Fatalf("auth POST Cookie 未携带手动 PHPSESSID: %v", p.gotCookies)
 	}
-	if !strings.Contains(out.String(), "登录成功") {
+	if !strings.Contains(out.String(), "Login succeeded") {
 		t.Fatalf("输出缺少登录成功:\n%s", out.String())
 	}
 	if strings.Contains(out.String(), "secret-pass") {
@@ -91,7 +91,7 @@ func TestCLILoginCheckStatusAndLog(t *testing.T) {
 		t.Fatalf("日志泄漏完整账号: %s", logRaw)
 	}
 	lines, err := app.Logger.ReadRecent(0)
-	if err != nil || len(lines) != 1 || !strings.Contains(lines[0], "成功") || !strings.Contains(lines[0], "[login]") {
+	if err != nil || len(lines) != 1 || !strings.Contains(lines[0], "Success") || !strings.Contains(lines[0], "[login]") {
 		t.Fatalf("日志写入不符合预期: %v err=%v", lines, err)
 	}
 
@@ -101,7 +101,7 @@ func TestCLILoginCheckStatusAndLog(t *testing.T) {
 	if rc := app.Execute(ctx, []string{"check"}); rc != 0 {
 		t.Fatalf("check 在线退出码=%d，输出:\n%s", rc, out.String())
 	}
-	if !strings.Contains(out.String(), "在线") {
+	if !strings.Contains(out.String(), "Online") {
 		t.Fatalf("check 在线输出缺少在线:\n%s", out.String())
 	}
 	if p.gotQASBody != "userIp=10.50.240.101&sign=a%2Fb%2Bc%3D" {
@@ -113,7 +113,7 @@ func TestCLILoginCheckStatusAndLog(t *testing.T) {
 	if rc := app.Execute(ctx, []string{"check"}); rc != 1 {
 		t.Fatalf("check 掉线退出码=%d，期望 1；输出:\n%s", rc, out.String())
 	}
-	if !strings.Contains(out.String(), "掉线") {
+	if !strings.Contains(out.String(), "Offline") {
 		t.Fatalf("check 掉线输出缺少掉线:\n%s", out.String())
 	}
 
@@ -123,7 +123,7 @@ func TestCLILoginCheckStatusAndLog(t *testing.T) {
 	if rc := app.Execute(ctx, []string{"status"}); rc != 0 {
 		t.Fatalf("status 在线退出码=%d，输出:\n%s", rc, out.String())
 	}
-	if !strings.Contains(out.String(), "在线，当前在线时长 00:20:34") {
+	if !strings.Contains(out.String(), "Online, current online duration 00:20:34") {
 		t.Fatalf("status 输出缺少在线时长:\n%s", out.String())
 	}
 
@@ -132,7 +132,7 @@ func TestCLILoginCheckStatusAndLog(t *testing.T) {
 	if rc := app.Execute(ctx, []string{"status"}); rc != 1 {
 		t.Fatalf("status 掉线退出码=%d，期望 1；输出:\n%s", rc, out.String())
 	}
-	if !strings.Contains(out.String(), "掉线") {
+	if !strings.Contains(out.String(), "Offline") {
 		t.Fatalf("status 掉线输出:\n%s", out.String())
 	}
 }
@@ -149,42 +149,42 @@ func TestCLIEmptyAccountsUsageAndVersion(t *testing.T) {
 	if rc := app.Execute(ctx, []string{"unknown-command"}); rc != 2 {
 		t.Fatalf("未知命令=%d 期望 2", rc)
 	}
-	if !strings.Contains(out.String(), "用法: giwifi-portal") {
+	if !strings.Contains(out.String(), "Usage: giwifi-portal") {
 		t.Fatalf("未知命令未打印用法: %s", out.String())
 	}
 	out.Reset()
 	if rc := app.Execute(ctx, []string{"login"}); rc != 3 {
 		t.Fatalf("无账号 login=%d 期望 3", rc)
 	}
-	if !strings.Contains(out.String(), "错误: 没有已启用且配置完整的账号") {
+	if !strings.Contains(out.String(), "Error: no enabled accounts with complete configuration") {
 		t.Fatalf("无账号 login 输出:\n%s", out.String())
 	}
 	out.Reset()
 	if rc := app.Execute(ctx, []string{"login", "nope"}); rc != 3 {
 		t.Fatalf("指定不存在账号 login=%d 期望 3", rc)
 	}
-	if !strings.Contains(out.String(), "错误: 账号 nope 不存在或未启用") {
+	if !strings.Contains(out.String(), "Error: account nope does not exist or is not enabled") {
 		t.Fatalf("指定不存在输出:\n%s", out.String())
 	}
 	out.Reset()
 	if rc := app.Execute(ctx, []string{"logout", "nope"}); rc != 1 {
 		t.Fatalf("指定不存在账号 logout=%d 期望 1", rc)
 	}
-	if !strings.Contains(out.String(), "未找到账号: nope") {
+	if !strings.Contains(out.String(), "Account not found: nope") {
 		t.Fatalf("logout 不存在输出:\n%s", out.String())
 	}
 	out.Reset()
 	if rc := app.Execute(ctx, []string{"status"}); rc != 1 {
 		t.Fatalf("无账号 status=%d 期望 1", rc)
 	}
-	if !strings.Contains(out.String(), "无已启用账号") {
+	if !strings.Contains(out.String(), "No enabled accounts") {
 		t.Fatalf("无账号 status 输出:\n%s", out.String())
 	}
 	out.Reset()
 	if rc := app.Execute(ctx, []string{"log"}); rc != 1 {
 		t.Fatalf("无日志 log=%d 期望 1", rc)
 	}
-	if !strings.Contains(out.String(), "暂无认证日志") {
+	if !strings.Contains(out.String(), "No authentication log entries") {
 		t.Fatalf("无日志输出:\n%s", out.String())
 	}
 	out.Reset()
@@ -236,12 +236,12 @@ func TestDoLoginRebindMatrix(t *testing.T) {
 		wantSleeps []time.Duration
 		wantInfo   []string
 	}{
-		{"rebind_success", "rebind", "1", true, 2, 1, []time.Duration{6 * time.Second}, []string{"已换绑并重新认证"}},
-		{"rebind_fail", "rebind_fail", "1", false, 1, 1, nil, []string{"reBindMac 换绑失败: 换绑拒绝", "原始失败"}},
-		{"rebind_reauth_fail", "rebind_reauth_fail", "1", false, 2, 1, []time.Duration{6 * time.Second}, []string{"换绑成功但重新认证失败: 重认证失败测试"}},
-		{"missing_bindmac", "no_bindmac", "1", false, 1, 0, nil, []string{"换绑失败: Portal 未返回 bindmac", "该账号已绑定过其他同类型设备"}},
-		{"reason_41_no_rebind", "no_rebind", "1", false, 1, 0, nil, []string{"reasoncode=41", "绑定手机号"}},
-		{"reason_55_no_rebind", "reason55", "1", false, 1, 0, nil, []string{"reasoncode=55", "热点"}},
+		{"rebind_success", "rebind", "1", true, 2, 1, []time.Duration{6 * time.Second}, []string{"rebound and re-authenticated"}},
+		{"rebind_fail", "rebind_fail", "1", false, 1, 1, nil, []string{"reBindMac rebind failed: 换绑拒绝", "original failure"}},
+		{"rebind_reauth_fail", "rebind_reauth_fail", "1", false, 2, 1, []time.Duration{6 * time.Second}, []string{"Rebind succeeded but re-authentication failed: 重认证失败测试"}},
+		{"missing_bindmac", "no_bindmac", "1", false, 1, 0, nil, []string{"Rebind failed: Portal did not return bindmac", "该账号已绑定过其他同类型设备"}},
+		{"reason_41_no_rebind", "no_rebind", "1", false, 1, 0, nil, []string{"reasoncode=41", "Please bind a mobile phone number first"}},
+		{"reason_55_no_rebind", "reason55", "1", false, 1, 0, nil, []string{"reasoncode=55", "Hotspot/tethering risk control triggered"}},
 		{"ban_hint_no_rebind", "ban", "1", false, 1, 0, nil, []string{"封禁"}},
 		{"auto_rebind_off", "rebind", "0", false, 1, 0, nil, []string{"该账号已绑定过其他同类型设备"}},
 	}
@@ -302,7 +302,7 @@ func TestLoginFrequentRetryOnce(t *testing.T) {
 	if len(sleeps) != 1 || sleeps[0] != 6*time.Second {
 		t.Fatalf("sleeps=%v，期望 [6s]", sleeps)
 	}
-	if !strings.Contains(out.String(), "操作过于频繁，等待 6 秒后重试认证") {
+	if !strings.Contains(out.String(), "Too many attempts; waiting 6 seconds before retrying authentication") {
 		t.Fatalf("输出缺少限流重试提示:\n%s", out.String())
 	}
 }
@@ -367,7 +367,7 @@ func TestCLILogoutSuccessFailureAndException(t *testing.T) {
 	if rc := app.Execute(ctx, []string{"logout"}); rc != 0 {
 		t.Fatalf("logout rc=%d 输出:\n%s", rc, out.String())
 	}
-	if p.logoutCount != 1 || !strings.Contains(out.String(), "已下线") {
+	if p.logoutCount != 1 || !strings.Contains(out.String(), "Logged out") {
 		t.Fatalf("logout 未成功: count=%d 输出:\n%s", p.logoutCount, out.String())
 	}
 	wantBody := "nasName=LITBAS1&nasIp=&userIp=10.50.240.101&userMac=&ssid=&apMac=&pid=23&vlan=&sign=a%2Fb%2Bc%3D&iv=0123456789abcdef&redirectUrl=http%3A%2F%2F1.2.3.4&portalTemplateId=23"
@@ -375,7 +375,7 @@ func TestCLILogoutSuccessFailureAndException(t *testing.T) {
 		t.Fatalf("注销表单顺序/编码不符:\n got: %s\nwant: %s", p.gotLogoutBody, wantBody)
 	}
 	logLines, _ := app.Logger.ReadRecent(0)
-	if len(logLines) != 1 || !strings.Contains(logLines[0], "已下线") || !strings.Contains(logLines[0], "[logout]") {
+	if len(logLines) != 1 || !strings.Contains(logLines[0], "Logged out") || !strings.Contains(logLines[0], "[logout]") {
 		t.Fatalf("注销日志不符: %v", logLines)
 	}
 
@@ -384,7 +384,7 @@ func TestCLILogoutSuccessFailureAndException(t *testing.T) {
 	if rc := app.Execute(ctx, []string{"logout"}); rc != 1 {
 		t.Fatalf("logout 业务失败 rc=%d 期望 1，输出:\n%s", rc, out.String())
 	}
-	if !strings.Contains(out.String(), "注销失败: 注销被拒") {
+	if !strings.Contains(out.String(), "Logout failed: 注销被拒") {
 		t.Fatalf("logout 失败输出:\n%s", out.String())
 	}
 
@@ -393,7 +393,7 @@ func TestCLILogoutSuccessFailureAndException(t *testing.T) {
 	if rc := app.Execute(ctx, []string{"logout"}); rc != 2 {
 		t.Fatalf("logout 非 JSON rc=%d 期望 2，输出:\n%s", rc, out.String())
 	}
-	if !strings.Contains(out.String(), "注销异常: 注销返回非 JSON") {
+	if !strings.Contains(out.String(), "Logout error: logout returned non-JSON") {
 		t.Fatalf("logout 异常输出:\n%s", out.String())
 	}
 	if strings.Contains(out.String(), "secret-pass") {
@@ -411,14 +411,14 @@ func TestCLIStatusErrorsAndSessionLimited(t *testing.T) {
 	if rc := app.Execute(ctx, []string{"status"}); rc != 0 {
 		t.Fatalf("status 会话查询受限但链路正常 rc=%d，输出:\n%s", rc, out.String())
 	}
-	if !strings.Contains(out.String(), "在线（Portal 会话查询受限，链路正常）") {
+	if !strings.Contains(out.String(), "Online (Portal session query limited; link is healthy)") {
 		t.Fatalf("status 输出不符:\n%s", out.String())
 	}
 	out.Reset()
 	if rc := app.Execute(ctx, []string{"check"}); rc != 2 {
 		t.Fatalf("check 异常 rc=%d 期望 2，输出:\n%s", rc, out.String())
 	}
-	if !strings.Contains(out.String(), "检查异常: queryAuthState 返回非 JSON") {
+	if !strings.Contains(out.String(), "Check error: queryAuthState response is not JSON") {
 		t.Fatalf("check 异常输出不符:\n%s", out.String())
 	}
 }
@@ -436,7 +436,7 @@ func TestCheckConfigConflicts(t *testing.T) {
 	if rc := app.Execute(context.Background(), []string{"check-config"}); rc != 1 {
 		t.Fatalf("check-config 冲突 rc=%d 期望 1，输出:\n%s", rc, out.String())
 	}
-	if strings.TrimSpace(out.String()) != "接口 eth0 同时被账号 a1 与 a2 绑定" {
+	if strings.TrimSpace(out.String()) != "Interface eth0 is bound by both accounts a1 and a2" {
 		t.Fatalf("check-config 输出不符:\n%s", out.String())
 	}
 
@@ -511,7 +511,7 @@ func TestSyncUA3F(t *testing.T) {
 		if fmt.Sprint(fx.cmds) != fmt.Sprint(want) {
 			t.Fatalf("命令序列不符:\n got=%v\nwant=%v", fx.cmds, want)
 		}
-		if !strings.Contains(out.String(), "UA3F 联动: UA 已同步为终端类型 android") {
+		if !strings.Contains(out.String(), "UA3F sync: UA updated to device type android") {
 			t.Fatalf("输出不符: %q", out.String())
 		}
 	})
@@ -560,7 +560,7 @@ func TestSyncUA3F(t *testing.T) {
 		if len(fx.cmds) != 4 || fx.cmds[1][2] != "ua3f.main.ua="+custom {
 			t.Fatalf("完整 UA 未被直接同步: %v", fx.cmds)
 		}
-		if strings.TrimSpace(out.String()) != "UA3F 联动: UA 已同步" {
+		if strings.TrimSpace(out.String()) != "UA3F sync: UA updated" {
 			t.Fatalf("完整 UA 输出不符: %q", out.String())
 		}
 	})
@@ -582,7 +582,7 @@ func TestSyncUA3F(t *testing.T) {
 		if rc := app.Execute(context.Background(), []string{"sync-ua3f"}); rc != 1 {
 			t.Fatalf("写入失败应返回 1，得到 %d", rc)
 		}
-		if len(fx.cmds) != 2 || !strings.Contains(out.String(), "UA3F 同步失败") {
+		if len(fx.cmds) != 2 || !strings.Contains(out.String(), "UA3F sync failed") {
 			t.Fatalf("写入失败不应继续 commit/restart: cmds=%v out=%q", fx.cmds, out.String())
 		}
 	})

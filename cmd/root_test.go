@@ -53,7 +53,7 @@ func TestExecuteUnknownCommand(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("未知子命令退出码 = %d，期望 2", code)
 	}
-	if !strings.Contains(output, "用法: giwifi-portal") {
+	if !strings.Contains(output, "Usage: giwifi-portal") {
 		t.Fatalf("未知子命令输出缺少用法: %q", output)
 	}
 }

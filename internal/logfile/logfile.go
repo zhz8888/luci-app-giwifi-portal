@@ -132,13 +132,13 @@ func BeijingNow(now time.Time) string {
 	return now.UTC().Add(time.Duration(beijingOffsetSeconds) * time.Second).Format("2006-01-02 15:04:05")
 }
 
-// FormatLine 生成一行日志：[时间] [label] 成功/失败 [action] info。
+// FormatLine 生成一行日志：[时间] [label] Success/Failure [action] info。
 // label 为空时不输出 [label]，action 为空时不输出 [action]；info 去首尾空白。
 // 所有动态字段先净化 CR/LF、Unicode 行分隔符及控制字符，再按字节上限做 rune 安全截断。
 func FormatLine(now string, ok bool, info, action, label string) string {
-	tag := "成功"
+	tag := "Success"
 	if !ok {
-		tag = "失败"
+		tag = "Failure"
 	}
 	info = strings.TrimSpace(sanitizeLogField(info, maxInfoBytes))
 	action = sanitizeLogField(action, maxActionBytes)

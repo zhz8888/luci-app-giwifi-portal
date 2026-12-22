@@ -35,7 +35,7 @@ func mustLines(t *testing.T, path string) []string {
 	return lines
 }
 
-// TestFormatLine 校验行格式：时间、label/action 可选、成功/失败标记、info 去空白。
+// TestFormatLine 校验行格式：时间、label/action 可选、Success/Failure 标记、info 去空白。
 func TestFormatLine(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -51,7 +51,7 @@ func TestFormatLine(t *testing.T) {
 			info:   "  登录成功  ",
 			action: "login",
 			label:  "138****1111 (eth0)",
-			want:   "[2026-12-17 20:30:00] [138****1111 (eth0)] 成功 [login] 登录成功",
+			want:   "[2026-12-17 20:30:00] [138****1111 (eth0)] Success [login] 登录成功",
 		},
 		{
 			name:   "无label",
@@ -59,7 +59,7 @@ func TestFormatLine(t *testing.T) {
 			info:   "认证失败",
 			action: "login",
 			label:  "",
-			want:   "[2026-12-17 20:30:00] 失败 [login] 认证失败",
+			want:   "[2026-12-17 20:30:00] Failure [login] 认证失败",
 		},
 		{
 			name:   "无action",
@@ -67,7 +67,7 @@ func TestFormatLine(t *testing.T) {
 			info:   "已下线",
 			action: "",
 			label:  "u (eth1)",
-			want:   "[2026-12-17 20:30:00] [u (eth1)] 成功 已下线",
+			want:   "[2026-12-17 20:30:00] [u (eth1)] Success 已下线",
 		},
 		{
 			name:   "都为空",
@@ -75,7 +75,7 @@ func TestFormatLine(t *testing.T) {
 			info:   "",
 			action: "",
 			label:  "",
-			want:   "[2026-12-17 20:30:00] 失败 ",
+			want:   "[2026-12-17 20:30:00] Failure ",
 		},
 	}
 	for _, tc := range cases {
@@ -166,10 +166,10 @@ func TestWriteAndReadRecent(t *testing.T) {
 	if len(lines) != 3 {
 		t.Fatalf("日志行数 = %d, 期望 3: %v", len(lines), lines)
 	}
-	if !strings.HasPrefix(lines[0], "[2026-12-17 20:30:00] [u1 (eth0)] 成功 [login] 第一条") {
+	if !strings.HasPrefix(lines[0], "[2026-12-17 20:30:00] [u1 (eth0)] Success [login] 第一条") {
 		t.Fatalf("首行格式错误: %q", lines[0])
 	}
-	if !strings.HasSuffix(lines[1], "失败 [login] 第二条") {
+	if !strings.HasSuffix(lines[1], "Failure [login] 第二条") {
 		t.Fatalf("第二行格式错误: %q", lines[2])
 	}
 
@@ -314,7 +314,7 @@ func TestWriteConcurrent(t *testing.T) {
 	if len(lines) == 0 {
 		t.Fatalf("并发写入后日志为空")
 	}
-	pattern := regexp.MustCompile(`^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \[u \(eth0\)\] 成功 \[login\] w\d+-\d+$`)
+	pattern := regexp.MustCompile(`^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \[u \(eth0\)\] Success \[login\] w\d+-\d+$`)
 	for _, ln := range lines {
 		if !pattern.MatchString(ln) {
 			t.Fatalf("并发写入出现损坏行: %q", ln)
