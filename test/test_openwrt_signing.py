@@ -135,6 +135,39 @@ class SigningUnitTest(unittest.TestCase):
                 path.write_bytes(b"fixture")
             self.assertEqual([p.name for p in self.signer.indexable_ipk_paths(paths)], ["normal_1.0_all.ipk", "extra_1.0_all.ipk"])
 
+    def test_verify_accepts_multiarch_same_package_and_rejects_duplicate_identity(self):
+        """扁平发布目录可含同名的多架构后端，但同一 (Package,Architecture,Version) 不得重复。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package_dir = root / "artifacts"
+            package_dir.mkdir()
+            packages = []
+            for arch in ("aarch64_generic", "arm_cortex-a7_neon-vfpv4"):
+                path = package_dir / ("giwifi-portal-1.0.0-r1-%s.ipk" % arch)
+                make_ipk(path, "Package: giwifi-portal\nVersion: 1.0.0-r1\nArchitecture: %s\nDescription: multiarch\n" % arch)
+                packages.append(path)
+            usign = root / "fake-usign"
+            usign.write_text("#!/bin/sh\nif [ \"$1\" = \"-F\" ]; then echo test-fingerprint; fi\nexit 0\n", encoding="utf-8")
+            usign.chmod(0o755)
+            public_key = root / "public.key"
+            public_key.write_text("fixture public key\n", encoding="utf-8")
+            (package_dir / "Packages.sig").write_bytes(b"fixture signature")
+
+            def publish(paths):
+                data = self.signer.render_opkg_index(paths)
+                (package_dir / "Packages").write_bytes(data)
+                (package_dir / "Packages.gz").write_bytes(self.signer.gzip_deterministic(data))
+
+            publish(packages)
+            summary = self.signer.verify_signed_directory(package_dir, usign=str(usign), opkg_public_key=str(public_key))
+            self.assertEqual(summary["opkg"].get("count"), 2)
+
+            duplicate = package_dir / "giwifi-portal-dup-aarch64_generic.ipk"
+            make_ipk(duplicate, "Package: giwifi-portal\nVersion: 1.0.0-r1\nArchitecture: aarch64_generic\nDescription: duplicate\n")
+            publish(packages + [duplicate])
+            with self.assertRaises(self.signer.SigningError):
+                self.signer.verify_signed_directory(package_dir, usign=str(usign), opkg_public_key=str(public_key))
+
     def test_sign_refuses_existing_output_and_empty_input(self):
         """签名不得覆盖已有目录，空输入必须在读取任何私钥前失败。"""
         with tempfile.TemporaryDirectory() as tmp:

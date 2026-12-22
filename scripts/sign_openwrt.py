@@ -366,10 +366,12 @@ def verify_signed_directory(directory, apk_tool=None, usign=None, apk_public_key
         if not public_fp or public_fp != signature_fp:
             raise SigningError("usign 签名与公钥指纹不一致")
         entries = parse_opkg_index(packages_bytes)
-        names = [entry.get("Package", "") for entry in entries]
+        # 发布资产在同一扁平目录内汇总五个架构：后端 giwifi-portal 会在不同 Architecture
+        # 上重复出现，必须按 (Package, Architecture, Version) 判重，而不是仅按包名。
+        identities = [(entry.get("Package", ""), entry.get("Architecture", ""), entry.get("Version", "")) for entry in entries]
         indexed_ipks = indexable_ipk_paths(ipk_paths)
-        if len(entries) != len(indexed_ipks) or len(set(names)) != len(names):
-            raise SigningError("Packages 条目与目录内 IPK 数量或包名不一致")
+        if len(entries) != len(indexed_ipks) or any(not all(identity) for identity in identities) or len(set(identities)) != len(identities):
+            raise SigningError("Packages 条目与目录内 IPK 数量或包身份不一致")
         expected = {path.name: path for path in indexed_ipks}
         seen = set()
         for entry in entries:

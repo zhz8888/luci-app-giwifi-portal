@@ -24,10 +24,17 @@ env:
 
 jobs:
   release:
+    name: Build, sign and publish release
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
 
       - name: Verify version consistency
         run: |
@@ -64,60 +71,78 @@ jobs:
           grep -q '/usr/bin/giwifi-portal' openwrt/Makefile
           grep -q 'PKG_NAME:=luci-app-giwifi-portal' openwrt/luci-app-giwifi-portal/Makefile
 
-      - name: Verify per-architecture apk and ipk artifacts exist
+      - name: Import release signing keys from Actions secrets
+        env:
+          APK_KEY_B64: ${{ secrets.GIWIFI_APK_PRIVATE_KEY_B64 }}
+          OPKG_KEY_B64: ${{ secrets.GIWIFI_OPKG_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          test -n "$APK_KEY_B64"
+          test -n "$OPKG_KEY_B64"
+          umask 077
+          key_root="$RUNNER_TEMP/giwifi-signing"
+          mkdir -p "$key_root/apk" "$key_root/opkg"
+          printf '%s' "$APK_KEY_B64" | base64 --decode > "$key_root/apk/private-key.pem"
+          printf '%s' "$OPKG_KEY_B64" | base64 --decode > "$key_root/opkg/key-build"
+          chmod 600 "$key_root/apk/private-key.pem" "$key_root/opkg/key-build"
+          openssl pkey -in "$key_root/apk/private-key.pem" -noout >/dev/null
+
+      - name: Build, sign and verify all architectures
+        run: |
+          set -euo pipefail
+          key_root="$RUNNER_TEMP/giwifi-signing"
+          sdk_bin="$HOME/.cache/giwifi-openwrt-sdk/sdk-25.12.7/staging_dir/host/bin"
+          python3 .github/scripts/build_release_artifacts.py \
+            --jobs "$(nproc)" \
+            --apk-key "$key_root/apk/private-key.pem" \
+            --opkg-key "$key_root/opkg/key-build" \
+            --apk-tool "$sdk_bin/apk" \
+            --usign "$sdk_bin/usign"
+
+      - name: Re-verify signed artifacts with public keys only
+        run: |
+          set -euo pipefail
+          sdk_bin="$HOME/.cache/giwifi-openwrt-sdk/sdk-25.12.7/staging_dir/host/bin"
+          python3 .github/scripts/build_release_artifacts.py --verify-only \
+            --output-dir artifacts \
+            --apk-tool "$sdk_bin/apk" \
+            --usign "$sdk_bin/usign"
+
+      - name: Remove temporary release signing keys
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/giwifi-signing"
+
+      - name: Verify release asset matrix
         run: |
           set -euo pipefail
           missing=0
           for arch in $ARCH_LIST; do
             for ext in $APK_EXT $IPK_EXT; do
               f="artifacts/giwifi-portal-$PKG_VERSION-r$PKG_RELEASE-$arch.$ext"
-              if [ -f "$f" ]; then
-                echo "[OK] $f ($(stat -c%s "$f") bytes)"
-              else
-                echo "::error::missing $f"
-                missing=1
-              fi
+              if [ -f "$f" ]; then echo "[OK] $f ($(stat -c%s "$f") bytes)"; else echo "::error::missing $f"; missing=1; fi
             done
           done
           for ext in $APK_EXT $IPK_EXT; do
             f="artifacts/luci-app-giwifi-portal-$PKG_VERSION-r$PKG_RELEASE.$ext"
             if [ -f "$f" ]; then echo "[OK] $f"; else echo "::error::missing $f"; missing=1; fi
-            i18n_count=$(ls artifacts/${I18N_GLOB}*.$ext 2>/dev/null | wc -l || true)
-            if [ "$i18n_count" -ne 1 ]; then
-              echo "::error::expected exactly one luci-i18n-giwifi-portal-zh-cn-*.$ext, found $i18n_count"
-              missing=1
-            fi
+            i18n_count=$(find artifacts -maxdepth 1 -type f -name "${I18N_GLOB}*.${ext}" | wc -l)
+            if [ "$i18n_count" -ne 1 ]; then echo "::error::expected exactly one ${I18N_GLOB}*.${ext}, found $i18n_count"; missing=1; fi
           done
           f="artifacts/luci-app-giwifi-portal-$PKG_VERSION.zip"
           if [ -f "$f" ]; then echo "[OK] $f"; else echo "::error::missing $f"; missing=1; fi
-          # 不允许把 noarch/all 的旧式后端包当作 1.0.0 的发布资产（Go 后端必须按架构）。
+          # Go 后端必须按架构发布，禁止 noarch/all 旧式包混入 Release。
           for ext in apk ipk; do
-            if ls artifacts/giwifi-portal-$PKG_VERSION-r$PKG_RELEASE-all.$ext >/dev/null 2>&1; then
-              echo "::error::giwifi-portal-*-all.$ext must not be published for $PKG_VERSION (static Go binary is per-architecture)"
-              missing=1
+            if find artifacts -maxdepth 1 -type f -name "giwifi-portal-$PKG_VERSION-r$PKG_RELEASE-all.$ext" | grep -q .; then
+              echo "::error::giwifi-portal-*-all.$ext must not be published for $PKG_VERSION"; missing=1
             fi
           done
           exit $missing
 
-      - name: Generate SHA256SUMS
+      - name: Verify release checksums
         run: |
           set -euo pipefail
           cd artifacts
-          # 覆盖 1.0.0 的 apk 与 ipk 全套发布资产。
-          rm -f SHA256SUMS
-          for ext in $APK_EXT $IPK_EXT; do
-            for arch in $ARCH_LIST; do
-              sha256sum "giwifi-portal-$PKG_VERSION-r$PKG_RELEASE-$arch.$ext"
-            done >> SHA256SUMS
-            sha256sum "luci-app-giwifi-portal-$PKG_VERSION-r$PKG_RELEASE.$ext" >> SHA256SUMS
-            for f in ${I18N_GLOB}*.$ext; do
-              [ -f "$f" ] && sha256sum "$f"
-            done >> SHA256SUMS
-          done
-          sha256sum "luci-app-giwifi-portal-$PKG_VERSION.zip" >> SHA256SUMS
-          echo '--- SHA256SUMS ---'
-          cat SHA256SUMS
-          # 自校验：清单里每个文件都必须真实存在。
           sha256sum -c SHA256SUMS
 
       - name: Generate release notes with Python
@@ -143,6 +168,8 @@ jobs:
               done
             done
             printf 'artifacts/luci-app-giwifi-portal-%s.zip\n' "$PKG_VERSION"
+            printf '%s\n' 'artifacts/Packages' 'artifacts/Packages.gz' 'artifacts/Packages.sig'
+            printf '%s\n' 'artifacts/giwifi-apk-public-key.pem' 'artifacts/giwifi-opkg-key-build.pub'
             printf '%s\n' 'artifacts/SHA256SUMS'
             echo '__RELEASE_ASSETS__'
           } >> "$GITHUB_OUTPUT"

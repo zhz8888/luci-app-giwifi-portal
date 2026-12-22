@@ -26,22 +26,28 @@ uci show giwifi-portal
 ### 提示架构不支持或找不到预编译包
 
 - OpenWrt 24.10.x 使用 `opkg`，可运行 `opkg print-architecture` 或 `cat /etc/openwrt_release`（查看 `DISTRIB_ARCH`）确认 `ARCH_PACKAGES`；OpenWrt 25.12.x 使用 `apk`，可运行 `apk --print-arch` 或 `cat /etc/apk/arch`；当前预编译矩阵仅包含 `x86_64`、`aarch64_generic`、`arm_cortex-a7_neon-vfpv4`、`mipsel_24kc`、`mips64el_mips64r2`；
-- `giwifi-portal` 是架构相关 Go 二进制，不能安装其他架构的包，也不能在 24.10 上安装 25.12 的 `.apk` 或反之：24.10.x 需使用 `.ipk`（`opkg install`），25.12.x 需使用 `.apk`（`apk add --allow-untrusted`）；LuCI 与 i18n 包才是 `noarch`；
+- `giwifi-portal` 是架构相关 Go 二进制，不能安装其他架构的包，也不能在 24.10 上安装 25.12 的 `.apk` 或反之：24.10.x 需使用 `.ipk`（经已签 `Packages` 核验后 `opkg install`），25.12.x 需使用已签 `.apk`（导入项目 `giwifi-apk-public-key.pem` 后 `apk add`，无需 `--allow-untrusted`）；LuCI 与 i18n 包才是 `noarch`；
 - 其他架构请使用对应版本（24.10.x 或 25.12.x）与架构的 SDK 编译打包，或按 [BUILDING.md](BUILDING.md) 交叉编译静态 ELF，再按 [CONFIGURATION.md](CONFIGURATION.md#2-安装)「方式三：手动安装」部署。
 
 ### OpenWrt 24.10.x 无法使用 apk 安装 / 在线安装找不到 ipk
 
-- 24.10.x 尚未切换到 apk，系统固件只提供 `opkg`，所以请使用 Release 或 `artifacts/` 中的 `.ipk` 包，不要下载 `.apk`；
+- 24.10.x 尚未切换到 apk，系统固件只提供 `opkg`，所以请从 GitHub Release 附件下载 `.ipk` 包，不要下载 `.apk`；
 - 25.12.x 使用 `apk`，请使用 `.apk` 包；`scripts/install.sh` 会自动按系统上的 `apk` / `opkg` 命令选择格式与安装命令；
-- 仓库 `scripts/` 仅提供在线安装脚本；若需离线安装，请从 Release 或自行构建取得匹配版本、架构的 `.ipk`，复制到路由器后执行 `opkg install ./giwifi-portal-1.0.0-r1-<架构>.ipk ./luci-app-giwifi-portal-1.0.0-r1.ipk ./luci-i18n-giwifi-*.ipk`；没有对应架构/格式的预编译包时，请在 SDK 中自行构建，或交叉编译静态 ELF 后按 [CONFIGURATION.md](CONFIGURATION.md#2-安装) 手动部署。
+- 仓库 `scripts/` 仅提供在线安装脚本；若需离线安装，请从 Release 取得匹配版本、架构的 `.ipk`、`Packages`、`Packages.sig`、`giwifi-opkg-key-build.pub`，先用 `usign -V -m ./Packages -p ./giwifi-opkg-key-build.pub -x ./Packages.sig` 验签，再安装对应 IPK。若提示“opkg 原生验签需要 usign 工具”，执行 `opkg update && opkg install usign` 后重试；没有对应架构/格式的预编译包时，请在 SDK 中自行构建，或交叉编译静态 ELF 后按 [CONFIGURATION.md](CONFIGURATION.md#2-安装) 手动部署。
+
+### 提示签名校验失败、缺少公钥或拒绝降级
+
+- 在线安装器要求同一 GitHub Release 标签的附件提供 `SHA256SUMS`、`giwifi-apk-public-key.pem` 或 `giwifi-opkg-key-build.pub`、`Packages`、`Packages.sig`；任何一项缺失或哈希/原生签名不匹配都会在安装前中止，请使用该 Release 的完整附件，不要混用不同版本或自行改名的旧包，也不要依赖源码分支中的 `artifacts/`（该目录已被忽略，只在本地或 CI 生成）；
+- 若设备已安装更高版本的 `giwifi-portal`、`luci-app-giwifi-portal` 或中文语言包，安装器默认拒绝降级；请发布更高版本，或仅在确认风险后显式设置 `GIWIFI_ALLOW_DOWNGRADE=1`；
+- APK 验证使用路由器自带的 `apk verify`；opkg 的 Ed25519 验签由 `usign` 执行，需先在官方软件源安装该工具。
 
 ### 在线安装出现 SSL 错误或下载失败
 
-出现类似 `SSL error: error:00000005:lib(0)::reason(5)` 时，通常是当前网络的 HTTPS 证书检查或对 `raw.githubusercontent.com` 的访问被阻断，而不是插件本身故障：
+出现类似 `SSL error: error:00000005:lib(0)::reason(5)` 时，通常是当前网络的 HTTPS 证书检查或对 `raw.githubusercontent.com`（安装脚本入口）、`github.com` / Release 附件下载的访问被阻断，而不是插件本身故障：
 
 - 改用 GitHub Release 中对应格式（25.12 用 `.apk`，24.10 用 `.ipk`）的安装包手动安装，并按 Release 附带的 `SHA256SUMS` 校验；
-- 安装器不再自动回退第三方加速镜像，避免 root 安装经不可信代理下载的包。若内网已有管理员确认可信的 HTTPS 镜像，可在取得可信脚本后显式设置 `GIWIFI_BASE`；脚本仍要求 `SHA256SUMS` 完整覆盖三个包并全部校验通过；
-- 确认 `GIWIFI_REF` 指向的分支/标签的 `artifacts/` 中确实存在对应版本、架构与格式的 `.apk`/`.ipk` 以及 `SHA256SUMS`；清单缺失、缺条目或缺少 `sha256sum` 都会按设计中止安装（若产物不存在，请从源码构建）。
+- 安装器不再自动回退第三方加速镜像，避免 root 安装经不可信代理下载的包。若内网已有管理员确认可信的 HTTPS 镜像，可在取得可信脚本后显式设置 `GIWIFI_BASE`；`http://` 根地址会被直接拒绝，脚本仍要求 `SHA256SUMS` 完整覆盖安装包、公钥与签名索引并全部校验通过；
+- 确认 `GIWIFI_REF` 指向的是已成功发布的**版本标签**（默认 `v<GIWIFI_VERSION>`，例如 `v1.0.0`），且该 GitHub Release 的附件确实包含对应版本、架构与格式的已签 `.apk`/`.ipk`、两代 `Packages*`/公钥与 `SHA256SUMS`；清单缺失、缺条目、缺少 `sha256sum` 或签名不匹配都会按设计中止安装。若 Release 不存在或附件不全，请检查该标签的 Release 工作流日志；维护者重新运行发布流程后附件会发布到对应 Release，无需、也不应把产物提交回源码仓库。
 
 ### LuCI 菜单没有出现
 
