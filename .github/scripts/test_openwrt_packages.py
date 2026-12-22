@@ -462,6 +462,10 @@ def stage_sources(repo_root, sdk_dir):
 def build_env(git_mirror):
     """构造构建环境，并在配置了国内 GitHub 代理时改写 git 下载地址。"""
     env = os.environ.copy()
+    # 这些是 OpenWrt package Makefile 和 SDK 脚本自己赋值的通用变量；调用者环境里的同名值会覆盖
+    # 第三方包版本与产物名（例如 csstidy 的源码归档名），必须在传给 make 前清除。
+    for name in ("PKG_VERSION", "PKG_RELEASE", "PKG_NAME", "ARCH_LIST", "APK_EXT", "IPK_EXT", "I18N_GLOB"):
+        env.pop(name, None)
     if git_mirror:
         prefix = git_mirror.rstrip("/") + "/"
         entries = (
@@ -475,6 +479,31 @@ def build_env(git_mirror):
             env["GIT_CONFIG_VALUE_%d" % (start + offset)] = value
         env["GIT_CONFIG_COUNT"] = str(start + len(entries))
     return env
+
+
+def enable_github_api_auth(sdk_dir, env):
+    """让 SDK 的 GitHub 归档下载使用运行器令牌，避免多架构构建共享匿名 IP 每小时 60 次限额。
+
+    OpenWrt 的 dl_github_archive.py 默认不读取令牌；仅在环境中提供 GITHUB_TOKEN 时为其请求补上
+    Bearer 头，不改动 SDK 缓存内的下载内容或校验和。无令牌的本地构建仍可沿用匿名请求。
+    """
+    token = env.get("GITHUB_TOKEN")
+    if not token:
+        log("未提供 GITHUB_TOKEN，SDK 的 GitHub API 归档时间戳查询沿用匿名限额")
+        return False
+    script = sdk_dir / "scripts" / "dl_github_archive.py"
+    if not script.is_file():
+        raise BuildFailure("SDK 缺少 scripts/dl_github_archive.py，无法启用 GitHub 认证下载")
+    text = script.read_text(encoding="utf-8", errors="replace")
+    marker = "# GIWIFI_GITHUB_AUTH"
+    if marker not in text:
+        anchor = "            'User-Agent': 'OpenWrt',\n"
+        if text.count(anchor) != 1:
+            raise BuildFailure("无法识别 SDK 的 GitHub API 请求头，拒绝盲目修改下载脚本")
+        addition = anchor + "            # GIWIFI_GITHUB_AUTH：运行器令牌仅从环境读取，避免写死或泄露到日志。\n            'Authorization': 'Bearer ' + os.environ.get('GITHUB_TOKEN', ''),\n"
+        script.write_text(text.replace(anchor, addition, 1), encoding="utf-8", newline="\n")
+    log("已为 SDK 的 GitHub API 归档下载启用运行器令牌认证")
+    return True
 
 
 def build_packages(sdk_dir, repo_root, log_dir, jobs, env, go_bin):
@@ -912,6 +941,7 @@ def main(argv=None):
     sdk_dir = extract_sdk(archive, cache_dir / ("sdk-" + version + cache_suffix), sdk_file, log_dir / "extract-sdk.log")
     write_feeds_conf(sdk_dir, args.git_mirror)
     env = build_env(args.git_mirror)
+    enable_github_api_auth(sdk_dir, env)
     prepare_feeds(sdk_dir, log_dir, env)
     go_bin = prefetch_go_toolchain(sdk_dir, args.go_mirror, cache_dir, log_dir)
     stage_sources(repo_root, sdk_dir)

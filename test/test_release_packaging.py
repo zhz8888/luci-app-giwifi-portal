@@ -35,6 +35,9 @@ class ReleasePackagingTest(unittest.TestCase):
         self.assertEqual(f("luci", "luci-app-giwifi-portal-1.0.0-r1.apk", "1.0.0", "1", "apk"), "luci-app-giwifi-portal-1.0.0-r1.apk")
         self.assertEqual(f("i18n", "luci-i18n-giwifi-portal-zh-cn_0.261220.61591_all.ipk", "1.0.0", "1", "ipk"), "luci-i18n-giwifi-portal-zh-cn-0.261220.61591.ipk")
         self.assertEqual(f("i18n", "luci-i18n-giwifi-portal-zh-cn-0.261220.61591.apk", "1.0.0", "1", "apk"), "luci-i18n-giwifi-portal-zh-cn-0.261220.61591.apk")
+        # 预发布候选版的连字符只属于 PKG_VERSION，必须完整保留到统一资产名与安装器约定中。
+        self.assertEqual(f("backend", "giwifi-portal-1.0.0_rc1-r1.apk", "1.0.0_rc1", "1", "apk"), "giwifi-portal-1.0.0_rc1-r1-x86_64.apk")
+        self.assertEqual(f("luci", "luci-app-giwifi-portal_1.0.0_rc1-r1_all.ipk", "1.0.0_rc1", "1", "ipk"), "luci-app-giwifi-portal-1.0.0_rc1-r1.ipk")
 
     def test_foreign_output_directory_is_refused_without_deletion(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,8 +96,9 @@ class ReleasePackagingTest(unittest.TestCase):
 class InstallerVersionGuardTest(unittest.TestCase):
     """通过伪造 PATH 中的 apk/opkg/wget/id，端到端验证在线安装器的防降级判定。"""
 
-    VERSION = "1.0.0"
+    VERSION = "1.0.0_rc1"
     RELEASE = "1"
+    PUBLIC_TAG = "v1.0.0-rc1"
     I18N_VERSION = "0.261220.61591"
 
     def _prepare(self, root, manager="apk", installed=None):
@@ -230,7 +234,7 @@ exit 0
                 env, log, ext = self._prepare(Path(tmp), manager, {})
                 rc, output = self._run(env)
                 self.assertEqual(rc, 0, output)
-                prefix = "https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/v1.0.0/"
+                prefix = "https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/%s/" % self.PUBLIC_TAG
                 names = [
                     "giwifi-portal-%s-r%s-x86_64.%s" % (self.VERSION, self.RELEASE, ext),
                     "luci-app-giwifi-portal-%s-r%s.%s" % (self.VERSION, self.RELEASE, ext),
@@ -247,12 +251,12 @@ exit 0
     def test_release_tag_override_and_explicit_https_mirror(self):
         with tempfile.TemporaryDirectory() as tmp:
             env, log, _ = self._prepare(Path(tmp), "apk", {})
-            env["GIWIFI_REF"] = "v1.0.0-rc1"
+            env["GIWIFI_REF"] = "v1.0.0-rc2"
             rc, output = self._run(env)
             self.assertEqual(rc, 0, output)
             urls = Path(env["FAKE_URLS"]).read_text(encoding="utf-8").splitlines()
             self.assertTrue(urls)
-            self.assertTrue(all(url.startswith("https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/v1.0.0-rc1/") for url in urls))
+            self.assertTrue(all(url.startswith("https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/v1.0.0-rc2/") for url in urls))
         with tempfile.TemporaryDirectory() as tmp:
             env, log, _ = self._prepare(Path(tmp), "apk", {})
             env["GIWIFI_BASE"] = "https://mirror.example/giwifi/assets/"
@@ -305,7 +309,7 @@ exit 0
     def test_apk_older_or_equal_versions_are_allowed(self):
         installed = {
             "giwifi-portal": "0.9.9-r9",
-            "luci-app-giwifi-portal": "1.0.0-r1",
+            "luci-app-giwifi-portal": "1.0.0_rc1-r1",
             "luci-i18n-giwifi-portal-zh-cn": "0.261220.1",
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -334,7 +338,7 @@ exit 0
             rc, output = self._run(env)
             self.assertNotEqual(rc, 0)
             self.assertIn("拒绝降级", output)
-            self.assertIn("giwifi-portal 已安装 1.0.0-r2，目标 1.0.0-r1", output)
+            self.assertIn("giwifi-portal 已安装 1.0.0-r2，目标 1.0.0_rc1-r1", output)
             self.assertIn("opkg status", log.read_text(encoding="utf-8"))
             self.assertNotIn("opkg install", log.read_text(encoding="utf-8"))
             env["GIWIFI_ALLOW_DOWNGRADE"] = "1"
@@ -346,8 +350,8 @@ exit 0
 
     def test_opkg_older_and_equal_versions_are_allowed(self):
         installed = {
-            "giwifi-portal": "1.0.0-r0",
-            "luci-app-giwifi-portal": "1.0.0-r1",
+            "giwifi-portal": "0.9.9-r0",
+            "luci-app-giwifi-portal": "1.0.0_rc1-r1",
             "luci-i18n-giwifi-portal-zh-cn": "0.0.1",
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -378,7 +382,7 @@ exit 0
             # 夹具仅包含 x86_64 后端包，因此会在下载阶段失败；关键是请求的目标架构。
             self.assertNotEqual(rc, 0, output)
             urls = Path(env["FAKE_URLS"]).read_text(encoding="utf-8").splitlines()
-            backend = [u for u in urls if u.endswith(".apk") and "/giwifi-portal-1.0.0-r1-" in u]
+            backend = [u for u in urls if u.endswith(".apk") and "/giwifi-portal-1.0.0_rc1-r1-" in u]
             self.assertEqual(len(backend), 1, urls)
             self.assertTrue(backend[0].endswith("-arm_cortex-a7_neon-vfpv4.apk"), backend[0])
             self.assertNotIn("aarch64_generic", output)
@@ -446,6 +450,34 @@ exit 0
             calls = log.read_text(encoding="utf-8")
             self.assertNotIn("apk verify", calls)
             self.assertNotIn("apk add", calls)
+
+    def test_prerelease_ordering_allows_older_rc_and_refuses_newer_versions(self):
+        """候选版比较须与 apk 版本优先级一致：beta/rc0 可升级，rc2、更高发布号及正式版都高于 rc1。"""
+        cases = (
+            ("0.9.9-r0", True, "更旧的正式版可以升级"),
+            ("1.0.0_beta1-r9", True, "同主版本的更早预发布标识可以升级"),
+            ("1.0.0_rc0-r9", True, "更早的候选版即使发布号更高也仍比 rc1 旧"),
+            ("1.0.0_rc1-r0", True, "同候选版的更低发布号可以升级"),
+            ("1.0.0_rc1-r1", True, "同版本同发布号允许重装"),
+            ("1.0.0_rc1-r2", False, "同候选版的更高发布号属于降级"),
+            ("1.0.0_rc2-r1", False, "更高的候选版属于降级"),
+            ("1.0.0-r1", False, "同版本正式版高于候选版，不得用 rc1 覆盖"),
+            ("1.1.0_rc1-r1", False, "任何更高主版本的候选版也高于当前 rc1"),
+        )
+        for manager in ("apk", "opkg"):
+            for installed, allowed, label in cases:
+                with self.subTest(manager=manager, installed=installed, case=label), tempfile.TemporaryDirectory() as tmp:
+                    env, log, _ = self._prepare(Path(tmp), manager, {"giwifi-portal": installed})
+                    rc, output = self._run(env)
+                    calls = log.read_text(encoding="utf-8") if log.exists() else ""
+                    if allowed:
+                        self.assertEqual(rc, 0, output)
+                        self.assertTrue(("apk add " if manager == "apk" else "opkg install ") in calls, calls)
+                    else:
+                        self.assertNotEqual(rc, 0, output)
+                        self.assertIn("拒绝降级", output)
+                        self.assertNotIn("apk add ", calls)
+                        self.assertNotIn("opkg install ", calls)
 
     def test_opkg_signature_failure_aborts_before_install(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -547,6 +579,44 @@ class ReleaseAssetBuilderTest(unittest.TestCase):
             with self.assertRaises(self.builder.ReleaseFailure):
                 self.builder.validate_owned_output(root)
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+
+    def test_build_env_strips_generic_package_make_variables(self):
+        """调用者环境中的 PKG_VERSION 等通用变量会覆盖 csstidy 等第三方包；构建子进程环境必须剔除它们。"""
+        tool = self.builder.builder
+        saved = {name: os.environ.get(name) for name in ("PKG_VERSION", "PKG_RELEASE", "ARCH_LIST", "APK_EXT")}
+        try:
+            for name, value in saved.items():
+                os.environ[name] = "caller-poison"
+            env = tool.build_env("")
+            for name in saved:
+                self.assertNotIn(name, env)
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+    def test_sdk_github_api_download_uses_runner_token_without_literals(self):
+        """多架构构建共享匿名限额会阻断后段 SDK；仅当提供令牌时为 OpenWrt 下载脚本增加认证头，不得写死令牌。"""
+        tool = self.builder.builder
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp)
+            (sdk / "scripts").mkdir()
+            script = sdk / "scripts" / "dl_github_archive.py"
+            original = "        headers = {\n            'Accept': 'application/vnd.github.v3+json',\n            'User-Agent': 'OpenWrt',\n        }\n"
+            script.write_text(original, encoding="utf-8", newline="\n")
+            self.assertFalse(tool.enable_github_api_auth(sdk, {}))
+            self.assertEqual(script.read_text(encoding="utf-8"), original)
+            token = "fixture-token-not-real"
+            self.assertTrue(tool.enable_github_api_auth(sdk, {"GITHUB_TOKEN": token}))
+            patched = script.read_text(encoding="utf-8")
+            self.assertEqual(patched.count("# GIWIFI_GITHUB_AUTH"), 1)
+            self.assertIn("'Authorization': 'Bearer ' + os.environ.get('GITHUB_TOKEN', '')", patched)
+            self.assertIn("'User-Agent': 'OpenWrt'", patched)
+            self.assertNotIn(token, patched)
+            self.assertTrue(tool.enable_github_api_auth(sdk, {"GITHUB_TOKEN": token}))
+            self.assertEqual(script.read_text(encoding="utf-8"), patched)
 
     def test_sdk_matrix_covers_all_release_arches_with_verified_metadata(self):
         tool = self.builder.builder

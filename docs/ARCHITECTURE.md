@@ -1,11 +1,11 @@
 # 架构与工作原理
 
-本文说明 `luci-app-giwifi-portal` 1.0.0 在 OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk）上的组件划分、认证流程、守护调度与原生 ECMP 设计。安装、配置项和命令用法见 [CONFIGURATION.md](CONFIGURATION.md)，构建与测试见 [BUILDING.md](BUILDING.md)。
+本文说明 `luci-app-giwifi-portal` 1.0.0 系列（当前候选包版本 `1.0.0_rc1`，GitHub 标签 `v1.0.0-rc1`）在 OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk）上的组件划分、认证流程、守护调度与原生 ECMP 设计。安装、配置项和命令用法见 [CONFIGURATION.md](CONFIGURATION.md)，构建与测试见 [BUILDING.md](BUILDING.md)。
 
 ## 1. 设计概览
 
 - **OpenWrt 校园网认证插件**：让路由器以 WAN 侧客户端身份登录 GiWiFi Web Portal；认证成功后，经路由器转发的内网设备即可随 WAN 上网。
-- **1.0.0 后端为 Go 静态二进制**：`CGO_ENABLED=0`、`GOOS=linux`，仅使用 Go 标准库，不依赖 Python 解释器、OpenSSL 或第三方 Go 模块；Go 版本基线为 1.23，可同时由 OpenWrt 24.10.x 的 Go 1.23 与 25.12.x 的 Go 1.26 工具链构建。因此后端包与目标架构相关：24.10.x 为 `.ipk`（opkg），25.12.x 为 `.apk`（apk），每个受支持架构、每种包格式单独打包。
+- **1.0.0 系列（当前候选包版本 `1.0.0_rc1`）后端为 Go 静态二进制**：`CGO_ENABLED=0`、`GOOS=linux`，仅使用 Go 标准库，不依赖 Python 解释器、OpenSSL 或第三方 Go 模块；Go 版本基线为 1.23，可同时由 OpenWrt 24.10.x 的 Go 1.23 与 25.12.x 的 Go 1.26 工具链构建。因此后端包与目标架构相关：24.10.x 为 `.ipk`（opkg），25.12.x 为 `.apk`（apk），每个受支持架构、每种包格式单独打包。
 - **上游原始参考项目**：GiWiFi Web Portal 认证协议、UCI/CLI 行为及早期 Python 实现参考自 [shihao618/openwrt-giwifi](https://github.com/shihao618/openwrt-giwifi)。本项目是独立的 Go 重构实现；该参考项目用于追溯协议与实现来源，不是本项目的旧版本回退方案。
 - **前后端分包**：`giwifi-portal` 提供守护进程、UCI 配置与网络策略脚本；`luci-app-giwifi-portal` 提供 LuCI 页面并依赖前者；两包均兼容 OpenWrt 24.10.x 的 opkg 与 25.12.x 的 apk。
 - **无侵入的只读探测 + 明确出接口**：认证请求通过指定 Linux 网卡发出；多 WAN 场景中，账号认证使用 `SO_BINDTODEVICE` 加绑定该接口的源 IPv4，LAN 流量则由原生 ECMP 默认路由承载。

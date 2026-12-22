@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=giwifi-portal
-PKG_VERSION:=1.0.0
+PKG_VERSION:=1.0.0_rc1
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=zhz8888 <zhz1021@gmail.com>

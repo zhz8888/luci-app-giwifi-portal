@@ -27,7 +27,7 @@ const DEVICE_TYPES = [
 	[ 'android', 'Android' ]
 ];
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.0_rc1';
 
 /* 通过 ubus 查询 procd 服务状态，这是权威状态来源。 */
 const callServiceList = rpc.declare({

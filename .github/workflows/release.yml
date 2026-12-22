@@ -9,18 +9,24 @@ permissions:
   contents: write
 
 env:
+  # OpenWrt SDK 的 GitHub 归档下载会查询提交时间戳；认证令牌可避免共享匿名 IP 的每小时限额。
+  GITHUB_TOKEN: ${{ github.token }}
   # 版本与发布号必须与 openwrt/Makefile、openwrt/luci-app-giwifi-portal/Makefile、
   # LuCI 视图 VERSION 与安装脚本保持一致（test/test_luci_ui.py 会校验）。
-  PKG_VERSION: '1.0.0'
-  PKG_RELEASE: '1'
+  # OpenWrt apk 包版本不接受连字符候选标识，故包版本用 1.0.0_rc1；
+  # GitHub 标签保持常见写法 v1.0.0-rc1，由下方版本一致性步骤显式映射。
+  # 发布元数据统一用 GIWIFI_ 前缀，禁止把 PKG_VERSION/PKG_RELEASE 泄漏进 OpenWrt SDK 的 make，
+  # 否则会覆盖 csstidy 等第三方包的版本并改变其源码归档文件名与哈希。
+  GIWIFI_PKG_VERSION: '1.0.0_rc1'
+  GIWIFI_PKG_RELEASE: '1'
   # 与 README 架构表、scripts/install.sh 的架构映射一致。
   # 每项为 OpenWrt ARCH_PACKAGES（= 包文件名的架构后缀）。
-  ARCH_LIST: 'x86_64 aarch64_generic arm_cortex-a7_neon-vfpv4 mipsel_24kc mips64el_mips64r2'
+  GIWIFI_ARCH_LIST: 'x86_64 aarch64_generic arm_cortex-a7_neon-vfpv4 mipsel_24kc mips64el_mips64r2'
   # OpenWrt 25.12.x 使用 apk；OpenWrt 24.10.x 使用 opkg（.ipk）。
-  APK_EXT: 'apk'
-  IPK_EXT: 'ipk'
+  GIWIFI_APK_EXT: 'apk'
+  GIWIFI_IPK_EXT: 'ipk'
   # 与 scripts/install.sh 的 I18N_PREFIX 保持一致：每代格式恰好发布一个简体中文翻译包。
-  I18N_GLOB: 'luci-i18n-giwifi-portal-zh-cn-*'
+  GIWIFI_I18N_GLOB: 'luci-i18n-giwifi-portal-zh-cn-*'
 
 jobs:
   release:
@@ -36,6 +42,14 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install OpenWrt SDK host prerequisites
+        run: |
+          set -euo pipefail
+          # 部分目标 SDK 的设备默认包会检查 u-boot 主机工具，OpenWrt 的 prereq 会调用 PATH 上的 python3。
+          # 必须向 setup-python 提供的这个 Python 安装 setuptools；系统 apt 包在托管 Python 前不生效。
+          python3 -m pip install --disable-pip-version-check setuptools
+          python3 -c 'import setuptools; print("setuptools", setuptools.__version__)'
+
       - name: Verify version consistency
         run: |
           set -euo pipefail
@@ -46,11 +60,13 @@ jobs:
           view=$(tr -d '\r' < \
             openwrt/luci-app-giwifi-portal/htdocs/luci-static/resources/view/network/giwifi.js \
             | sed -n "s/^const VERSION = '\(.*\)';$/\1/p" | head -n1)
-          echo "backend=$backend luci=$luci view=$view tag=$GITHUB_REF_NAME"
-          test "$backend" = "$PKG_VERSION"
-          test "$luci" = "$PKG_VERSION"
-          test "$view" = "$PKG_VERSION"
-          test "$GITHUB_REF_NAME" = "v$PKG_VERSION"
+          # apk 包版本仅接受下划线候选标识（1.0.0_rc1-r1），GitHub 标签使用连字符（v1.0.0-rc1）。
+          tag_version=$(printf '%s' "$GIWIFI_PKG_VERSION" | sed 's/_rc\([0-9][0-9]*\)$/-rc\1/')
+          echo "backend=$backend luci=$luci view=$view package_version=$GIWIFI_PKG_VERSION tag_version=$tag_version tag=$GITHUB_REF_NAME"
+          test "$backend" = "$GIWIFI_PKG_VERSION"
+          test "$luci" = "$GIWIFI_PKG_VERSION"
+          test "$view" = "$GIWIFI_PKG_VERSION"
+          test "$GITHUB_REF_NAME" = "v$tag_version"
           # 后端 Go 版本基线必须兼容 24.10（Go 1.23）；同时兼容 25.12 默认 Go 1.26。
           awk '/^go 1\./ { split($2, v, "."); if (v[1] + 0 != 1 || v[2] + 0 > 23) { print "go.mod requires Go newer than 1.23: " $0 > "/dev/stderr"; exit 1 } }' go.mod
 
@@ -117,24 +133,24 @@ jobs:
         run: |
           set -euo pipefail
           missing=0
-          for arch in $ARCH_LIST; do
-            for ext in $APK_EXT $IPK_EXT; do
-              f="artifacts/giwifi-portal-$PKG_VERSION-r$PKG_RELEASE-$arch.$ext"
+          for arch in $GIWIFI_ARCH_LIST; do
+            for ext in $GIWIFI_APK_EXT $GIWIFI_IPK_EXT; do
+              f="artifacts/giwifi-portal-$GIWIFI_PKG_VERSION-r$GIWIFI_PKG_RELEASE-$arch.$ext"
               if [ -f "$f" ]; then echo "[OK] $f ($(stat -c%s "$f") bytes)"; else echo "::error::missing $f"; missing=1; fi
             done
           done
-          for ext in $APK_EXT $IPK_EXT; do
-            f="artifacts/luci-app-giwifi-portal-$PKG_VERSION-r$PKG_RELEASE.$ext"
+          for ext in $GIWIFI_APK_EXT $GIWIFI_IPK_EXT; do
+            f="artifacts/luci-app-giwifi-portal-$GIWIFI_PKG_VERSION-r$GIWIFI_PKG_RELEASE.$ext"
             if [ -f "$f" ]; then echo "[OK] $f"; else echo "::error::missing $f"; missing=1; fi
-            i18n_count=$(find artifacts -maxdepth 1 -type f -name "${I18N_GLOB}*.${ext}" | wc -l)
-            if [ "$i18n_count" -ne 1 ]; then echo "::error::expected exactly one ${I18N_GLOB}*.${ext}, found $i18n_count"; missing=1; fi
+            i18n_count=$(find artifacts -maxdepth 1 -type f -name "${GIWIFI_I18N_GLOB}*.${ext}" | wc -l)
+            if [ "$i18n_count" -ne 1 ]; then echo "::error::expected exactly one ${GIWIFI_I18N_GLOB}*.${ext}, found $i18n_count"; missing=1; fi
           done
-          f="artifacts/luci-app-giwifi-portal-$PKG_VERSION.zip"
+          f="artifacts/luci-app-giwifi-portal-$GIWIFI_PKG_VERSION.zip"
           if [ -f "$f" ]; then echo "[OK] $f"; else echo "::error::missing $f"; missing=1; fi
           # Go 后端必须按架构发布，禁止 noarch/all 旧式包混入 Release。
           for ext in apk ipk; do
-            if find artifacts -maxdepth 1 -type f -name "giwifi-portal-$PKG_VERSION-r$PKG_RELEASE-all.$ext" | grep -q .; then
-              echo "::error::giwifi-portal-*-all.$ext must not be published for $PKG_VERSION"; missing=1
+            if find artifacts -maxdepth 1 -type f -name "giwifi-portal-$GIWIFI_PKG_VERSION-r$GIWIFI_PKG_RELEASE-all.$ext" | grep -q .; then
+              echo "::error::giwifi-portal-*-all.$ext must not be published for $GIWIFI_PKG_VERSION"; missing=1
             fi
           done
           exit $missing
@@ -156,18 +172,18 @@ jobs:
           set -euo pipefail
           {
             echo 'files<<__RELEASE_ASSETS__'
-            for ext in "$APK_EXT" "$IPK_EXT"; do
-              for arch in $ARCH_LIST; do
-                printf 'artifacts/giwifi-portal-%s-r%s-%s.%s\n' "$PKG_VERSION" "$PKG_RELEASE" "$arch" "$ext"
+            for ext in "$GIWIFI_APK_EXT" "$GIWIFI_IPK_EXT"; do
+              for arch in $GIWIFI_ARCH_LIST; do
+                printf 'artifacts/giwifi-portal-%s-r%s-%s.%s\n' "$GIWIFI_PKG_VERSION" "$GIWIFI_PKG_RELEASE" "$arch" "$ext"
               done
-              printf 'artifacts/luci-app-giwifi-portal-%s-r%s.%s\n' "$PKG_VERSION" "$PKG_RELEASE" "$ext"
-              for f in artifacts/${I18N_GLOB}*.${ext}; do
+              printf 'artifacts/luci-app-giwifi-portal-%s-r%s.%s\n' "$GIWIFI_PKG_VERSION" "$GIWIFI_PKG_RELEASE" "$ext"
+              for f in artifacts/${GIWIFI_I18N_GLOB}*.${ext}; do
                 if [ -f "$f" ]; then
                   printf '%s\n' "$f"
                 fi
               done
             done
-            printf 'artifacts/luci-app-giwifi-portal-%s.zip\n' "$PKG_VERSION"
+            printf 'artifacts/luci-app-giwifi-portal-%s.zip\n' "$GIWIFI_PKG_VERSION"
             printf '%s\n' 'artifacts/Packages' 'artifacts/Packages.gz' 'artifacts/Packages.sig'
             printf '%s\n' 'artifacts/giwifi-apk-public-key.pem' 'artifacts/giwifi-opkg-key-build.pub'
             printf '%s\n' 'artifacts/SHA256SUMS'
@@ -179,6 +195,8 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: GiWiFi LuCI ${{ github.ref_name }} 发布说明
+          # 标签或版本号带连字符时（如 v1.0.0-rc1）自动标记为预发布，正式版标签保持正式发布。
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body_path: release-notes.md
           files: ${{ steps.release_assets.outputs.files }}
           fail_on_unmatched_files: true

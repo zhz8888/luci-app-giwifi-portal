@@ -17,7 +17,7 @@
 - `internal/netstate`：调用 `ip`、`ubus`、`ifdown/ifup`、`ping` 查询并恢复接口；argv 执行且逐条超时，接口名白名单校验。
 - `internal/logfile`：认证日志的脱敏、净化、限长、追加、跨进程锁、原子裁剪与读取；固定 UTC+8、权限 0600，I/O 失败静默不影响认证。
 - `internal/daemon`：CLI 子命令、Portal 登录/注销/查询协议编排、强制重登、换绑、退避、定时任务、重登队列与 watchdog、UA3F UA 同步。
-- `internal/version`：版本变量，由 `-ldflags` 注入；本地脚本默认 `1.0.0`，`--version` 输出 `giwifi-portal <版本>`。
+- `internal/version`：版本变量，由 `-ldflags` 注入；本地脚本默认 `1.0.0_rc1`，`--version` 输出 `giwifi-portal <版本>`。
 - `configs/giwifi-portal`：默认 UCI 模板；其中 `status`、`log` 占位段供 LuCI 的 `DummyValue` 承载，后端忽略它们但不要删除。
 - `openwrt/Makefile` 与 `openwrt/files/`：后端 SDK 包定义、procd init、原生 ECMP 策略 `giwifi-policy`、hotplug 与 sysctl 模板。
 - `openwrt/luci-app-giwifi-portal/`：LuCI 视图 `htdocs/luci-static/resources/view/network/giwifi.js`、菜单/ACL JSON、`po/` 翻译与包定义。

@@ -79,8 +79,6 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("config status 'status'", config)
         self.assertIn("config log 'log'", config)
 
-    def test_versions_are_consistent(self):
-        """验证后端 Makefile、LuCI Makefile 与前端视图版本一致。"""
     def test_ecmp_policy_ownership_and_nonblocking_safety(self):
         """验证 ECMP 只管理标记路由、备份恢复原始默认路由且锁不丢事件。"""
         script = (ROOT / "openwrt" / "files" / "giwifi-policy").read_text(encoding="utf-8")
@@ -182,23 +180,41 @@ class LuCIPackageTest(unittest.TestCase):
                        "internal/version.Version", "netgo osusergo", "trimpath", "buildvcs=false"):
             self.assertIn(marker, sh_text)
             self.assertIn(marker, ps_text)
-    def test_versions_are_1_0_0_everywhere(self):
-        """验证 1.0.0 版本号在安装与构建脚本及文档资产引用中一致。"""
-        # 版本防漂移检查：三个包/视图版本与安装、构建脚本必须一致，否则发布资产会错配。
+    def test_current_release_baseline_versions_are_consistent_everywhere(self):
+        """验证当前候选版基线在 Makefile、脚本、工作流和文档资产命名中一致，防止候选版被标成正式版。"""
+        # OpenWrt apk 仅接受下划线候选标识；GitHub 标签保持连字符，两者由工作流与安装器显式映射。
+        expected = "1.0.0_rc1"
+        public_tag = "v1.0.0-rc1"
+        full_version = "1.0.0_rc1-r1"
         backend = pkg_version(BACKEND_MAKEFILE)
         ui = pkg_version(UI / "Makefile")
         view = re.search(r"const VERSION = '([^']+)'",
                          VIEW.read_text(encoding="utf-8")).group(1)
-        self.assertEqual(backend, "1.0.0")
-        self.assertEqual(ui, "1.0.0")
-        self.assertEqual(view, "1.0.0")
+        self.assertEqual(backend, expected)
+        self.assertEqual(ui, expected)
+        self.assertEqual(view, expected)
         for script in (INSTALL_ONLINE, BUILD_SH, BUILD_PS1):
             text = script.read_text(encoding="utf-8")
-            self.assertIn("1.0.0", text, "%s must reference 1.0.0" % script)
+            self.assertIn(expected, text, "%s must reference %s" % (script, expected))
             # 安装与构建脚本不得引用上游历史 2.1.20 资产；历史 Python 实现仅作为测试夹具存在。
             offending = [line for line in text.splitlines() if "2.1.20" in line]
             self.assertEqual(offending, [],
                              "%s must not reference upstream legacy 2.1.20 assets" % script)
+        release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("  GIWIFI_PKG_VERSION: '%s'" % expected, release_text)
+        self.assertNotIn("\n  PKG_VERSION:", release_text)
+        self.assertNotIn("\n  PKG_RELEASE:", release_text)
+        self.assertNotIn("\n  ARCH_LIST:", release_text)
+        self.assertIn("tag_version=$(printf '%s' \"$GIWIFI_PKG_VERSION\" | sed 's/_rc\\([0-9][0-9]*\\)$/-rc\\1/')", release_text)
+        self.assertIn('test "$GITHUB_REF_NAME" = "v$tag_version"', release_text)
+        self.assertIn("TAG_VERSION=$(printf '%s' \"$VERSION\" | sed 's/_rc\\([0-9][0-9]*\\)$/-rc\\1/')", INSTALL_ONLINE.read_text(encoding="utf-8"))
+        for rel_path in ("README.md", "docs/BUILDING.md", "docs/CONFIGURATION.md"):
+            doc = (ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIn(full_version, doc, rel_path)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("当前为候选版（Pre-release）", readme)
+        self.assertIn("内置候选包版本 `1.0.0_rc1`，默认标签为映射后的 `v1.0.0-rc1`", readme)
+        self.assertIn(public_tag, readme)
 
     def test_online_install_script_is_go_only(self):
         """验证仅保留的在线安装脚本不依赖 Python 运行时并支持双版本包管理器。"""
@@ -229,7 +245,8 @@ class LuCIPackageTest(unittest.TestCase):
         # 自定义镜像根必须为 HTTPS；不可因一次错配把清单与安装包一起暴露给明文中间人。
         self.assertIn('https://?*) ;;', text)
         # 默认资产来自版本标签对应的 GitHub Release 附件，不再从分支 raw/artifacts 取包。
-        self.assertIn('REF="${GIWIFI_REF:-v$VERSION}"', text)
+        self.assertIn('REF="${GIWIFI_REF:-v$TAG_VERSION}"', text)
+        self.assertIn("TAG_VERSION=$(printf '%s' \"$VERSION\" | sed 's/_rc\\([0-9][0-9]*\\)$/-rc\\1/')", text)
         self.assertIn('DEFAULT_BASE="https://github.com/$REPO/releases/download/$REF"', text)
         self.assertIn('validate_token GIWIFI_REF "$REF"', text)
         self.assertNotIn("raw.githubusercontent.com/$REPO/$REF/artifacts", text)
@@ -270,6 +287,11 @@ class LuCIPackageTest(unittest.TestCase):
             "uses: softprops/action-gh-release@v3",
             "files: ${{ steps.release_assets.outputs.files }}",
             "fail_on_unmatched_files: true",
+            "prerelease: ${{ contains(github.ref_name, '-') }}",
+            "Install OpenWrt SDK host prerequisites",
+            "python3 -m pip install --disable-pip-version-check setuptools",
+            "import setuptools",
+            "GITHUB_TOKEN: ${{ github.token }}",
         ):
             self.assertIn(marker, text)
         for forbidden in ("git add", "git commit", "git push", "HEAD:main", "workflow_dispatch:", "Commit verified artifacts"):
@@ -328,12 +350,12 @@ class LuCIPackageTest(unittest.TestCase):
             "mips64el_mips64r2",
         ]
         env = os.environ.copy()
-        for name in ("PKG_VERSION", "PKG_RELEASE", "ARCH_LIST"):
+        for name in ("GIWIFI_PKG_VERSION", "GIWIFI_PKG_RELEASE", "GIWIFI_ARCH_LIST"):
             env.pop(name, None)
         env.update({
-            "PKG_VERSION": "1.0.0",
-            "PKG_RELEASE": "1",
-            "ARCH_LIST": " ".join(arches),
+            "GIWIFI_PKG_VERSION": "1.0.0_rc1",
+            "GIWIFI_PKG_RELEASE": "1",
+            "GIWIFI_ARCH_LIST": " ".join(arches),
             "PYTHONDONTWRITEBYTECODE": "1",
         })
         with tempfile.TemporaryDirectory() as tmp:
@@ -348,8 +370,11 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertTrue(notes.endswith("\n"))
         self.assertNotIn("\r", notes)
         for marker in (
-            "# GiWiFi LuCI v1.0.0 发布说明",
-            "当前发布号为 **1.0.0-r1**",
+            "# GiWiFi LuCI v1.0.0-rc1 候选版发布说明",
+            "当前发布号为 **1.0.0_rc1-r1**",
+            "候选版（Pre-release）声明",
+            "GitHub Release 会被标记为预发布，不会被设为 Latest 正式版",
+            "真实设备兼容性与稳定性验收",
             "## 版本亮点",
             "## 发布包清单",
             "## 架构对应关系",
@@ -376,14 +401,14 @@ class LuCIPackageTest(unittest.TestCase):
         ):
             self.assertIn(marker, notes)
         for arch in arches:
-            self.assertIn("`giwifi-portal-1.0.0-r1-%s.apk`" % arch, notes)
-            self.assertIn("`giwifi-portal-1.0.0-r1-%s.ipk`" % arch, notes)
+            self.assertIn("`giwifi-portal-1.0.0_rc1-r1-%s.apk`" % arch, notes)
+            self.assertIn("`giwifi-portal-1.0.0_rc1-r1-%s.ipk`" % arch, notes)
         for marker in (
-            "`luci-app-giwifi-portal-1.0.0-r1.apk`",
-            "`luci-app-giwifi-portal-1.0.0-r1.ipk`",
+            "`luci-app-giwifi-portal-1.0.0_rc1-r1.apk`",
+            "`luci-app-giwifi-portal-1.0.0_rc1-r1.ipk`",
             "`luci-i18n-giwifi-*.apk`",
             "`luci-i18n-giwifi-*.ipk`",
-            "`luci-app-giwifi-portal-1.0.0.zip`",
+            "`luci-app-giwifi-portal-1.0.0_rc1.zip`",
             "`SHA256SUMS`",
         ):
             self.assertIn(marker, notes)
@@ -401,7 +426,7 @@ class LuCIPackageTest(unittest.TestCase):
     def test_release_notes_generator_defaults_and_validation(self):
         """验证脚本可从 Makefile 读取默认版本，并拒绝未知架构。"""
         env = os.environ.copy()
-        for name in ("PKG_VERSION", "PKG_RELEASE", "ARCH_LIST"):
+        for name in ("GIWIFI_PKG_VERSION", "GIWIFI_PKG_RELEASE", "GIWIFI_ARCH_LIST"):
             env.pop(name, None)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         proc = subprocess.run(
@@ -409,11 +434,11 @@ class LuCIPackageTest(unittest.TestCase):
             env=env, capture_output=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
         notes = proc.stdout.decode("utf-8")
-        self.assertIn("# GiWiFi LuCI v1.0.0 发布说明", notes)
+        self.assertIn("# GiWiFi LuCI v1.0.0-rc1 候选版发布说明", notes)
         self.assertEqual(notes.count("| `arm_cortex-a7_neon-vfpv4` |"), 1)
 
         invalid_env = env.copy()
-        invalid_env["ARCH_LIST"] = "unknown_arch"
+        invalid_env["GIWIFI_ARCH_LIST"] = "unknown_arch"
         invalid = subprocess.run(
             [sys.executable, str(RELEASE_NOTES_SCRIPT)],
             env=invalid_env, capture_output=True, timeout=30)
@@ -421,6 +446,20 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertEqual(invalid.stdout, b"")
         self.assertIn("不支持的架构", invalid.stderr.decode("utf-8", "replace"))
         self.assertIn("unknown_arch", invalid.stderr.decode("utf-8", "replace"))
+
+    def test_release_notes_for_stable_version_has_no_prerelease_warning(self):
+        """正式版号的发布说明不得保留候选版声明或预发布标记，防止 GA 发布被误标。"""
+        env = os.environ.copy()
+        env.update({"GIWIFI_PKG_VERSION": "1.0.0", "GIWIFI_PKG_RELEASE": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+        proc = subprocess.run([sys.executable, str(RELEASE_NOTES_SCRIPT)], env=env,
+                              capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        notes = proc.stdout.decode("utf-8")
+        self.assertIn("# GiWiFi LuCI v1.0.0 发布说明", notes)
+        self.assertIn("当前发布号为 **1.0.0-r1**", notes)
+        self.assertIn("`giwifi-portal-1.0.0-r1-x86_64.apk`", notes)
+        self.assertNotIn("候选版", notes)
+        self.assertNotIn("Pre-release", notes)
 
     def test_text_files_use_lf_line_endings(self):
         """验证 .gitattributes 强制 LF，且仓库文本文件均使用 LF 换行。"""

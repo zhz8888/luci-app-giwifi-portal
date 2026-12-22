@@ -40,7 +40,7 @@ function Show-Usage {
 
 环境变量（均可选，默认值如下）：
   PKG_NAME=giwifi-portal
-  PKG_VERSION=1.0.0
+  PKG_VERSION=1.0.0_rc1
   GO=go                  GOFMT=gofmt
   GOOS / GOARCH         默认取 go env GOOS / go env GOARCH
   GOARM / GOMIPS / GOMIPS64
@@ -100,7 +100,7 @@ foreach ($action in $actionList) {
 }
 
 $PkgName = Get-EnvOrDefault 'PKG_NAME' 'giwifi-portal'
-$PkgVersion = Get-EnvOrDefault 'PKG_VERSION' '1.0.0'
+$PkgVersion = Get-EnvOrDefault 'PKG_VERSION' '1.0.0_rc1'
 $GoPkg = Get-EnvOrDefault 'GO_PKG' 'github.com/zhz8888/luci-app-giwifi-portal'
 $Go = Get-EnvOrDefault 'GO' 'go'
 $GoFmt = Get-EnvOrDefault 'GOFMT' 'gofmt'
