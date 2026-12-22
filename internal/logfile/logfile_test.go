@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // fixedNow 返回注入用固定时钟：北京时间 2026-12-17 20:30:00。
@@ -245,6 +246,36 @@ func TestFormatLineSanitizesAndLimitsFields(t *testing.T) {
 	}
 	if !strings.Contains(got, "…") || !strings.Contains(got, "第一行 [伪造] 成功") {
 		t.Fatalf("净化或截断结果不符: %q", got)
+	}
+}
+
+// TestSanitizeLogFieldHonorsExactByteBudget 校验含多字节字符截断时输出仍严格不超过字节预算。
+func TestSanitizeLogFieldHonorsExactByteBudget(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		maxBytes int
+	}{
+		{"ascii-overflow", strings.Repeat("x", 2200), maxInfoBytes},
+		{"chinese-boundary", strings.Repeat("测", 800) + "ab", maxInfoBytes},
+		{"small-budget-4byte-rune", "测", 1},
+		{"small-budget-2", "ab", 2},
+		{"label-budget-emoji", strings.Repeat("x", 319) + "😀", maxLabelBytes},
+		{"action-budget", strings.Repeat("x", maxActionBytes+3), maxActionBytes},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeLogField(tc.input, tc.maxBytes)
+			if !utf8.ValidString(got) {
+				t.Fatalf("截断结果不是合法 UTF-8: %q", got)
+			}
+			if len(got) > tc.maxBytes {
+				t.Fatalf("字节预算 %d 被突破: len=%d %q", tc.maxBytes, len(got), got)
+			}
+		})
+	}
+	if got := sanitizeLogField(strings.Repeat("x", maxInfoBytes), maxInfoBytes); got != strings.Repeat("x", maxInfoBytes) {
+		t.Fatalf("恰好占满预算且无需截断的内容不应变化: len=%d", len(got))
 	}
 }
 

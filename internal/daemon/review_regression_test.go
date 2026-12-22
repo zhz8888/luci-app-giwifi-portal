@@ -202,7 +202,7 @@ func TestWatchdogStartupDeliversPendingTrigger(t *testing.T) {
 	}
 }
 
-// TestDaemonProcessArgsExactCommand 校验守护判定只接受 basename=giwifi-portal 且首参为 run 的进程。
+// TestDaemonProcessArgsExactCommand 校验守护判定只接受 basename=giwifi-portal 且显式 run 或无参默认 run 的进程。
 func TestDaemonProcessArgsExactCommand(t *testing.T) {
 	cases := []struct {
 		args []string
@@ -213,7 +213,9 @@ func TestDaemonProcessArgsExactCommand(t *testing.T) {
 		{[]string{"/tmp/run/giwifi-portal", "run"}, true},
 		{[]string{"/usr/bin/giwifi-portal", "login", "run"}, false},
 		{[]string{"/tmp/run/giwifi-portal", "login"}, false},
-		{[]string{"/usr/bin/giwifi-portal"}, false},
+		{[]string{"/usr/bin/giwifi-portal"}, true},
+		{[]string{"giwifi-portal"}, true},
+		{[]string{"/usr/bin/giwifi-portal", "--version"}, false},
 		{[]string{"/bin/sh", "-c", "giwifi-portal", "run"}, false},
 		{[]string{"/usr/bin/giwifi-portal-helper", "run"}, false},
 		{[]string{"/usr/bin/giwifi-portal", "run"}, true},

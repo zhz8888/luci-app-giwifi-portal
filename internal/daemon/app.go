@@ -291,17 +291,20 @@ func exitError(err error) bool {
 }
 
 // daemonProcessArgs 判断 /proc/<pid>/cmdline 的参数数组是否属于真正的守护进程：
-// argv[0] 的可执行文件 basename 必须是 giwifi-portal，且首个参数恰为 run。
+// argv[0] 的可执行文件 basename 必须是 giwifi-portal，且未传子命令（默认 run）或首个参数恰为 run。
 // 不能用整条 cmdline 的子串/正则匹配，否则 `giwifi-portal login run`（账号标识叫 run）
 // 或路径含 /run/ 的其他进程都会被误认为守护进程。
 func daemonProcessArgs(args []string) bool {
-	if len(args) < 2 {
+	if len(args) < 1 {
 		return false
 	}
-	return filepath.Base(args[0]) == "giwifi-portal" && args[1] == "run"
+	if filepath.Base(args[0]) != "giwifi-portal" {
+		return false
+	}
+	return len(args) == 1 || args[1] == "run"
 }
 
-// daemonRunning 扫描 /proc 查找已在运行的 giwifi-portal run（非 Linux 没有 /proc 返回 false）。
+// daemonRunning 扫描 /proc 查找已在运行的 giwifi-portal（无参默认 run 或显式 run；非 Linux 没有 /proc 返回 false）。
 func daemonRunning() bool {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {

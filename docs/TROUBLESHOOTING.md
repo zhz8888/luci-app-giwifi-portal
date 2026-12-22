@@ -57,7 +57,7 @@ uci show giwifi-portal
 
 ### 界面显示英文而不是中文
 
-手动部署静态 ELF 时不会编译 `po/` 翻译；请安装对应的 `luci-i18n-giwifi-zh-cn` 发布包（与系统匹配的 `.apk` 或 `.ipk`），或在已配置好 LuCI feed 的对应版本 SDK 中编译 i18n 包。浏览器/系统语言不在支持的中文区域时也可能回退英文。
+手动部署静态 ELF 时不会编译 `po/` 翻译；请安装对应的 `luci-i18n-giwifi-portal-zh-cn` 发布包（与系统匹配的 `.apk` 或 `.ipk`），或在已配置好 LuCI feed 的对应版本 SDK 中编译 i18n 包。浏览器/系统语言不在支持的中文区域时也可能回退英文。
 
 
 ## 3. ECMP 与多 WAN 问题

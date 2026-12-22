@@ -156,6 +156,49 @@ func TestRouteDev(t *testing.T) {
 	}
 }
 
+// TestRouteDevIPv6LiteralUsesIPv6 校验 IPv6 字面量 Portal 主机按 IPv6 路由表查询出接口。
+func TestRouteDevIPv6LiteralUsesIPv6(t *testing.T) {
+	var gotArgs []string
+	n, _, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		gotArgs = append([]string(nil), args...)
+		return []byte("2001:db8::1 from :: dev mwan2 src 2001:db8::2 metric 1024\n"), nil
+	})
+	dev, available := n.RouteDev(context.Background(), "2001:db8::1", "mwan2")
+	if !available || dev != "mwan2" {
+		t.Fatalf("RouteDev IPv6 = (%q,%v)，期望 (mwan2,true)", dev, available)
+	}
+	want := "ip -6 route get 2001:db8::1 oif mwan2"
+	if strings.Join(append([]string{"ip"}, gotArgs...), " ") != want {
+		t.Fatalf("argv = %v，期望 %q", gotArgs, want)
+	}
+}
+
+// TestIfaceReadyIPv6PortalLiteral 校验 IPv6 字面量 base_url 在 IPv6 路由存在时接口可判定就绪。
+func TestIfaceReadyIPv6PortalLiteral(t *testing.T) {
+	var queries []string
+	n, _, dir := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		queries = append(queries, joined)
+		switch {
+		case strings.HasPrefix(joined, "-6 route get 2001:db8::1 oif mwan2"):
+			return []byte("2001:db8::1 from :: dev mwan2 src 2001:db8::2 metric 1024\n"), nil
+		case strings.Contains(joined, "route show default"):
+			return []byte("default via 10.50.0.1 dev mwan2\n"), nil
+		case strings.Contains(joined, "neigh show dev mwan2"):
+			return []byte("10.50.0.1 dev mwan2 lladdr aa:bb:cc:dd:ee:ff REACHABLE\n"), nil
+		case strings.HasPrefix(joined, "-4 route get "):
+			t.Errorf("IPv6 字面量不应使用 IPv4 路由查询: %s", joined)
+			return nil, errors.New("unexpected IPv4 route query")
+		}
+		return nil, nil
+	})
+	makeIface(t, dir, "mwan2", "aa:bb:cc:dd:ee:ff")
+	ready, why := n.IfaceReady(context.Background(), "mwan2", "https://[2001:db8::1]:8443")
+	if !ready {
+		t.Fatalf("IPv6 字面量 Portal 在存在 IPv6 路由时应就绪: why=%q queries=%v", why, queries)
+	}
+}
+
 // TestRouteDevNoRouteAndMissingCommand 验证路由设备无路由与缺失命令相关行为。
 func TestRouteDevNoRouteAndMissingCommand(t *testing.T) {
 	n, _, _ := newFakeNetState(t, func(name string, args []string) ([]byte, error) {
