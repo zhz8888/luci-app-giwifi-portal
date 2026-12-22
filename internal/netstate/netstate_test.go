@@ -980,20 +980,31 @@ func TestRunCommandMissingBinary(t *testing.T) {
 	}
 }
 
-// TestRunCommandCapturesStderr 验证运行命令捕获标准错误相关行为。
+// TestRunCommandCapturesStderr 验证运行命令捕获标准错误、退出码与错误包装。
 func TestRunCommandCapturesStderr(t *testing.T) {
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("环境没有 go 命令")
+	// 同一测试二进制充当子进程：带标记环境变量时写入 stderr 后以非零退出。
+	if os.Getenv("GIWIFI_NETSTATE_HELPER") == "1" {
+		_, _ = fmt.Fprint(os.Stderr, "stderr-marker")
+		os.Exit(7)
 	}
-	_, err := runCommand(context.Background(), 30*time.Second, "go", "env", "GOWORK_BAD_VAR_XYZ")
-	if err != nil {
-		var ce *CmdError
-		if !errors.As(err, &ce) {
-			t.Fatalf("错误类型 = %T，期望 *CmdError", err)
-		}
-		if ce.Name != "go" {
-			t.Fatalf("CmdError.Name = %q", ce.Name)
-		}
+	t.Setenv("GIWIFI_NETSTATE_HELPER", "1")
+	_, err := runCommand(context.Background(), 30*time.Second, os.Args[0], "-test.run=^TestRunCommandCapturesStderr$")
+	if err == nil {
+		t.Fatal("辅助进程非零退出时 runCommand 必须返回错误")
+	}
+	var ce *CmdError
+	if !errors.As(err, &ce) {
+		t.Fatalf("错误类型 = %T，期望 *CmdError", err)
+	}
+	if ce.Name != os.Args[0] {
+		t.Fatalf("CmdError.Name = %q，期望 %q", ce.Name, os.Args[0])
+	}
+	if !strings.Contains(ce.Stderr, "stderr-marker") {
+		t.Fatalf("CmdError.Stderr = %q，缺少子进程 stderr 标记", ce.Stderr)
+	}
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 7 {
+		t.Fatalf("错误链应保留退出码 7 的 *exec.ExitError: %v", err)
 	}
 }
 

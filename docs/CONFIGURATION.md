@@ -85,7 +85,7 @@ curl -fsSL https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main
 | `GIWIFI_VERSION` / `GIWIFI_RELEASE` | 覆盖脚本内置的包版本/发布号 |
 | `GIWIFI_ALLOW_DOWNGRADE` | 默认 `0`：已装任一同名包版本高于目标时拒绝安装；仅显式设为 `1` 才允许降级并打印警告 |
 
-脚本会先校验 `GIWIFI_REF` 标签仅含安全字符；若 Release 或 `SHA256SUMS` 尚未发布、下载返回失败，脚本会立即中止而不会回退到源码分支。安装前强制下载并解析 `SHA256SUMS`：三个包、公钥、`Packages` 与 `Packages.sig` 缺任一条目、校验工具缺失或哈希不匹配都会失败退出；随后执行原生签名验证（opkg 需要 `usign`，缺失时安全中止并提示先从官方源安装）。下载目录由 `mktemp -d` 创建为 root 私有的随机目录，最终只安装明确列出并经原生验签的三个文件。APK 会在 `/etc/apk/keys/giwifi-portal.pem` 安装项目公钥后按原生信任链安装。脚本默认拒绝已装版本高于目标版本的降级。`GIWIFI_I18N_VERSION` 默认由清单中唯一的 `luci-i18n-giwifi-portal-zh-cn-<版本>.<ext>` 条目推导。未知架构会打印支持表并失败。执行前建议先下载并阅读脚本内容；默认从 `github.com` 的 Release 地址下载，`GIWIFI_BASE` 只接受可信的 HTTPS 镜像，脚本会拒绝 `http://` 根地址。
+脚本会先校验 `GIWIFI_REF` 标签仅含安全字符；若 Release 或 `SHA256SUMS` 尚未发布、下载返回失败，脚本会立即中止而不会回退到源码分支。安装前强制下载并解析 `SHA256SUMS`：三个包、公钥、`Packages` 与 `Packages.sig` 缺任一条目、校验工具缺失或哈希不匹配都会失败退出；随后先要求下载的 APK/opkg 公钥文件 SHA-256 与脚本内置的仓库公钥指纹一致，再执行原生签名验证（opkg 需要 `usign`，缺失时安全中止并提示先从官方源安装）。下载目录由 `mktemp -d` 创建为 root 私有的随机目录，最终只安装明确列出并经原生验签的三个文件。APK 会在 `/etc/apk/keys/giwifi-portal.pem` 安装项目公钥后按原生信任链安装。脚本默认拒绝已装版本高于目标版本的降级。`GIWIFI_I18N_VERSION` 默认由清单中唯一的 `luci-i18n-giwifi-portal-zh-cn-<版本>.<ext>` 条目推导。未知架构会打印支持表并失败。执行前建议先下载并阅读脚本内容；默认从 `github.com` 的 Release 地址下载，`GIWIFI_BASE` 只接受可信的 HTTPS 镜像，脚本会拒绝 `http://` 根地址。
 
 如果出现：
 

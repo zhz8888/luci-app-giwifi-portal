@@ -309,7 +309,7 @@ python3 scripts/sign_openwrt.py verify --dir dist/signed/24.10.8
 
 路由器信任与安装方式：OpenWrt 25.12 将 [APK 公钥](../keys/apk/public-key.pem) 放到 `/etc/apk/keys/` 后，匹配架构的已签 APK 可由 `apk add` 按原生信任链校验；OpenWrt 24.10 将 [usign 公钥](../keys/opkg/key-build.pub) 内容安装为 `/etc/opkg/keys/<usign 指纹>`，并让 opkg 使用包含 `Packages.sig` 的软件源。`dist/signed/` 与 `artifacts/` 都是被忽略的本地/CI 输出，签名后的发布资产仅作为 GitHub Release 附件上传；不要提交私钥、软件包、索引或本机构建目录。
 
-实际发布时不再需要人工逐个改名或手工拼装：`scripts/install.sh` 默认从版本标签对应的 GitHub Release 附件地址 `https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/<标签>/<附件>` 逐项下载清单、两个项目公钥与签名材料并校验哈希；`GIWIFI_REF` 指定 Release 标签（默认 `v<GIWIFI_VERSION>`），`GIWIFI_BASE` 仅用于管理员显式指定可信 HTTPS 附件镜像根地址。对 APK，安装器执行 `apk verify --keys-dir` 后在 `/etc/apk/keys/giwifi-portal.pem` 导入公钥，再以不带 `--allow-untrusted` 的 `apk add` 安装；对 opkg 先验证 `Packages.sig`，再逐包比对已签索引中的 `Filename`、`Size` 与 `SHA256sum`。在线安装器默认拒绝降级，仅在显式设置 `GIWIFI_ALLOW_DOWNGRADE=1` 时警告并继续。`artifacts/` 不是安装源，也不随源码分支分发。
+实际发布时不再需要人工逐个改名或手工拼装：`scripts/install.sh` 默认从版本标签对应的 GitHub Release 附件地址 `https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/<标签>/<附件>` 逐项下载清单、两个项目公钥与签名材料并校验哈希；`GIWIFI_REF` 指定 Release 标签（默认 `v<GIWIFI_VERSION>`），`GIWIFI_BASE` 仅用于管理员显式指定可信 HTTPS 附件镜像根地址。安装器内置仓库两把项目公钥文件的 SHA-256 固定指纹，下载公钥后先校验该指纹，避免同时替换清单、公钥与包的自洽伪造。对 APK，安装器执行 `apk verify --keys-dir` 后在 `/etc/apk/keys/giwifi-portal.pem` 导入公钥，再以不带 `--allow-untrusted` 的 `apk add` 安装；对 opkg 先验证 `Packages.sig`，再逐包比对已签索引中的 `Filename`、`Size` 与 `SHA256sum`。在线安装器默认拒绝降级，仅在显式设置 `GIWIFI_ALLOW_DOWNGRADE=1` 时警告并继续。`artifacts/` 不是安装源，也不随源码分支分发。
 
 #### 自动化验证与 GitHub Actions 注入
 
@@ -329,7 +329,7 @@ python3 scripts/sign_openwrt.py verify --dir dist/signed/24.10.8
 3. 上传 `openwrt-signed-packages-25.12.7`（三份已签 APK）或 `openwrt-signed-packages-24.10.8`（三份 IPK 与 `Packages`、`Packages.gz`、`Packages.sig`）Actions 制品；上传前已先验证签名的正确性；
 4. 在 `always()` 清理步骤删除临时私钥目录。PR 不导入生产私钥、不执行正式签名，也不上传已签制品。
 
-轮换生产密钥时，同时更新本地仓库外私钥、[公钥文件](../keys)、本文档中的指纹与 GitHub Actions Secrets。可用 `base64 -w0 <私钥文件> | gh secret set GIWIFI_APK_PRIVATE_KEY_B64`（opkg 同理）从可信主机更新；不要把私钥内容粘贴到 Issue、提交信息或命令行历史。
+轮换生产密钥时，同时更新本地仓库外私钥、[公钥文件](../keys)、在线安装脚本 `scripts/install.sh` 中内置的两项公钥 SHA-256 固定指纹、本文档中的指纹与 GitHub Actions Secrets。可用 `base64 -w0 <私钥文件> | gh secret set GIWIFI_APK_PRIVATE_KEY_B64`（opkg 同理）从可信主机更新；不要把私钥内容粘贴到 Issue、提交信息或命令行历史。
 
 
 ## 6. 发布流程
