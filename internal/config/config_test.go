@@ -771,6 +771,22 @@ func TestResolveAccountsPriority(t *testing.T) {
 	if got := AccountsMatching(accounts, "nope"); len(got) != 0 {
 		t.Fatalf("未命中应返回空切片: %+v", got)
 	}
+	// 显式选择器只匹配指定字段，不被其他账号的段名/接口/用户名碰撞遮蔽。
+	if got := AccountsMatching(accounts, "@interface:eth0"); len(got) != 1 || got[0].Name != "s1" {
+		t.Fatalf("显式接口选择器不应被同名段名遮蔽: %+v", got)
+	}
+	if got := AccountsMatching(accounts, "@section:eth0"); len(got) != 1 || got[0].Name != "eth0" {
+		t.Fatalf("显式段名选择器失败: %+v", got)
+	}
+	if got := AccountsMatching(accounts, "@username:u2"); len(got) != 2 || got[0].Name != "s2" || got[1].Name != "s3" {
+		t.Fatalf("显式用户名选择器应返回全部同名用户: %+v", got)
+	}
+	if got := AccountsMatching(accounts, "@username:eth0"); len(got) != 0 {
+		t.Fatalf("显式用户名未命中不得回退到接口: %+v", got)
+	}
+	if got := AccountsMatching(accounts, "@interface:missing"); len(got) != 0 {
+		t.Fatalf("显式接口未命中应返回空切片: %+v", got)
+	}
 
 	if got := ResolveAccounts(accounts, "s1", nil); len(got) != 1 || got[0].Name != "s1" {
 		t.Fatalf("ResolveAccounts 段名匹配失败: %+v", got)
@@ -790,6 +806,15 @@ func TestResolveAccountsPriority(t *testing.T) {
 	emptyLookup := func(string) (string, bool) { return "", true }
 	if got := ResolveAccounts(accounts, "cfg000000", emptyLookup); len(got) != 0 {
 		t.Fatalf("空用户名应返回空切片: %+v", got)
+	}
+	if got := ResolveAccounts(accounts, "@interface:eth0", lookup); len(got) != 1 || got[0].Name != "s1" {
+		t.Fatalf("显式接口选择器不应触发匿名段回退: %+v", got)
+	}
+	if got := ResolveAccounts(accounts, "@interface:missing", lookup); len(got) != 0 {
+		t.Fatalf("显式接口未命中不得按用户名回退: %+v", got)
+	}
+	if got := ResolveAccounts(accounts, "@section:cfg123456", lookup); len(got) != 2 {
+		t.Fatalf("显式匿名段选择器应通过 lookup 定位同用户名全部账号: %+v", got)
 	}
 }
 

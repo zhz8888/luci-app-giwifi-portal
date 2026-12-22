@@ -634,15 +634,18 @@ return view.extend({
 		};
 
 		/*
- * 登录单个账号。保存前守护进程还不知道匿名段 ID，
- * * 因此优先用唯一接口名，其次用户名，最后才回退到段 ID。
- */
+		 * 登录单个账号时用带字段类型的选择器传参，后端只按对应字段匹配，
+		 * 避免接口名/用户名恰好等于另一账号段名时误操作。显示文本仍用
+		 * 可读的接口名、用户名或段 ID。
+		 */
 		s3.handleAccountLogin = function(section_id, ev) {
-			const target = uci.get('giwifi-portal', section_id, 'interface')
-			            || uci.get('giwifi-portal', section_id, 'username')
-			            || section_id;
+			const iface = uci.get('giwifi-portal', section_id, 'interface'),
+			      username = uci.get('giwifi-portal', section_id, 'username'),
+			      target = iface || username || section_id,
+			      loginTarget = iface ? '@interface:' + iface
+			                  : (username ? '@username:' + username : '@section:' + section_id);
 
-			return exec('/usr/bin/giwifi-portal', [ 'login', target ]).then(function(res) {
+			return exec('/usr/bin/giwifi-portal', [ 'login', loginTarget ]).then(function(res) {
 				const raw = ((res.stdout || '') + (res.stderr || '')).trim();
 				const out = (res.code === -1)
 					? execFailureText(res, _('Failed to execute command. Check permissions and try again.'))
