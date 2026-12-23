@@ -188,3 +188,243 @@ msgstr "接口 \"%s\" 被多个账号同时绑定，请先解除重复绑定。"
 
 msgid "Failed to save: %s"
 msgstr "保存失败：%s"
+
+msgid "WPA2-PSK (recommended)"
+msgstr "WPA2-PSK（推荐）"
+
+msgid "WPA2/WPA3 mixed"
+msgstr "WPA2/WPA3 混合"
+
+msgid "WPA3-SAE"
+msgstr "WPA3-SAE"
+
+msgid "Open network (no encryption)"
+msgstr "开放网络（无加密）"
+
+msgid "Ready"
+msgstr "就绪"
+
+msgid "Disconnected"
+msgstr "未连接"
+
+msgid "No IPv4 address"
+msgstr "未获取 IPv4 地址"
+
+msgid "No default gateway"
+msgstr "缺少默认网关"
+
+msgid "No WiFi uplinks configured"
+msgstr "尚未配置 WiFi 上联"
+
+msgid "Online"
+msgstr "在线"
+
+msgid "Offline"
+msgstr "离线"
+
+msgid "Unknown"
+msgstr "未知"
+
+msgid "SSID"
+msgstr "SSID"
+
+msgid "Radio"
+msgstr "射频"
+
+msgid "Network interface"
+msgstr "网络接口"
+
+msgid "State"
+msgstr "状态"
+
+msgid "Associated"
+msgstr "已关联"
+
+msgid "Yes"
+msgstr "是"
+
+msgid "No"
+msgstr "否"
+
+msgid "Signal"
+msgstr "信号"
+
+msgid "L3 device"
+msgstr "L3 设备"
+
+msgid "Gateway"
+msgstr "网关"
+
+msgid "Bound account"
+msgstr "绑定账号"
+
+msgid "Account online status"
+msgstr "账号在线状态"
+
+msgid "Reason"
+msgstr "原因"
+
+msgid "Connect and log in"
+msgstr "连接并登录"
+
+msgid "Disconnect"
+msgstr "断开连接"
+
+msgid "Delete configuration"
+msgstr "删除配置"
+
+msgid "Failed to retrieve WiFi status. Check the network and try again."
+msgstr "获取 WiFi 状态失败，请检查网络或稍后重试。"
+
+msgid "Invalid WiFi status output"
+msgstr "WiFi 状态输出格式无效"
+
+msgid "The key must be empty for an open network."
+msgstr "开放网络的密钥必须为空。"
+
+msgid "Enter the WiFi passphrase."
+msgstr "请输入 WiFi 密码。"
+
+msgid "Leave empty to keep the current key."
+msgstr "留空则保持当前密钥不变。"
+
+msgid "Invalid WiFi uplink name. Use letters, digits and underscores (at most 64 characters)."
+msgstr "WiFi 上联段名无效：只能包含字母、数字和下划线，且不超过 64 个字符。"
+
+msgid "A WiFi uplink with this name already exists."
+msgstr "已存在同名的 WiFi 上联配置。"
+
+msgid "Invalid radio name."
+msgstr "射频名称无效。"
+
+msgid "SSID is required and must be at most 32 characters."
+msgstr "SSID 不能为空，且不超过 32 个字符。"
+
+msgid "WPA passphrase must be 8 to 63 characters."
+msgstr "WPA 密码长度必须为 8 到 63 个字符。"
+
+msgid "A passphrase is required for encrypted networks."
+msgstr "加密网络必须提供密码。"
+
+msgid "Invalid BSSID. Expected format aa:bb:cc:dd:ee:ff."
+msgstr "BSSID 无效，格式应为 aa:bb:cc:dd:ee:ff。"
+
+msgid "Network name must match giwifi_wwan[A-Za-z0-9_]* and be at most 64 characters."
+msgstr "网络接口名必须匹配 giwifi_wwan[A-Za-z0-9_]*，且不超过 64 个字符。"
+
+msgid "Add WiFi uplink"
+msgstr "添加 WiFi 上联"
+
+msgid "Edit WiFi uplink"
+msgstr "编辑 WiFi 上联"
+
+msgid "Section name"
+msgstr "配置段名"
+
+msgid "Letters, digits and underscores only; used as the wifi_wan section name."
+msgstr "仅允许字母、数字和下划线，用作 wifi_wan 配置段名。"
+
+msgid "Enable this WiFi uplink"
+msgstr "启用此 WiFi 上联"
+
+msgid "Radio name from the scan results, for example radio0."
+msgstr "填写扫描结果中的射频名称，例如 radio0。"
+
+msgid "BSSID (optional)"
+msgstr "BSSID（可选）"
+
+msgid "Encryption"
+msgstr "加密方式"
+
+msgid "WiFi passphrase"
+msgstr "WiFi 密码"
+
+msgid "Network interface (optional)"
+msgstr "网络接口（可选）"
+
+msgid "Must start with giwifi_wwan; leave empty to derive it from the section name."
+msgstr "必须以 giwifi_wwan 开头；留空则根据配置段名生成。"
+
+msgid "Save WiFi uplink"
+msgstr "保存 WiFi 上联"
+
+msgid "Scanning…"
+msgstr "正在扫描…"
+
+msgid "WiFi scan results"
+msgstr "WiFi 扫描结果"
+
+msgid "Failed to scan WiFi networks. Check the network and try again."
+msgstr "扫描 WiFi 失败，请检查网络或稍后重试。"
+
+msgid "Invalid WiFi scan output"
+msgstr "WiFi 扫描输出格式无效"
+
+msgid "No WiFi networks found"
+msgstr "未发现 WiFi 网络"
+
+msgid "(hidden network)"
+msgstr "（隐藏网络）"
+
+msgid "Encrypted"
+msgstr "已加密"
+
+msgid "Use this network"
+msgstr "使用此网络"
+
+msgid "BSSID"
+msgstr "BSSID"
+
+msgid "Channel"
+msgstr "信道"
+
+msgid "Action"
+msgstr "操作"
+
+msgid "Refresh WiFi status"
+msgstr "刷新 WiFi 状态"
+
+msgid "Scan WiFi"
+msgstr "扫描 WiFi"
+
+msgid "WiFi uplinks are managed by /usr/bin/giwifi-portal wifi, which only edits plugin-prefixed wireless and network sections. Save changes first, then use Connect and log in to apply and verify the uplink."
+msgstr "WiFi 上联由 /usr/bin/giwifi-portal wifi 管理，仅修改插件前缀的 wireless 与 network 配置段。请先保存配置，再点击“连接并登录”应用并验证该上联。"
+
+msgid "WiFi Uplink"
+msgstr "WiFi 上联"
+
+msgid "WiFi uplink"
+msgstr "WiFi 上联"
+
+msgid "Bind the account to a plugin-managed WiFi uplink; the authentication interface is resolved dynamically from its current l3_device."
+msgstr "把账号绑定到插件管理的 WiFi 上联，认证出接口按该上联当前的 l3_device 动态解析。"
+
+msgid "None (bind a static interface)"
+msgstr "不使用（绑定静态接口）"
+
+msgid "WiFi uplink \"%s\" is already bound to account \"%s\". Please remove the duplicate binding first."
+msgstr "WiFi 上联 \"%s\" 已被账号 \"%s\" 绑定，请先解除重复绑定。"
+
+msgid "Connect failed"
+msgstr "连接失败"
+
+msgid "WiFi connection result"
+msgstr "WiFi 连接结果"
+
+msgid "Disconnect failed"
+msgstr "断开失败"
+
+msgid "WiFi disconnect result"
+msgstr "WiFi 断开结果"
+
+msgid "Delete the WiFi uplink configuration \"%s\"?"
+msgstr "确定删除 WiFi 上联配置 \"%s\" 吗？"
+
+msgid "Failed to remove managed WiFi configuration"
+msgstr "清理插件生成的 WiFi 配置失败"
+
+msgid "WiFi delete failed"
+msgstr "删除 WiFi 上联失败"
+
+msgid "WiFi uplink \"%s\" is bound to multiple accounts. Please remove the duplicate binding first."
+msgstr "WiFi 上联 \"%s\" 被多个账号同时绑定，请先解除重复绑定。"

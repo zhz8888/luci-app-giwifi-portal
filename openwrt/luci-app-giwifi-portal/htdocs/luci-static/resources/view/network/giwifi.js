@@ -12,8 +12,8 @@
  * GiWiFi 认证 — LuCI JavaScript 视图。
  * *
  * * 本视图遵循官方 LuCI JS API 约定：
- * *   - 使用 form.Map，按状态、设置、账号与日志分顶层段，对应“网络 → 接口”页签布局；
- * *   - 状态/日志段由仅用于界面的 UCI 占位段承载，具有唯一 DOM ID，且不会产生重名页签；
+ * *   - 使用 form.Map，按状态、设置、账号、WiFi 上联与日志分顶层段，对应“网络 → 接口”页签布局；
+ * *   - 状态/WiFi/日志段由仅用于界面的 UCI 占位段承载，具有唯一 DOM ID，且不会产生重名页签；
  * *   - DummyValue 显示值通过 cfgvalue() 提供，这是 DummyValue.renderWidget() 实际读取的属性；
  * *     textvalue() 仅供 GridSection 表格预览使用；
  * *   - 所有动态文本都作为数组项传给 E()/dom.content()，使 dom.append() 创建文本节点而非写 HTML；
@@ -104,6 +104,39 @@ function deviceTypeLabel(type) {
 	return type || 'windows';
 }
 
+// wifiWanSections 读取全部 wifi_wan 类型配置段；匿名内部 ID 同样由后端校验。
+function wifiWanSections() {
+	return uci.sections('giwifi-portal', 'wifi_wan') || [];
+}
+
+// wifiEncryptionChoices 返回界面支持的无线加密方式；实际校验与写入仍由后端完成。
+function wifiEncryptionChoices() {
+	return [
+		[ 'psk2', _('WPA2-PSK (recommended)') ],
+		[ 'sae-mixed', _('WPA2/WPA3 mixed') ],
+		[ 'sae', _('WPA3-SAE') ],
+		[ 'none', _('Open network (no encryption)') ]
+	];
+}
+
+// wifiStateLabel 把后端结构化状态键映射为界面文案，不解析后端自由文本。
+function wifiStateLabel(state) {
+	switch (state) {
+	case 'ready':
+		return _('Ready');
+	case 'down':
+		return _('Disconnected');
+	case 'no_ipv4':
+		return _('No IPv4 address');
+	case 'no_gateway':
+		return _('No default gateway');
+	case 'disabled':
+		return _('Disabled');
+	default:
+		return state || '-';
+	}
+}
+
 /* UCI 布尔值可能是 1/0、true/false、yes/no 或 on/off。 */
 function isTruthy(value, fallback) {
 	if (value == null || value === '')
@@ -135,7 +168,11 @@ function ifaceIcon() {
 return view.extend({
 	load: function() {
 		return Promise.all([
-			uci.load('giwifi-portal'),
+			/* 旧版配置升级后可能缺少界面的 wifi 占位段；仅在本地 UCI 变更集补建，保存时随表单提交。 */
+			uci.load('giwifi-portal').then(function() {
+				if (!uci.get('giwifi-portal', 'wifi'))
+					uci.add('giwifi-portal', 'wifi', 'wifi');
+			}),
 			/* network 配置只用于填充接口列表；配置缺失或读取被拒时不得影响页面显示。 */
 			L.resolveDefault(uci.load('network'), {}),
 			Promise.resolve(VERSION),
@@ -317,6 +354,416 @@ return view.extend({
 	},
 
 	/*
+	 * WiFi 上联管理面板：通过后端 giwifi-portal wifi 命令完成扫描、状态查询、连接与清理；
+	 * UCI 配置的增删改仍走 LuCI 标准 uci 变更与 ui.changes.apply 流程，密码不进入命令行参数。
+	 * 所有动态文本只作为 E()/dom.content() 的文本节点写入。
+	 */
+	wifiPanel: function() {
+		const self = this;
+		const readonly = !!self.wifiReadonly;
+		let report = null;
+
+		const statusBox = E('div', {}, [ E('pre', {}, [ _('Detecting…') ]) ]);
+		const uplinksBox = E('div', {}, []);
+
+		function notifyError(msg) {
+			ui.addNotification(null, E('p', {}, [ msg ]), 'error');
+		}
+
+function renderStatus() {
+			dom.content(statusBox, []);
+			const nodes = [];
+			const warnings = report && Array.isArray(report.warnings) ? report.warnings : [];
+			warnings.forEach(function(w) {
+				nodes.push(E('pre', {}, [ String(w) ]));
+			});
+			const uplinks = report && Array.isArray(report.uplinks) ? report.uplinks : [];
+			if (!uplinks.length) {
+				nodes.push(E('p', {}, [ _('No WiFi uplinks configured') ]));
+				dom.content(uplinksBox, nodes);
+				return;
+			}
+			uplinks.forEach(function(u) {
+				const name = u.name || '-';
+				const onlineText = (u.account_online === true) ? _('Online')
+					: (u.account_online === false ? _('Offline') : _('Unknown'));
+				const signalText = (typeof u.signal === 'number' && u.signal !== 0)
+					? String(u.signal) + ' dBm' : '-';
+				const fields = [
+					[ _('SSID'), u.ssid || '-' ],
+					[ _('Radio'), u.radio || '-' ],
+					[ _('Network interface'), u.network || '-' ],
+					[ _('State'), wifiStateLabel(u.state) ],
+					[ _('Associated'), u.associated ? _('Yes') : _('No') ],
+					[ _('Signal'), signalText ],
+					[ _('L3 device'), u.l3_device || '-' ],
+					[ 'IPv4', u.ipv4 || '-' ],
+					[ _('Gateway'), u.gateway || '-' ],
+					[ _('Bound account'), u.account || '-' ],
+					[ _('Account online status'), onlineText ]
+				];
+				if (u.reason)
+					fields.push([ _('Reason'), String(u.reason) ]);
+				const listItems = [];
+				fields.forEach(function(item) {
+					listItems.push(item[0]);
+					listItems.push(item[1]);
+				});
+				const actions = E('div', { 'class': 'button-row' }, [
+					E('button', {
+						'class': 'btn cbi-button cbi-button-action',
+						'click': ui.createHandlerFn(self, 'handleWifiConnect', name),
+						'disabled': readonly || null
+					}, [ _('Connect and log in') ]),
+					E('button', {
+						'class': 'btn cbi-button cbi-button-neutral',
+						'click': ui.createHandlerFn(self, 'handleWifiDisconnect', name),
+						'disabled': readonly || null
+					}, [ _('Disconnect') ]),
+					E('button', {
+						'class': 'btn cbi-button cbi-button-edit',
+						'click': function(ev) {
+							if (ev)
+								ev.preventDefault();
+							openWifiForm(u, false);
+						},
+						'disabled': readonly || null
+					}, [ _('Edit') ]),
+					E('button', {
+						'class': 'btn cbi-button cbi-button-remove',
+						'click': ui.createHandlerFn(self, 'handleWifiDelete', name),
+						'disabled': readonly || null
+					}, [ _('Delete configuration') ])
+				]);
+				nodes.push(E('div', { 'class': 'ifacebox' }, [
+					E('div', { 'class': 'ifacebox-head' + (u.state === 'ready' ? ' active' : '') },
+						E('strong', {}, [ name ])),
+					E('div', { 'class': 'ifacebox-body' }, [
+						L.itemlist(E('div'), listItems),
+						actions
+					])
+				]));
+			});
+			dom.content(uplinksBox, nodes);
+		}
+
+		function refreshStatus() {
+			dom.content(statusBox, [ E('pre', {}, [ _('Detecting…') ]) ]);
+			dom.content(uplinksBox, []);
+			return exec('/usr/bin/giwifi-portal', [ 'wifi', 'status' ]).then(function(res) {
+				const raw = (res.stdout || '').trim();
+				if (res.code === -1) {
+					report = null;
+					dom.content(statusBox, [ E('pre', {}, [ execFailureText(res, _('Failed to retrieve WiFi status. Check the network and try again.')) ]) ]);
+					return;
+				}
+				if (res.code !== 0) {
+					report = null;
+					dom.content(statusBox, [ E('pre', {}, [ raw || execFailureText(res, _('Failed to execute command. Check permissions and try again.')) ]) ]);
+					return;
+				}
+				let data = null;
+				try {
+					data = JSON.parse(raw);
+				} catch (e) {
+					data = null;
+				}
+				if (!data || !Array.isArray(data.uplinks)) {
+					report = null;
+					dom.content(statusBox, [ E('pre', {}, [ _('Invalid WiFi status output') ]) ]);
+					return;
+				}
+				report = data;
+				renderStatus();
+			});
+		}
+
+		function firstRadio() {
+			const radios = report && Array.isArray(report.radios) ? report.radios : [];
+			return radios.length ? (radios[0].radio || '') : '';
+		}
+
+		function fieldRow(title, input, description) {
+			const content = [ input ];
+			if (description)
+				content.push(E('div', {}, [ description ]));
+			return E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, [ title ]),
+				E('div', { 'class': 'cbi-value-field' }, content)
+			]);
+		}
+
+		function openWifiForm(initial, isNew) {
+			const data = initial || {};
+			const nameInput = E('input', {
+				'type': 'text', 'class': 'cbi-input-text', 'value': data.name || '',
+				'disabled': (!isNew || readonly) ? 'disabled' : null
+			});
+			const enabledInput = E('input', {
+				'type': 'checkbox', 'checked': (data.enabled !== false) ? 'checked' : null,
+				'disabled': readonly ? 'disabled' : null
+			});
+			const radioInput = E('input', {
+				'type': 'text', 'class': 'cbi-input-text', 'value': data.radio || firstRadio(),
+				'disabled': readonly ? 'disabled' : null
+			});
+			const ssidInput = E('input', {
+				'type': 'text', 'class': 'cbi-input-text', 'value': data.ssid || '',
+				'disabled': readonly ? 'disabled' : null
+			});
+			const bssidInput = E('input', {
+				'type': 'text', 'class': 'cbi-input-text', 'value': data.bssid || '',
+				'disabled': readonly ? 'disabled' : null
+			});
+			const encryptionSelect = E('select', { 'class': 'cbi-input-select', 'disabled': readonly ? 'disabled' : null }, []);
+			const wantedEnc = data.encryption || 'psk2';
+			wifiEncryptionChoices().forEach(function(item) {
+				encryptionSelect.appendChild(E('option', {
+					'value': item[0],
+					'selected': item[0] === wantedEnc ? 'selected' : null
+				}, [ item[1] ]));
+			});
+			const keyInput = E('input', {
+				'type': 'password', 'class': 'cbi-input-password', 'value': '',
+				'autocomplete': 'new-password',
+				'disabled': readonly ? 'disabled' : null
+			});
+			const networkInput = E('input', {
+				'type': 'text', 'class': 'cbi-input-text', 'value': data.network || '',
+				'disabled': readonly ? 'disabled' : null
+			});
+			const keyHint = (wantedEnc === 'none') ? _('The key must be empty for an open network.')
+				: (isNew ? _('Enter the WiFi passphrase.') : _('Leave empty to keep the current key.'));
+
+			function valueOf(el) {
+				return String(el.value == null ? '' : el.value);
+			}
+
+			function save(ev) {
+				if (ev)
+					ev.preventDefault();
+				const sectionName = isNew ? valueOf(nameInput).trim() : (data.name || '');
+				if (!/^[A-Za-z0-9_]{1,64}$/.test(sectionName)) {
+					notifyError(_('Invalid WiFi uplink name. Use letters, digits and underscores (at most 64 characters).'));
+					return;
+				}
+				if (isNew) {
+					const dup = wifiWanSections().some(function(s) {
+						return sid(s) == sectionName;
+					});
+					if (dup) {
+						notifyError(_('A WiFi uplink with this name already exists.'));
+						return;
+					}
+				}
+				const radio = valueOf(radioInput).trim();
+				if (!/^[A-Za-z0-9_]+$/.test(radio)) {
+					notifyError(_('Invalid radio name.'));
+					return;
+				}
+				const ssid = valueOf(ssidInput);
+				if (!ssid || ssid.length > 32) {
+					notifyError(_('SSID is required and must be at most 32 characters.'));
+					return;
+				}
+				const encryption = valueOf(encryptionSelect);
+				const key = valueOf(keyInput);
+				if (encryption === 'none') {
+					if (key) {
+						notifyError(_('The key must be empty for an open network.'));
+						return;
+					}
+				} else if (key) {
+					if (key.length < 8 || key.length > 63) {
+						notifyError(_('WPA passphrase must be 8 to 63 characters.'));
+						return;
+					}
+				} else if (isNew || wantedEnc === 'none' || !uci.get('giwifi-portal', data.name, 'key')) {
+					notifyError(_('A passphrase is required for encrypted networks.'));
+					return;
+				}
+				const bssid = valueOf(bssidInput).trim().toLowerCase();
+				if (bssid && !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(bssid)) {
+					notifyError(_('Invalid BSSID. Expected format aa:bb:cc:dd:ee:ff.'));
+					return;
+				}
+				const network = valueOf(networkInput).trim();
+				if (network && (network.length > 64 || !/^giwifi_wwan[A-Za-z0-9_]*$/.test(network))) {
+					notifyError(_('Network name must match giwifi_wwan[A-Za-z0-9_]* and be at most 64 characters.'));
+					return;
+				}
+				const enabled = enabledInput.checked ? '1' : '0';
+				const sectionId = isNew ? uci.add('giwifi-portal', 'wifi_wan', sectionName) : data.name;
+				uci.set('giwifi-portal', sectionId, 'enabled', enabled);
+				uci.set('giwifi-portal', sectionId, 'radio', radio);
+				uci.set('giwifi-portal', sectionId, 'ssid', ssid);
+				uci.set('giwifi-portal', sectionId, 'encryption', encryption);
+				if (key)
+					uci.set('giwifi-portal', sectionId, 'key', key);
+				if (isNew) {
+					if (bssid)
+						uci.set('giwifi-portal', sectionId, 'bssid', bssid);
+					if (network)
+						uci.set('giwifi-portal', sectionId, 'network', network);
+				} else {
+					if (encryption === 'none')
+						uci.set('giwifi-portal', sectionId, 'key', null);
+					uci.set('giwifi-portal', sectionId, 'bssid', bssid || null);
+					uci.set('giwifi-portal', sectionId, 'network', network || null);
+				}
+				ui.hideModal();
+				return uci.save().then(function() {
+					return ui.changes.apply(true);
+				}).catch(function(e) {
+					notifyError(_('Failed to save: %s').format(e && e.message ? e.message : e));
+				});
+			}
+
+			ui.showModal(E('span', {}, [ isNew ? _('Add WiFi uplink') : _('Edit WiFi uplink') ]), [
+				E('div', {}, [
+					fieldRow(_('Section name'), nameInput, _('Letters, digits and underscores only; used as the wifi_wan section name.')),
+					fieldRow(_('Enable this WiFi uplink'), enabledInput),
+					fieldRow(_('Radio'), radioInput, _('Radio name from the scan results, for example radio0.')),
+					fieldRow(_('SSID'), ssidInput),
+					fieldRow(_('BSSID (optional)'), bssidInput),
+					fieldRow(_('Encryption'), encryptionSelect),
+					fieldRow(_('WiFi passphrase'), keyInput, keyHint),
+					fieldRow(_('Network interface (optional)'), networkInput, _('Must start with giwifi_wwan; leave empty to derive it from the section name.'))
+				]),
+				E('div', { 'class': 'button-row' }, [
+					E('button', {
+						'class': 'btn cbi-button cbi-button-apply',
+						'click': save,
+						'disabled': readonly || null
+					}, [ _('Save WiFi uplink') ]),
+					E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, [ _('Close') ])
+				])
+			], 'cbi-modal');
+		}
+
+		function scan(ev) {
+			if (ev)
+				ev.preventDefault();
+			const body = E('div', {}, [ E('pre', {}, [ _('Scanning…') ]) ]);
+			ui.showModal(E('span', {}, [ _('WiFi scan results') ]), [
+				body,
+				E('div', { 'class': 'button-row' }, [
+					E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, [ _('Close') ])
+				])
+			], 'cbi-modal');
+			return exec('/usr/bin/giwifi-portal', [ 'wifi', 'scan' ]).then(function(res) {
+				const raw = (res.stdout || '').trim();
+				if (res.code === -1) {
+					dom.content(body, [ E('pre', {}, [ execFailureText(res, _('Failed to scan WiFi networks. Check the network and try again.')) ]) ]);
+					return;
+				}
+				if (res.code !== 0) {
+					dom.content(body, [ E('pre', {}, [ raw || execFailureText(res, _('Failed to execute command. Check permissions and try again.')) ]) ]);
+					return;
+				}
+				let results = null;
+				try {
+					results = JSON.parse(raw);
+				} catch (e) {
+					results = null;
+				}
+				if (!Array.isArray(results)) {
+					dom.content(body, [ E('pre', {}, [ _('Invalid WiFi scan output') ]) ]);
+					return;
+				}
+				if (!results.length) {
+					dom.content(body, [ E('p', {}, [ _('No WiFi networks found') ]) ]);
+					return;
+				}
+				const rows = results.map(function(r) {
+					const ssidText = r.hidden || !r.ssid ? _('(hidden network)') : String(r.ssid);
+					const signalText = (typeof r.signal === 'number' && r.signal !== 0) ? String(r.signal) + ' dBm' : '-';
+					const encText = r.encryption ? String(r.encryption)
+						: (r.encryption_enabled ? _('Encrypted') : _('Open network (no encryption)'));
+					let chooseEnc = 'none';
+					if (r.encryption_enabled)
+						chooseEnc = /sae/i.test(String(r.encryption || '')) ? 'sae-mixed' : 'psk2';
+					return E('tr', {}, [
+						E('td', {}, [ r.radio || '-' ]),
+						E('td', {}, [ ssidText ]),
+						E('td', {}, [ r.bssid || '-' ]),
+						E('td', {}, [ r.channel != null ? String(r.channel) : '-' ]),
+						E('td', {}, [ signalText ]),
+						E('td', {}, [ encText ]),
+						E('td', {}, [
+							E('button', {
+								'class': 'btn cbi-button cbi-button-action',
+								'click': function(ev2) {
+									if (ev2)
+										ev2.preventDefault();
+									ui.hideModal();
+									openWifiForm({
+										name: '',
+										enabled: true,
+										radio: r.radio || firstRadio(),
+										ssid: r.ssid || '',
+										bssid: r.bssid || '',
+										encryption: chooseEnc,
+										network: ''
+									}, true);
+								},
+								'disabled': readonly || null
+							}, [ _('Use this network') ])
+						])
+					]);
+				});
+				const table = E('table', {}, [
+					E('thead', {}, [ E('tr', {}, [
+						E('th', {}, [ _('Radio') ]),
+						E('th', {}, [ _('SSID') ]),
+						E('th', {}, [ _('BSSID') ]),
+						E('th', {}, [ _('Channel') ]),
+						E('th', {}, [ _('Signal') ]),
+						E('th', {}, [ _('Encryption') ]),
+						E('th', {}, [ _('Action') ])
+					]) ]),
+					E('tbody', {}, rows)
+				]);
+				dom.content(body, [ table ]);
+			});
+		}
+
+		refreshStatus();
+
+		const toolbar = E('div', { 'class': 'button-row' }, [
+			E('button', {
+				'class': 'btn cbi-button cbi-button-action',
+				'click': function(ev) {
+					if (ev)
+						ev.preventDefault();
+					refreshStatus();
+				}
+			}, [ _('Refresh WiFi status') ]),
+			E('button', {
+				'class': 'btn cbi-button cbi-button-action',
+				'click': function(ev) {
+					if (ev)
+						ev.preventDefault();
+					openWifiForm(null, true);
+				},
+				'disabled': readonly || null
+			}, [ _('Add WiFi uplink') ]),
+			E('button', {
+				'class': 'btn cbi-button cbi-button-neutral',
+				'click': scan,
+				'disabled': readonly || null
+			}, [ _('Scan WiFi') ])
+		]);
+
+		return E('div', {}, [
+			toolbar,
+			E('p', {}, [ _('WiFi uplinks are managed by /usr/bin/giwifi-portal wifi, which only edits plugin-prefixed wireless and network sections. Save changes first, then use Connect and log in to apply and verify the uplink.') ]),
+			statusBox,
+			uplinksBox
+		]);
+	},
+
+	/*
  * 先渲染占位提示，再异步查询守护进程。
  * * status 命令会探测每个已配置接口，在断链时可能阻塞数秒，
  * * 因此若在 load() 中执行会拖慢整页加载。
@@ -383,13 +830,14 @@ return view.extend({
 		m.tabbed = true;
 
 		/*
- * 四个顶层页签，与“网络 → 接口”布局一致。
- * * 状态/日志的 UCI 段仅为界面占位，不携带选项，守护进程会忽略它们。
+ * 五个顶层页签，与“网络 → 接口”布局一致。
+ * * 状态/WiFi/日志的 UCI 段仅为界面占位，不携带选项，守护进程会忽略它们。
  */
 		const s1 = m.section(form.NamedSection, 'status', 'status', _('Status'));
 		const s2 = m.section(form.NamedSection, 'main', 'giwifi', _('Settings'));
 		const s3 = m.section(form.GridSection, 'account', _('Accounts'));
-		const s4 = m.section(form.NamedSection, 'log', 'log', _('Log'));
+		const s4 = m.section(form.NamedSection, 'wifi', 'wifi', _('WiFi Uplink'));
+		const s5 = m.section(form.NamedSection, 'log', 'log', _('Log'));
 
 		let o = s1.option(form.DummyValue, '_version', _('Version'));
 		o.cfgvalue = function() {
@@ -411,7 +859,12 @@ return view.extend({
 			return self.statusValue();
 		};
 
-		o = s4.option(form.DummyValue, '_log', _('Recent Authentication Log'));
+		o = s4.option(form.DummyValue, '_wifi');
+		o.cfgvalue = function() {
+			return self.wifiPanel();
+		};
+
+		o = s5.option(form.DummyValue, '_log', _('Recent Authentication Log'));
 		o.cfgvalue = function() {
 			return E('pre', {}, [ logText ]);
 		};
@@ -497,7 +950,8 @@ return view.extend({
 		o = s3.option(form.DummyValue, '_ifacebox');
 		o.modalonly = false;
 		o.textvalue = function(section_id) {
-			const iface = uci.get('giwifi-portal', section_id, 'interface') || '-';
+			const wifiWan = uci.get('giwifi-portal', section_id, 'wifi_wan');
+			const iface = wifiWan ? 'wifi:' + wifiWan : (uci.get('giwifi-portal', section_id, 'interface') || '-');
 			const user = uci.get('giwifi-portal', section_id, 'username') || '-';
 			const enabled = isTruthy(uci.get('giwifi-portal', section_id, 'enabled'), true);
 
@@ -518,11 +972,17 @@ return view.extend({
 			const enabled = uci.get('giwifi-portal', section_id, 'enabled');
 			const rebind = uci.get('giwifi-portal', section_id, 'auto_rebind');
 
-			return L.itemlist(E('div'), [
+			const items = [
 				_('Device type'), deviceTypeLabel(uci.get('giwifi-portal', section_id, 'device_type')),
 				_('Account status'), isTruthy(enabled, true) ? _('Enabled') : _('Disabled'),
 				_('Auto rebind'), isTruthy(rebind, false) ? _('Enabled') : _('Disabled')
-			]);
+			];
+			const wifiWan = uci.get('giwifi-portal', section_id, 'wifi_wan');
+			if (wifiWan) {
+				items.push(_('WiFi uplink'));
+				items.push(wifiWan);
+			}
+			return L.itemlist(E('div'), items);
 		};
 
 		let wanDevs = this.collectWanDevs(netifdDump);
@@ -541,6 +1001,47 @@ return view.extend({
 				ifaceChoices.push(cur);
 		});
 
+		o = s3.option(form.ListValue, 'wifi_wan', _('WiFi uplink'));
+		o.modalonly = true;
+		o.rmempty = true;
+		o.description = _('Bind the account to a plugin-managed WiFi uplink; the authentication interface is resolved dynamically from its current l3_device.');
+		o.value('', _('None (bind a static interface)'));
+
+		const wifiWanChoices = [];
+		wifiWanSections().forEach(function(s) {
+			const name = sid(s);
+			if (name && wifiWanChoices.indexOf(name) == -1)
+				wifiWanChoices.push(name);
+		});
+		accountSections().forEach(function(s) {
+			const cur = uci.get('giwifi-portal', sid(s), 'wifi_wan');
+			if (typeof cur === 'string' && cur && wifiWanChoices.indexOf(cur) == -1)
+				wifiWanChoices.push(cur);
+		});
+		wifiWanChoices.forEach(function(n) {
+			o.value(n);
+		});
+		o.validate = function(section_id, value) {
+			if (!value)
+				return true;
+
+			if (!/^[A-Za-z0-9_]{1,64}$/.test(value))
+				return _('Invalid WiFi uplink name. Use letters, digits and underscores (at most 64 characters).');
+
+			let dup = null;
+			accountSections().forEach(function(s) {
+				const other = sid(s);
+				if (other == section_id)
+					return;
+				if (uci.get('giwifi-portal', other, 'wifi_wan') == value)
+					dup = other;
+			});
+			if (dup != null)
+				return _('WiFi uplink "%s" is already bound to account "%s". Please remove the duplicate binding first.').format(value, dup);
+
+			return true;
+		};
+
 		o = s3.option(form.ListValue, 'interface', _('Interface'));
 		o.modalonly = true;
 		o.rmempty = false;
@@ -550,10 +1051,16 @@ return view.extend({
 		o.validate = function(section_id, value) {
 			let dup = null;
 
+			if (uci.get('giwifi-portal', section_id, 'wifi_wan'))
+				return true;
+
 			accountSections().forEach(function(s) {
 				const other = sid(s);
 
 				if (other == section_id)
+					return;
+
+				if (uci.get('giwifi-portal', other, 'wifi_wan'))
 					return;
 
 				if (uci.get('giwifi-portal', other, 'interface') == value)
@@ -639,10 +1146,14 @@ return view.extend({
 		 * 可读的接口名、用户名或段 ID。
 		 */
 		s3.handleAccountLogin = function(section_id, ev) {
-			const iface = uci.get('giwifi-portal', section_id, 'interface'),
+			let iface = uci.get('giwifi-portal', section_id, 'interface');
+			const wifiWan = uci.get('giwifi-portal', section_id, 'wifi_wan'),
 			      username = uci.get('giwifi-portal', section_id, 'username'),
-			      target = iface || username || section_id,
-			      loginTarget = iface ? '@interface:' + iface
+			      target = wifiWan ? ('wifi:' + wifiWan) : (iface || username || section_id);
+			// 绑定 wifi_wan 的账号不使用静态 interface 选择器，避免设备名变化后误操作其他账号。
+			if (wifiWan)
+				iface = '';
+			const loginTarget = iface ? '@interface:' + iface
 			                  : (username ? '@username:' + username : '@section:' + section_id);
 
 			return exec('/usr/bin/giwifi-portal', [ 'login', loginTarget ]).then(function(res) {
@@ -679,10 +1190,82 @@ return view.extend({
 			});
 		};
 
+		self.wifiReadonly = !!m.readonly;
+
 		return m.render();
 	},
 
-	/* 表单解析完成后拒绝重复的接口绑定。 */
+	/*
+	 * 调用后端连接并登录指定 wifi_wan；命令只接收段名，WiFi 密码始终由后端从 UCI 读取。
+	 * 输出统一放入文本节点 <pre>，退出码与错误原因显式展示。
+	 */
+	handleWifiConnect: function(name, ev) {
+		if (ev)
+			ev.preventDefault();
+		return exec('/usr/bin/giwifi-portal', [ 'wifi', 'connect', name ]).then(function(res) {
+			const raw = ((res.stdout || '') + (res.stderr || '')).trim();
+			const out = (res.code === -1)
+				? execFailureText(res, _('Failed to execute command. Check permissions and try again.'))
+				: (raw || (res.code === 0 ? _('(no output)') : _('Connect failed')));
+			ui.showModal(E('span', {}, [ _('WiFi connection result'), ' - ', name ]), [
+				E('pre', {}, [ out ]),
+				E('div', { 'class': 'button-row' }, [
+					E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, [ _('Close') ])
+				])
+			], 'cbi-modal');
+		});
+	},
+
+	/* 断开指定 wifi_wan 并清理插件生成的 wireless/network 段，保留 giwifi-portal 中的 wifi_wan 配置。 */
+	handleWifiDisconnect: function(name, ev) {
+		if (ev)
+			ev.preventDefault();
+		return exec('/usr/bin/giwifi-portal', [ 'wifi', 'remove', name ]).then(function(res) {
+			const raw = ((res.stdout || '') + (res.stderr || '')).trim();
+			const out = (res.code === -1)
+				? execFailureText(res, _('Failed to execute command. Check permissions and try again.'))
+				: (raw || (res.code === 0 ? _('(no output)') : _('Disconnect failed')));
+			ui.showModal(E('span', {}, [ _('WiFi disconnect result'), ' - ', name ]), [
+				E('pre', {}, [ out ]),
+				E('div', { 'class': 'button-row' }, [
+					E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, [ _('Close') ])
+				])
+			], 'cbi-modal');
+		});
+	},
+
+	/* 删除 wifi_wan 配置前先清理其生成的无线/网络段；任一步失败都显式提示并且不提交 UCI。 */
+	handleWifiDelete: function(name, ev) {
+		if (ev)
+			ev.preventDefault();
+		if (!window.confirm(_('Delete the WiFi uplink configuration "%s"?').format(name)))
+			return Promise.resolve();
+		return exec('/usr/bin/giwifi-portal', [ 'wifi', 'remove', name ]).then(function(res) {
+			const raw = ((res.stdout || '') + (res.stderr || '')).trim();
+			if (res.code !== 0) {
+				const out = (res.code === -1)
+					? execFailureText(res, _('Failed to execute command. Check permissions and try again.'))
+					: (raw || _('Failed to remove managed WiFi configuration'));
+				ui.showModal(E('span', {}, [ _('WiFi delete failed') ]), [
+					E('pre', {}, [ out ]),
+					E('div', { 'class': 'button-row' }, [
+						E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, [ _('Close') ])
+					])
+				], 'cbi-modal');
+				return;
+			}
+			uci.remove('giwifi-portal', name);
+			return uci.save().then(function() {
+				return ui.changes.apply(true);
+			}).catch(function(e) {
+				ui.addNotification(null, E('p', {}, [
+					_('Failed to save: %s').format(e && e.message ? e.message : e)
+				]), 'error');
+			});
+		});
+	},
+
+	/* 表单解析完成后拒绝重复的接口绑定；绑定 wifi_wan 的账号忽略静态 interface。 */
 	findDuplicateIface: function() {
 		const seen = Object.create(null);
 		let dup = null;
@@ -691,6 +1274,9 @@ return view.extend({
 			const name = sid(s),
 			      iface = uci.get('giwifi-portal', name, 'interface');
 
+			if (uci.get('giwifi-portal', name, 'wifi_wan'))
+				return;
+
 			if (!iface)
 				return;
 
@@ -698,6 +1284,27 @@ return view.extend({
 				dup = iface;
 
 			seen[iface] = name;
+		});
+
+		return dup;
+	},
+
+	/* 检查同一 wifi_wan 是否被多个账号绑定。 */
+	findDuplicateWifiWAN: function() {
+		const seen = Object.create(null);
+		let dup = null;
+
+		accountSections().forEach(function(s) {
+			const name = sid(s),
+			      wifiWan = uci.get('giwifi-portal', name, 'wifi_wan');
+
+			if (!wifiWan)
+				return;
+
+			if (seen[wifiWan] != null)
+				dup = wifiWan;
+
+			seen[wifiWan] = name;
 		});
 
 		return dup;
@@ -713,12 +1320,17 @@ return view.extend({
 		const mapNode = document.querySelector('#maincontent .cbi-map');
 		const mapObj = mapNode ? dom.findClassInstance(mapNode) : null;
 
-		// validateBindings 在保存前检查是否存在重复绑定接口，并抛出界面错误。
+		// validateBindings 在保存前检查是否存在重复绑定的接口或 wifi_wan，并抛出界面错误。
 		function validateBindings() {
 			const dup = self.findDuplicateIface();
 
 			if (dup != null)
 				throw new Error(_('Interface "%s" is bound to multiple accounts. Please remove the duplicate binding first.').format(dup));
+
+			const dupWifi = self.findDuplicateWifiWAN();
+
+			if (dupWifi != null)
+				throw new Error(_('WiFi uplink "%s" is bound to multiple accounts. Please remove the duplicate binding first.').format(dupWifi));
 		}
 
 		const save = mapObj

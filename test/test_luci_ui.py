@@ -78,6 +78,8 @@ class LuCIPackageTest(unittest.TestCase):
         config = CONFIG.read_text(encoding="utf-8")
         self.assertIn("config status 'status'", config)
         self.assertIn("config log 'log'", config)
+        self.assertIn("config wifi 'wifi'", config)
+        self.assertIn("config wifi_wan 'campus_5g'", config)
 
     def test_ecmp_policy_ownership_and_nonblocking_safety(self):
         """验证 ECMP 只管理标记路由、备份恢复原始默认路由且锁不丢事件。"""
@@ -603,6 +605,12 @@ class LuCIPackageTest(unittest.TestCase):
             self.assertIn("form.DummyValue, '%s'" % option, text)
         for marker in ("callNetworkInterfaceDump", "it.l3_device", "ifaceChoices.indexOf(cur)"):
             self.assertIn(marker, text)
+        # 新增 WiFi 上联页签与账号绑定选项，且仍保持唯一 main 命名段与 cfgvalue 约定。
+        self.assertIn("form.NamedSection, 'wifi', 'wifi'", text)
+        self.assertIn("wifiPanel: function()", text)
+        self.assertIn("form.ListValue, 'wifi_wan'", text)
+        self.assertIn("findDuplicateWifiWAN: function()", text)
+        self.assertEqual(text.count("form.NamedSection, 'main'"), 1)
 
     def test_dynamic_strings_are_text_nodes(self):
         """验证动态文本通过文本节点渲染，避免 innerHTML 注入。"""
@@ -676,9 +684,10 @@ class LuCIPackageTest(unittest.TestCase):
         # 只使用 LuCI/Bootstrap 自带类名，视图不引入主题专属选择器或自定义类名。
         allowed = {
             "btn", "cbi-button", "cbi-button-action", "cbi-button-apply",
-            "cbi-button-neutral", "cbi-button-edit", "button-row", "cbi-modal",
+            "cbi-button-neutral", "cbi-button-edit", "cbi-button-remove", "button-row", "cbi-modal",
             "ifacebox", "ifacebox-head", "ifacebox-body",
-            "ifacebadge", "middle"
+            "ifacebadge", "middle", "cbi-value", "cbi-value-title", "cbi-value-field",
+            "cbi-input-text", "cbi-input-select", "cbi-input-password"
         }
         used = set()
         for value in re.findall(r"'class':\s*'([^']+)'", text):

@@ -12,6 +12,16 @@ config giwifi 'main'
 	# 使用前必须停用 mwan3。
 	option ecmp_enabled '1'
 
-# 以下两个空段仅用于 LuCI 的“运行状态 / 日志”选项卡，无配置项。
+# 以下三个空段仅用于 LuCI 的“运行状态 / WiFi 上联 / 日志”选项卡，无配置项。
+# 插件内 WiFi 上联配置示例（按需添加；认证账号通过 option wifi_wan 引用段名）：
+# config wifi_wan 'campus_5g'
+# 	option enabled '1'
+# 	option radio 'radio0'
+# 	option ssid 'GiWiFi-5G'
+# 	option encryption 'psk2'
+# 	option key 'YOUR_WIFI_PASSWORD'
+# 	# option bssid 'aa:bb:cc:dd:ee:ff'
+# 	# option network 'giwifi_wwan_campus_5g'
 config status 'status'
+config wifi 'wifi'
 config log 'log'
