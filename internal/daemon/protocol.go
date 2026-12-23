@@ -583,6 +583,8 @@ func (a *App) forceRelogin(ctx context.Context, baseURL string, acct config.Acco
 	if !ok && recoverable {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			info = ctxErr.Error()
+		} else if acct.WifiWAN != "" {
+			ok, info = a.recoverWifiRelogin(ctx, baseURL, acct, sess)
 		} else {
 			a.printf("[%s] Relogin failed (%s); restarting interface %s and retrying\n", label, info, acct.Interface)
 			if executed, recoverErr := a.Net.RecoverInterface(ctx, acct.Interface); recoverErr != nil {

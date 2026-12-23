@@ -41,6 +41,8 @@ func waitForTrigger(ctx context.Context, trigger chan struct{}, timeout time.Dur
 }
 
 // runAccount 是单账号监控循环：定期检查、掉线重登、定时重启接口并响应强制重登触发。
+// 绑定 wifi_wan 的账号在每个周期按 netifd 当前 l3_device 动态解析出接口；解析失败、
+// 无 IPv4、无路由或 ARP 异常都累计失败并通过 netifd 逻辑接口 ifdown/ifup 恢复，绝不退化为默认路由认证。
 func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct config.Account, trigger chan struct{}) {
 	label := accountLabel(acct)
 	startCfg := a.loadGlobal()
@@ -68,11 +70,17 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 		// 手动/定时强制重登：在账号自己的 goroutine 内执行，保证会话不被并发复用。
 		select {
 		case <-trigger:
-			a.forceRelogin(ctx, cfg.BaseURL, acct, sess)
+			resolved, reason, ok := a.resolveAccount(ctx, acct)
+			if !ok {
+				a.printf("[%s] Warning: %s\n", accountLabel(acct), reason)
+			} else {
+				label = accountLabel(resolved)
+				a.forceRelogin(ctx, cfg.BaseURL, resolved, sess)
+			}
 			if ctx.Err() != nil {
 				return
 			}
-			_, stopped := waitForTrigger(ctx, trigger, time.Duration(interval)*time.Second)
+			_, stopped := a.WaitTrigger(ctx, trigger, time.Duration(interval)*time.Second)
 			if stopped {
 				return
 			}
@@ -81,10 +89,27 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 		}
 
 		start := a.Now()
-		ready, why := a.Net.IfaceReady(ctx, acct.Interface, cfg.BaseURL)
-		if !ready && netstate.IsMissingDefaultGateway(why) {
-			a.Net.EnsureDefaultRoute(ctx, acct.Interface)
+		current := acct
+		var ready bool
+		var why string
+		if acct.WifiWAN != "" {
+			resolved, reason, ok := a.resolveAccount(ctx, acct)
+			if ok {
+				current = resolved
+				label = accountLabel(current)
+				ready, why = a.Net.IfaceReady(ctx, current.Interface, cfg.BaseURL)
+			} else {
+				label = accountLabel(acct)
+				ready, why = false, reason
+			}
+		} else {
+			label = accountLabel(acct)
 			ready, why = a.Net.IfaceReady(ctx, acct.Interface, cfg.BaseURL)
+		}
+		// WiFi 账号解析失败时 current.Interface 为空，绝不能借此用空接口重查 IfaceReady（会把未就绪误判为就绪）。
+		if !ready && netstate.IsMissingDefaultGateway(why) && (acct.WifiWAN == "" || current.Interface != "") {
+			a.Net.EnsureDefaultRoute(ctx, current.Interface)
+			ready, why = a.Net.IfaceReady(ctx, current.Interface, cfg.BaseURL)
 		}
 		if hasLastReady && ready != lastReady {
 			a.policyApply(ctx)
@@ -92,26 +117,45 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 		lastReady = ready
 		hasLastReady = true
 		if !ready {
-			if netstate.IsGatewayOrRouteFailure(why) {
+			recoverable := netstate.IsGatewayOrRouteFailure(why)
+			if acct.WifiWAN != "" {
+				// 无线上联的关联失败（无 l3_device）、DHCP 失败（无 IPv4）、路由或接口缺失都可通过逻辑接口重启恢复。
+				recoverable = true
+			}
+			if recoverable {
 				arpFailures++
 			} else {
 				arpFailures = 0
 			}
 			now := a.Now()
 			if arpFailures >= 3 && (lastRecovery.IsZero() || now.Sub(lastRecovery) >= 300*time.Second) {
-				a.printf("[%s] Gateway ARP failed %d consecutive times; attempting to restart interface %s\n", label, arpFailures, acct.Interface)
-				executed, err := a.Net.RecoverInterface(ctx, acct.Interface)
-				if !executed {
-					a.printf("[%s] Interface %s recovery was already performed by another account; keeping failure count %d\n", label, acct.Interface, arpFailures)
-				} else if err != nil {
-					a.printf("[%s] Interface %s recovery failed: %s\n", label, acct.Interface, err.Error())
+				if acct.WifiWAN != "" {
+					a.printf("[%s] WiFi uplink %s unavailable %d consecutive times (%s); attempting to restart its network interface\n", label, acct.WifiWAN, arpFailures, why)
+					if a.Wifi == nil {
+						a.printf("[%s] WiFi manager is unavailable; cannot recover uplink %s\n", label, acct.WifiWAN)
+					} else if executed, err := a.Wifi.Recover(ctx, acct.WifiWAN); !executed {
+						a.printf("[%s] WiFi uplink %s recovery was already performed by another operation; keeping failure count %d\n", label, acct.WifiWAN, arpFailures)
+					} else if err != nil {
+						a.printf("[%s] WiFi uplink %s recovery failed: %s\n", label, acct.WifiWAN, err.Error())
+					} else {
+						arpFailures = 0
+						lastRecovery = now
+					}
 				} else {
-					arpFailures = 0
-					lastRecovery = now
+					a.printf("[%s] Gateway ARP failed %d consecutive times; attempting to restart interface %s\n", label, arpFailures, acct.Interface)
+					executed, err := a.Net.RecoverInterface(ctx, acct.Interface)
+					if !executed {
+						a.printf("[%s] Interface %s recovery was already performed by another account; keeping failure count %d\n", label, acct.Interface, arpFailures)
+					} else if err != nil {
+						a.printf("[%s] Interface %s recovery failed: %s\n", label, acct.Interface, err.Error())
+					} else {
+						arpFailures = 0
+						lastRecovery = now
+					}
 				}
 			}
 			a.printf("[%s] %s; retrying in %d seconds\n", label, why, interval)
-			_, stopped := waitForTrigger(ctx, trigger, time.Duration(interval)*time.Second)
+			_, stopped := a.WaitTrigger(ctx, trigger, time.Duration(interval)*time.Second)
 			if stopped {
 				return
 			}
@@ -120,9 +164,9 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 		arpFailures = 0
 
 		state := onlineUnknown
-		online, _, err := a.queryOnlineState(ctx, cfg.BaseURL, acct, sess)
+		online, _, err := a.queryOnlineState(ctx, cfg.BaseURL, current, sess)
 		if err != nil {
-			a.printf("[%s] Check error: %s\n", label, a.netErrorText(cfg.BaseURL, acct, err))
+			a.printf("[%s] Check error: %s\n", label, a.netErrorText(cfg.BaseURL, current, err))
 			state = onlineUnknown
 		} else if online {
 			state = onlineTrue
@@ -139,12 +183,12 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 		switch state {
 		case onlineFalse:
 			a.printf("[%s] Offline; attempting login\n", label)
-			ok, info, loginErr := a.doLogin(ctx, cfg.BaseURL, acct, sess)
+			ok, info, loginErr := a.doLogin(ctx, cfg.BaseURL, current, sess)
 			if loginErr != nil {
 				if ctx.Err() != nil {
 					return
 				}
-				a.printf("[%s] Login error: %s\n", label, a.netErrorText(cfg.BaseURL, acct, loginErr))
+				a.printf("[%s] Login error: %s\n", label, a.netErrorText(cfg.BaseURL, current, loginErr))
 				fd := decideAfterLoginFailure(backoff, loginFailureNetwork)
 				backoff = fd.backoff
 				delay = fd.delay
@@ -176,7 +220,7 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 		if elapsed < 0 {
 			elapsed = 0
 		}
-		_, stopped := waitForTrigger(ctx, trigger, waitDuration(delay, elapsed))
+		_, stopped := a.WaitTrigger(ctx, trigger, waitDuration(delay, elapsed))
 		if stopped {
 			return
 		}
@@ -184,6 +228,7 @@ func (a *App) runAccount(ctx context.Context, cancel context.CancelFunc, acct co
 }
 
 // runIfaceRestartLoop 定时按配置时间重启各账号绑定的接口（同接口去重）。
+// 绑定 wifi_wan 的账号通过管理器的 netifd 逻辑接口 ifdown/ifup 重启，不使用会中断 AP 的 ip link 或 wifi reload。
 func (a *App) runIfaceRestartLoop(ctx context.Context) {
 	var trigger dailyTrigger
 	check := func() {
@@ -194,6 +239,29 @@ func (a *App) runIfaceRestartLoop(ctx context.Context) {
 		accounts := a.loadAccounts()
 		seen := map[string]bool{}
 		for _, acc := range accounts {
+			if acc.WifiWAN != "" {
+				key := "wifi:" + acc.WifiWAN
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				a.printf("[giwifi-portal] Scheduled WiFi uplink restart: %s\n", acc.WifiWAN)
+				if a.Wifi == nil {
+					a.printf("[giwifi-portal] WiFi uplink %s restart failed: WiFi manager is unavailable\n", acc.WifiWAN)
+					continue
+				}
+				executed, err := a.Wifi.Recover(ctx, acc.WifiWAN)
+				if !executed {
+					a.printf("[giwifi-portal] WiFi uplink %s restart skipped: another recovery is in progress\n", acc.WifiWAN)
+					continue
+				}
+				if err != nil {
+					a.printf("[giwifi-portal] WiFi uplink %s restart failed: %s\n", acc.WifiWAN, err.Error())
+					continue
+				}
+				a.printf("[giwifi-portal] WiFi uplink %s restarted\n", acc.WifiWAN)
+				continue
+			}
 			iface := acc.Interface
 			if iface == "" || seen[iface] {
 				continue
@@ -210,9 +278,9 @@ func (a *App) runIfaceRestartLoop(ctx context.Context) {
 			a.printf("[giwifi-portal] Interface %s restarted\n", iface)
 		}
 	}
-	check()
 	ticker := time.NewTicker(a.RestartCheckPeriod)
 	defer ticker.Stop()
+	check()
 	for {
 		select {
 		case <-ctx.Done():
@@ -466,6 +534,7 @@ func (a *App) Run(ctx context.Context) error {
 		a.printf("[giwifi-portal] No enabled accounts; exiting\n")
 		return nil
 	}
+	a.applyWifiAtStartup(ctx, cfg.BaseURL)
 	a.printf("[giwifi-portal] Starting %d account monitor goroutines + scheduled interface restart/relogin goroutines\n", len(accounts))
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
