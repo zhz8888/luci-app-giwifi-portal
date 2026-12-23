@@ -170,3 +170,261 @@ msgstr ""
 
 msgid "Failed to save: %s"
 msgstr ""
+
+msgid "WPA2-PSK (recommended)"
+msgstr ""
+
+msgid "WPA2/WPA3 mixed"
+msgstr ""
+
+msgid "WPA3-SAE"
+msgstr ""
+
+msgid "Open network (no encryption)"
+msgstr ""
+
+msgid "Ready"
+msgstr ""
+
+msgid "Disconnected"
+msgstr ""
+
+msgid "No IPv4 address"
+msgstr ""
+
+msgid "No default gateway"
+msgstr ""
+
+msgid "No WiFi uplinks configured"
+msgstr ""
+
+msgid "Online"
+msgstr ""
+
+msgid "Offline"
+msgstr ""
+
+msgid "Unknown"
+msgstr ""
+
+msgid "SSID"
+msgstr ""
+
+msgid "Radio"
+msgstr ""
+
+msgid "Network interface"
+msgstr ""
+
+msgid "State"
+msgstr ""
+
+msgid "Associated"
+msgstr ""
+
+msgid "Yes"
+msgstr ""
+
+msgid "No"
+msgstr ""
+
+msgid "Signal"
+msgstr ""
+
+msgid "L3 device"
+msgstr ""
+
+msgid "Gateway"
+msgstr ""
+
+msgid "Bound account"
+msgstr ""
+
+msgid "Account online status"
+msgstr ""
+
+msgid "Reason"
+msgstr ""
+
+msgid "Connect and log in"
+msgstr ""
+
+msgid "Disconnect"
+msgstr ""
+
+msgid "Delete configuration"
+msgstr ""
+
+msgid "Failed to retrieve WiFi status. Check the network and try again."
+msgstr ""
+
+msgid "Invalid WiFi status output"
+msgstr ""
+
+msgid "The key must be empty for an open network."
+msgstr ""
+
+msgid "Enter the WiFi passphrase."
+msgstr ""
+
+msgid "Leave empty to keep the current key."
+msgstr ""
+
+msgid "Invalid WiFi uplink name. Use letters, digits and underscores (at most 64 characters)."
+msgstr ""
+
+msgid "A WiFi uplink with this name already exists."
+msgstr ""
+
+msgid "Invalid radio name."
+msgstr ""
+
+msgid "SSID is required and must be at most 32 characters."
+msgstr ""
+
+msgid "WPA passphrase must be 8 to 63 characters."
+msgstr ""
+
+msgid "A passphrase is required for encrypted networks."
+msgstr ""
+
+msgid "Invalid BSSID. Expected format aa:bb:cc:dd:ee:ff."
+msgstr ""
+
+msgid "Network name must match giwifi_wwan[A-Za-z0-9_]* and be at most 64 characters."
+msgstr ""
+
+msgid "Add WiFi uplink"
+msgstr ""
+
+msgid "Edit WiFi uplink"
+msgstr ""
+
+msgid "Section name"
+msgstr ""
+
+msgid "Letters, digits and underscores only; used as the wifi_wan section name."
+msgstr ""
+
+msgid "Enable this WiFi uplink"
+msgstr ""
+
+msgid "Radio name from the scan results, for example radio0."
+msgstr ""
+
+msgid "BSSID (optional)"
+msgstr ""
+
+msgid "Encryption"
+msgstr ""
+
+msgid "WiFi passphrase"
+msgstr ""
+
+msgid "Network interface (optional)"
+msgstr ""
+
+msgid "Must start with giwifi_wwan; leave empty to derive it from the section name."
+msgstr ""
+
+msgid "Save WiFi uplink"
+msgstr ""
+
+msgid "Scanning…"
+msgstr ""
+
+msgid "WiFi scan results"
+msgstr ""
+
+msgid "Failed to scan WiFi networks. Check the network and try again."
+msgstr ""
+
+msgid "Invalid WiFi scan output"
+msgstr ""
+
+msgid "No WiFi networks found"
+msgstr ""
+
+msgid "(hidden network)"
+msgstr ""
+
+msgid "Encrypted"
+msgstr ""
+
+msgid "Use this network"
+msgstr ""
+
+msgid "BSSID"
+msgstr ""
+
+msgid "Channel"
+msgstr ""
+
+msgid "Action"
+msgstr ""
+
+msgid "Refresh WiFi status"
+msgstr ""
+
+msgid "Scan WiFi"
+msgstr ""
+
+msgid "WiFi uplinks are managed by /usr/bin/giwifi-portal wifi, which only edits plugin-prefixed wireless and network sections. Save changes first, then use Connect and log in to apply and verify the uplink."
+msgstr ""
+
+msgid "WiFi Uplink"
+msgstr ""
+
+msgid "Scheduled re-login"
+msgstr ""
+
+msgid "Force every enabled account to log out and authenticate again at the configured time each day."
+msgstr ""
+
+msgid "Re-login time"
+msgstr ""
+
+msgid "Re-login account interval (seconds)"
+msgstr ""
+
+msgid "Random delay between accounts during scheduled re-login to reduce Portal rate limiting."
+msgstr ""
+
+msgid "WiFi uplink"
+msgstr ""
+
+msgid "Bind the account to a plugin-managed WiFi uplink; the authentication interface is resolved dynamically from its current l3_device."
+msgstr ""
+
+msgid "None (bind a static interface)"
+msgstr ""
+
+msgid "WiFi uplink \"%s\" is already bound to account \"%s\". Please remove the duplicate binding first."
+msgstr ""
+
+msgid "Log in; if already online, force a re-login"
+msgstr ""
+
+msgid "Connect failed"
+msgstr ""
+
+msgid "WiFi connection result"
+msgstr ""
+
+msgid "Disconnect failed"
+msgstr ""
+
+msgid "WiFi disconnect result"
+msgstr ""
+
+msgid "Delete the WiFi uplink configuration \"%s\"?"
+msgstr ""
+
+msgid "Failed to remove managed WiFi configuration"
+msgstr ""
+
+msgid "WiFi delete failed"
+msgstr ""
+
+msgid "WiFi uplink \"%s\" is bound to multiple accounts. Please remove the duplicate binding first."
+msgstr ""
