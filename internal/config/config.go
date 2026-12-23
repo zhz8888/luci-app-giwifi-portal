@@ -414,6 +414,75 @@ type Account struct {
 	AutoRebind bool
 	Enabled    bool
 	Weight     int
+	// WifiWAN 指向 wifi_wan 段名；非空时认证出接口由该无线上联当前的 l3_device 动态解析。
+	WifiWAN string
+}
+
+// WifiWAN 是 wifi_wan 段的配置投影，描述一个由插件管理的无线客户端（STA）上联。
+type WifiWAN struct {
+	Name       string
+	Enabled    bool
+	Radio      string
+	SSID       string
+	BSSID      string
+	Encryption string
+	Key        string
+	Network    string
+}
+
+// EffectiveNetwork 返回该无线上联使用的 netifd 逻辑接口名。
+// 配置未指定 network 时默认 giwifi_wwan_<段名>，避免与用户自建 logical interface 冲突。
+func (w WifiWAN) EffectiveNetwork() string {
+	if w.Network != "" {
+		return w.Network
+	}
+	return "giwifi_wwan_" + w.Name
+}
+
+// wifiWANSectionPattern 限定 wifi_wan 段名与引用值仅含字母、数字与下划线。
+var wifiWANSectionPattern = regexp.MustCompile("^[A-Za-z0-9_]+$")
+
+// ValidWifiWANSectionName 判断 wifi_wan 段名（以及 account.wifi_wan 引用）是否合法。
+func ValidWifiWANSectionName(name string) bool {
+	return name != "" && len(name) <= 64 && wifiWANSectionPattern.MatchString(name)
+}
+
+// LoadWifiWANsReport 按配置顺序加载 wifi_wan 段并返回告警列表。
+// 段名非法（无法安全用于 uci 命令）的段被跳过并产生英文告警；字段是否完整由 wifimanage 校验。
+func LoadWifiWANsReport(path string) ([]WifiWAN, []string) {
+	wans := make([]WifiWAN, 0)
+	warnings := make([]string, 0)
+	cfg, err := LoadUCI(path)
+	if err != nil || cfg == nil {
+		return wans, warnings
+	}
+	for _, name := range cfg.Order {
+		sec := cfg.Sections[name]
+		if sec == nil || sec.Type != "wifi_wan" {
+			continue
+		}
+		if !ValidWifiWANSectionName(name) {
+			warnings = append(warnings, fmt.Sprintf("[giwifi-portal] Skipping wifi_wan %s: invalid section name", name))
+			continue
+		}
+		wans = append(wans, WifiWAN{
+			Name:       name,
+			Enabled:    ParseBool(Pick(sec, "enabled", "1"), true),
+			Radio:      Pick(sec, "radio", ""),
+			SSID:       sec.Options["ssid"],
+			BSSID:      strings.ToLower(Pick(sec, "bssid", "")),
+			Encryption: strings.ToLower(Pick(sec, "encryption", "psk2")),
+			Key:        sec.Options["key"],
+			Network:    Pick(sec, "network", ""),
+		})
+	}
+	return wans, warnings
+}
+
+// LoadWifiWANs 加载 wifi_wan 段并丢弃告警，等价于 LoadWifiWANsReport 的第一个返回值。
+func LoadWifiWANs(path string) []WifiWAN {
+	wans, _ := LoadWifiWANsReport(path)
+	return wans
 }
 
 // parseWeight 解析账号权重：非数字或缺失回退 1，并钳位到 1..100。
@@ -448,7 +517,15 @@ func LoadAccountsReport(path string) ([]Account, []string) {
 	if err != nil || cfg == nil {
 		return accounts, warnings
 	}
+	// wifiWANs 记录可被账号引用的 wifi_wan 段名及其启用状态。
+	wifiWANs := make(map[string]bool)
+	for _, name := range cfg.Order {
+		if sec := cfg.Sections[name]; sec != nil && sec.Type == "wifi_wan" {
+			wifiWANs[name] = ParseBool(Pick(sec, "enabled", "1"), true)
+		}
+	}
 	ifaceOwner := make(map[string]string)
+	wifiWANOwner := make(map[string]string)
 	for _, name := range cfg.Order {
 		sec := cfg.Sections[name]
 		if sec == nil || sec.Type != "account" {
@@ -457,11 +534,48 @@ func LoadAccountsReport(path string) ([]Account, []string) {
 		if !ParseBool(Pick(sec, "enabled", "1"), true) {
 			continue
 		}
+		wifiWAN := sec.Options["wifi_wan"]
 		iface := sec.Options["interface"]
 		username := sec.Options["username"]
 		password := sec.Options["password"]
 		if username == "" || password == "" {
 			continue // 账号或密码不完整，静默跳过
+		}
+		if wifiWAN != "" {
+			if !ValidWifiWANSectionName(wifiWAN) {
+				warnings = append(warnings, fmt.Sprintf("[giwifi-portal] Skipping account %s: invalid wifi_wan reference", name))
+				continue
+			}
+			enabled, exists := wifiWANs[wifiWAN]
+			if !exists {
+				warnings = append(warnings, fmt.Sprintf("[giwifi-portal] Skipping account %s: wifi_wan %s does not exist", name, wifiWAN))
+				continue
+			}
+			if !enabled {
+				warnings = append(warnings, fmt.Sprintf("[giwifi-portal] Skipping account %s: wifi_wan %s is disabled", name, wifiWAN))
+				continue
+			}
+			if owner, taken := wifiWANOwner[wifiWAN]; taken {
+				warnings = append(warnings, fmt.Sprintf(
+					"[giwifi-portal] WiFi uplink %s is already bound by account %s; skipping account %s (the same wifi_wan cannot be bound by multiple accounts)",
+					wifiWAN, owner, name))
+				continue
+			}
+			wifiWANOwner[wifiWAN] = name
+			// 静态 interface 对绑定 wifi_wan 的账号不生效，避免设备名变化后误绑到其他 WAN。
+			iface = ""
+			accounts = append(accounts, Account{
+				Name:       name,
+				Username:   username,
+				Password:   password,
+				DeviceType: strings.ToLower(Pick(sec, "device_type", "windows")),
+				DeviceUA:   sec.Options["device_ua"],
+				AutoRebind: ParseBool(Pick(sec, "auto_rebind", "0"), false),
+				Enabled:    true,
+				Weight:     parseWeight(Pick(sec, "weight", "1")),
+				WifiWAN:    wifiWAN,
+			})
+			continue
 		}
 		if iface != "" && !ValidIfaceName(iface) {
 			warnings = append(warnings, fmt.Sprintf("[giwifi-portal] Skipping account %s: invalid interface name", name))
@@ -498,6 +612,40 @@ type Conflict struct {
 	Second    string
 }
 
+// WiFiConflict 描述同一 wifi_wan 段被两个账号重复引用的冲突。
+type WiFiConflict struct {
+	WiFiWAN string
+	First   string
+	Second  string
+}
+
+// CheckWiFiWANConfig 遍历全部 account 段（无论是否启用、账号是否完整），
+// 对非空 wifi_wan 引用做字符串级重复检测；引用是否存在由加载时校验。
+func CheckWiFiWANConfig(path string) []WiFiConflict {
+	conflicts := make([]WiFiConflict, 0)
+	cfg, err := LoadUCI(path)
+	if err != nil || cfg == nil {
+		return conflicts
+	}
+	owner := make(map[string]string)
+	for _, name := range cfg.Order {
+		sec := cfg.Sections[name]
+		if sec == nil || sec.Type != "account" {
+			continue
+		}
+		wan := sec.Options["wifi_wan"]
+		if wan == "" {
+			continue
+		}
+		if first, exists := owner[wan]; exists {
+			conflicts = append(conflicts, WiFiConflict{WiFiWAN: wan, First: first, Second: name})
+			continue
+		}
+		owner[wan] = name
+	}
+	return conflicts
+}
+
 // CheckConfig 遍历全部 account 段（无论是否启用、账号是否完整），
 // 对非空 interface 做字符串级重复检测。接口名是否合法不影响比较。
 func CheckConfig(path string) []Conflict {
@@ -510,6 +658,10 @@ func CheckConfig(path string) []Conflict {
 	for _, name := range cfg.Order {
 		sec := cfg.Sections[name]
 		if sec == nil || sec.Type != "account" {
+			continue
+		}
+		// 绑定 wifi_wan 的账号忽略静态 interface，只参与 CheckWiFiWANConfig 的引用冲突检测。
+		if sec.Options["wifi_wan"] != "" {
 			continue
 		}
 		iface := sec.Options["interface"]

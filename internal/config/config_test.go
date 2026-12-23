@@ -727,6 +727,12 @@ func TestCheckConfig(t *testing.T) {
 		"\toption interface 'bad/iface'",
 		"config account 'a7'",
 		"\toption interface ''",
+		"config account 'a8'",
+		"\toption interface 'eth2'",
+		"\toption wifi_wan 'w1'",
+		"config account 'a9'",
+		"\toption interface 'eth2'",
+		"\toption wifi_wan 'w2'",
 		"",
 	}, "\n")
 	conflicts := CheckConfig(writeTemp(t, text))
@@ -856,5 +862,160 @@ func TestGlobalECMPExplicitFalse(t *testing.T) {
 		if got := LoadGlobal(writeTemp(t, text)).ECMPEnabled; got != tc.want {
 			t.Fatalf("ecmp_enabled=%q -> %v, 期望 %v", tc.value, got, tc.want)
 		}
+	}
+}
+
+// TestLoadWifiWANsProjection 校验 wifi_wan 段的默认值、规范化与非法段名告警。
+func TestLoadWifiWANsProjection(t *testing.T) {
+	text := strings.Join([]string{
+		"config wifi_wan 'campus_5g'",
+		"\toption enabled '1'",
+		"\toption radio 'radio0'",
+		"\toption ssid 'GiWiFi-Campus 5G'",
+		"\toption key 'secret-key'",
+		"\toption encryption 'sae-mixed'",
+		"\toption bssid 'AA:BB:CC:DD:EE:FF'",
+		"config wifi_wan 'campus_2g'",
+		"\toption enabled '0'",
+		"\toption radio 'radio1'",
+		"\toption ssid 'GiWiFi-2G'",
+		"\toption network 'giwifi_wwan_legacy'",
+		"config wifi_wan 'bad-name'",
+		"\toption ssid 'ignored'",
+		"config wifi_wan",
+		"\toption ssid 'anonymous-wifi'",
+		"",
+	}, "\n")
+	wans, warnings := LoadWifiWANsReport(writeTemp(t, text))
+	if len(wans) != 2 {
+		t.Fatalf("期望 2 个 wifi_wan，得到 %d: %+v", len(wans), wans)
+	}
+	first := wans[0]
+	if first.Name != "campus_5g" || !first.Enabled || first.Radio != "radio0" ||
+		first.SSID != "GiWiFi-Campus 5G" || first.Key != "secret-key" ||
+		first.Encryption != "sae-mixed" || first.BSSID != "aa:bb:cc:dd:ee:ff" {
+		t.Fatalf("首个 wifi_wan 投影错误: %+v", first)
+	}
+	if got := first.EffectiveNetwork(); got != "giwifi_wwan_campus_5g" {
+		t.Fatalf("默认逻辑接口 = %q", got)
+	}
+	second := wans[1]
+	if second.Enabled || second.Encryption != "psk2" || second.EffectiveNetwork() != "giwifi_wwan_legacy" {
+		t.Fatalf("第二个 wifi_wan 默认值/显式网络错误: %+v (%q)", second, second.EffectiveNetwork())
+	}
+	if len(warnings) != 2 ||
+		!strings.Contains(warnings[0], "Skipping wifi_wan bad-name: invalid section name") ||
+		!strings.Contains(warnings[1], "Skipping wifi_wan @wifi_wan[3]: invalid section name") {
+		t.Fatalf("非法 wifi_wan 段名告警不符: %v", warnings)
+	}
+	if got := LoadWifiWANs(writeTemp(t, text)); len(got) != 2 {
+		t.Fatalf("LoadWifiWANs 应返回 2 个段，得到 %d", len(got))
+	}
+	if missing := LoadWifiWANs(filepath.Join(t.TempDir(), "absent")); missing == nil || len(missing) != 0 {
+		t.Fatalf("缺失配置应返回非 nil 空切片: %#v", missing)
+	}
+}
+
+// TestLoadAccountsWifiWANBinding 校验账号通过 wifi_wan 动态引用绑定上联的加载、告警与静态 interface 忽略规则。
+func TestLoadAccountsWifiWANBinding(t *testing.T) {
+	text := strings.Join([]string{
+		"config wifi_wan 'wan_a'",
+		"\toption enabled '1'",
+		"\toption radio 'radio0'",
+		"\toption ssid 'A'",
+		"config wifi_wan 'wan_off'",
+		"\toption enabled '0'",
+		"\toption radio 'radio1'",
+		"\toption ssid 'B'",
+		"config account 'wifi1'",
+		"\toption interface 'eth-legacy'",
+		"\toption wifi_wan 'wan_a'",
+		"\toption username 'u1'",
+		"\toption password 'p1'",
+		"\toption weight '7'",
+		"config account 'dup'",
+		"\toption wifi_wan 'wan_a'",
+		"\toption username 'u2'",
+		"\toption password 'p2'",
+		"config account 'missing_ref'",
+		"\toption wifi_wan 'no_such_wan'",
+		"\toption username 'u3'",
+		"\toption password 'p3'",
+		"config account 'disabled_ref'",
+		"\toption wifi_wan 'wan_off'",
+		"\toption username 'u4'",
+		"\toption password 'p4'",
+		"config account 'bad_ref'",
+		"\toption wifi_wan 'bad-ref'",
+		"\toption username 'u5'",
+		"\toption password 'p5'",
+		"config account 'wired'",
+		"\toption interface 'eth0'",
+		"\toption username 'u6'",
+		"\toption password 'p6'",
+		"",
+	}, "\n")
+	accounts, warnings := LoadAccountsReport(writeTemp(t, text))
+	if len(accounts) != 2 {
+		t.Fatalf("期望保留 wifi1 与 wired 两个账号，得到 %d: %+v", len(accounts), accounts)
+	}
+	if accounts[0].Name != "wifi1" || accounts[0].WifiWAN != "wan_a" || accounts[0].Interface != "" || accounts[0].Weight != 7 {
+		t.Fatalf("wifi 账号投影错误: %+v", accounts[0])
+	}
+	if accounts[1].Name != "wired" || accounts[1].WifiWAN != "" || accounts[1].Interface != "eth0" {
+		t.Fatalf("有线账号投影错误: %+v", accounts[1])
+	}
+	for _, needle := range []string{
+		"WiFi uplink wan_a is already bound by account wifi1; skipping account dup",
+		"Skipping account missing_ref: wifi_wan no_such_wan does not exist",
+		"Skipping account disabled_ref: wifi_wan wan_off is disabled",
+		"Skipping account bad_ref: invalid wifi_wan reference",
+	} {
+		found := false
+		for _, w := range warnings {
+			if strings.Contains(w, needle) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("缺少告警 %q；实际 %v", needle, warnings)
+		}
+	}
+	if len(warnings) != 4 {
+		t.Fatalf("告警数量 = %d，期望 4: %v", len(warnings), warnings)
+	}
+}
+
+// TestCheckWiFiWANConfig 校验重复 wifi_wan 引用检测覆盖禁用/不完整账号。
+func TestCheckWiFiWANConfig(t *testing.T) {
+	text := strings.Join([]string{
+		"config account 'a1'",
+		"\toption wifi_wan 'wan_a'",
+		"config account 'a2'",
+		"\toption enabled '0'",
+		"\toption wifi_wan 'wan_a'",
+		"config account 'a3'",
+		"\toption wifi_wan 'wan_b'",
+		"config account 'a4'",
+		"\toption wifi_wan 'wan_b'",
+		"config account 'a5'",
+		"",
+	}, "\n")
+	got := CheckWiFiWANConfig(writeTemp(t, text))
+	want := []WiFiConflict{
+		{WiFiWAN: "wan_a", First: "a1", Second: "a2"},
+		{WiFiWAN: "wan_b", First: "a3", Second: "a4"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("冲突数量 = %d，期望 %d: %+v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("冲突[%d] = %+v，期望 %+v", i, got[i], want[i])
+		}
+	}
+	if missing := CheckWiFiWANConfig(filepath.Join(t.TempDir(), "absent")); missing == nil || len(missing) != 0 {
+		t.Fatalf("缺失配置应返回非 nil 空切片: %#v", missing)
 	}
 }
