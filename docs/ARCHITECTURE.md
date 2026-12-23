@@ -9,6 +9,7 @@
 - **上游原始参考项目**：GiWiFi Web Portal 认证协议、UCI/CLI 行为及早期 Python 实现参考自 [shihao618/openwrt-giwifi](https://github.com/shihao618/openwrt-giwifi)。本项目是独立的 Go 重构实现；该参考项目用于追溯协议与实现来源，不是本项目的旧版本回退方案。
 - **前后端分包**：`giwifi-portal` 提供守护进程、UCI 配置与网络策略脚本；`luci-app-giwifi-portal` 提供 LuCI 页面并依赖前者；两包均兼容 OpenWrt 24.10.x 的 opkg 与 25.12.x 的 apk。
 - **无侵入的只读探测 + 明确出接口**：认证请求通过指定 Linux 网卡发出；多 WAN 场景中，账号认证使用 `SO_BINDTODEVICE` 加绑定该接口的源 IPv4，LAN 流量则由原生 ECMP 默认路由承载。
+- **插件内 WiFi 上联**：`wifi_wan` 描述无线 STA 上联，`internal/wifimanage` 只生成/清理 `giwifi_sta_*` 与 `giwifi_wwan*` 插件前缀 UCI 段；绑定账号在每个检查周期由 netifd 当前 `l3_device` 动态解析出接口，解析失败即 fail-closed，不退回静态接口或系统默认路由。
 
 ## 2. 代码组织
 
@@ -22,7 +23,8 @@
 │   ├── transport/          # HTTP/HTTPS 请求、TLS、Linux 出接口/源地址绑定
 │   ├── netstate/           # 接口地址、默认路由、邻居与恢复操作
 │   ├── logfile/            # 认证日志：追加、脱敏、裁剪、读取
-│   ├── daemon/             # CLI 子命令、登录/注销/查询、调度与守护循环
+│   ├── wifimanage/         # WiFi STA 上联：扫描、UCI 生成/回滚/清理、状态与逻辑接口恢复
+│   ├── daemon/             # CLI 子命令、登录/注销/查询、调度与守护循环、wifi 子命令接入
 │   └── version/            # 版本变量（由 -ldflags 注入）
 ├── configs/giwifi-portal   # 默认 UCI 配置模板
 ├── openwrt/
@@ -41,19 +43,20 @@
 
 | 包 | 主要职责 | 关键约束 |
 |:---|:---|:---|
-| `internal/config` | 解析 UCI 文本（引号、转义、匿名段、裸值），投影 `GlobalConfig` / `Account`，校验接口唯一性 | 仅依赖标准库，不调用 `uci` 命令解析配置 |
+| `internal/config` | 解析 UCI 文本（引号、转义、匿名段、裸值），投影 `GlobalConfig` / `Account` / `WifiWAN`，校验静态接口与 `wifi_wan` 引用唯一性 | 仅依赖标准库，不调用 `uci` 命令解析配置；非法/被禁用/重复的 `wifi_wan` 绑定产生英文告警并跳过账号 |
 | `internal/portal` | 解析登录页表单与隐藏字段；AES-128-CBC + ZeroPadding；`encodeURIComponent` 等价编码；解析认证/查询/注销/换绑响应；判定自动换绑；短时会话缓存 | 纯协议函数，不做网络或文件 I/O |
 | `internal/transport` | 每次请求构建独立的 HTTP 客户端；可控 TLS、超时、响应体上限；Linux 绑定出接口与源地址 | 不跟随重定向、不读环境代理、不自动解压、不使用 cookie jar、不协商 HTTP/2；绑定失败不回退默认路由 |
 | `internal/netstate` | 获取接口 MAC/IPv4、网关、路由设备和邻居状态；等待接口就绪；必要时刷新 ARP、恢复默认路由或重启接口 | 外部命令使用 argv 且逐条超时，接口名先做白名单校验 |
 | `internal/logfile` | 固定 UTC+8 时间戳写入认证日志；账号脱敏；动态字段净化限长；跨进程锁下原子裁剪 | 默认保留最新 50 条，超过 100 条触发裁剪；日志权限 0600；日志失败不影响认证 |
-| `internal/daemon` | 实现 CLI；登录、注销、在线查询、强制重登、自动换绑；账号轮询、退避、定时任务、接口恢复、策略同步 | 每个账号独立协程；同一接口只允许一个账号；恢复动作互斥 |
+| `internal/wifimanage` | 扫描 radio；幂等生成/同步/移除插件自有 wireless/network 段并 reload；查询 radios/uplinks 状态；解析 `wifi_wan` 当前 `l3_device`；`ifdown`/`ifup` 逻辑接口恢复 | 仅操作插件前缀段；`uci batch` 经 stdin 传密码，不进 argv/日志；失败/超时/取消回滚；同主机修改加跨进程锁；恢复不调用 `wifi reload` |
+| `internal/daemon` | 实现 CLI；登录、注销、在线查询、强制重登、自动换绑；账号轮询、退避、定时任务、接口恢复、策略同步；`wifi` 子命令与动态出接口 | 每个账号独立协程；同一接口只允许一个账号；恢复动作互斥；WiFi 账号解析失败 fail-closed，不退化默认路由 |
 | `internal/version` | 保存构建时注入的 `Version` | 本地构建由 `scripts/build.sh` / `scripts/build.ps1` 的 `PKG_VERSION` 注入；OpenWrt SDK 打包由 `openwrt/Makefile` 注入 |
 
 ## 3. 认证流程
 
 以下流程对应 Web `authLogin` 协议实现，主要代码位于 `internal/portal` 与 `internal/daemon/protocol.go`：
 
-1. **读取配置**：从 `/etc/config/giwifi-portal` 读取 `main` 全局段与已启用的 `account` 段；用户名/密码缺失、接口名非法或重复绑定同一接口的账号会被跳过并输出告警。
+1. **读取配置**：从 `/etc/config/giwifi-portal` 读取 `main` 全局段与已启用的 `account` 段；用户名/密码缺失、接口名非法、重复绑定同一接口/同一 `wifi_wan` 的账号会被跳过并输出告警。绑定 `wifi_wan` 的账号禁用静态 `interface`，其出接口交给 `wifimanage.Resolve` 动态解析。
 2. **获取登录页**：按账号配置选择 User-Agent（自定义 `device_ua` 优先，否则按 `device_type` 查预设，未知类型回退 Windows），向 `base_url + /gportal/web/login?has_reload=1&pagetype=login&logintype=1` 发起 GET，提取页面隐藏字段、`iv`、账号/密码输入框及 `PHPSESSID`。若 Portal 拒绝请求，实现包含 UA 回退处理。
 3. **构造表单**：按页面输入框顺序序列化 `#frmLogin`（或页面 `cryptoEncode(...)` 指定的表单），跳过按钮；未选中的 checkbox/radio 不提交；账号、密码字段替换为配置值，`userMac` 默认取绑定接口 MAC。
 4. **加密并提交**：表单明文经 **AES-128-CBC + ZeroPadding** 加密为 Base64（`data`），连同 `iv` 通过 POST 发送到 `/gportal/web/authLogin?round=<随机数>`。固定 Web 密钥属于 Portal 协议常量，不构成保密手段，详见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#6-安全说明)。
@@ -89,6 +92,13 @@
 
 认证前会检查绑定接口是否具备可用 IPv4、默认网关及可用邻居状态。接口异常时按需刷新 ARP、通过 netifd 重启逻辑接口（`ifdown`/`ifup`）或在无法解析逻辑接口时回退到链路 down/up，并确保默认路由存在；同一时刻只允许一个账号触发接口恢复，防止多个 WAN 同时闪断导致 ECMP 只剩单路径。
 
+### 插件内 WiFi 上联生命周期与恢复
+
+- **配置与生成**：`wifi_wan` 段保存 radio/SSID/BSSID/encryption/key/network 意图（字段校验见 [CONFIGURATION.md](CONFIGURATION.md#wifi_wan-无线上联段)）。`wifimanage.Apply` 将其投影为 `wireless.giwifi_sta_<段名>` 与 `network.<network>`（`proto dhcp`）；`uci batch` 通过标准输入传递，密码不进入进程参数表，错误文本对密码脱敏。应用前快照原文件，batch、reload 或等待就绪失败/超时/取消时恢复快照、`uci revert` 并重新 `network reload`/`wifi reload`；配置未变化但接口未就绪时只对逻辑接口 `ifdown`/`ifup`，避免 `wifi reload` 影响同 radio 的 AP 客户端。`Remove` 只删除该 `wifi_wan` 对应的插件段，幂等且保留 `giwifi-portal` 中的 `wifi_wan` 配置；`Recover` 仅在进程内互斥下对逻辑接口执行 `ifdown` → 等待 → `ifup`，返回 `executed=false` 告知已有恢复进行中。修改操作同时由进程内互斥与 `/run/giwifi-portal-wifi.lock` 跨进程锁串行化。
+- **就绪判定**：`Apply` 与 `Resolve` 通过 `ubus call network.interface.<network> status` 读取 netifd 的 `up`、`l3_device`、IPv4 与默认网关；`Apply` 还复用既有 `netstate.IfaceReady`（含路由/邻居检查）确认可用后才报告成功。`Status` 额外通过 ubus `iwinfo`（不可用时回退 `iwinfo <device> info` 文本）补充关联 SSID、信号与质量；输出不含任何密码。
+- **账号与守护**：绑定 `wifi_wan` 的账号在 `login/logout/status/check`、守护周期检查、强制重登与定时任务前都先动态解析出当前 `l3_device`；解析失败 (`Resolve` 报错) 一律视为不可用，绝不使用静态 `interface` 或默认路由。守护运行时 CLI 仍只把原始账号（稳定队列键）入队，认证仅由账号自己的监控协程执行；因 WiFi 上联失败的检查（未关联、无 `l3_device`、无 IPv4、无网关或邻居异常）都累计连续失败，连续 3 次且距上次恢复 ≥300 秒时调用 `Wifi.Recover` 重启逻辑接口，而非普通 WAN 的 `RecoverInterface`；定时重启同样走 `Wifi.Recover`。强制重登遇到 WiFi 可恢复故障时，通过 `Wifi.Recover` 重启上联、轮询重新解析出 `l3_device`、等待就绪后仅重试一次认证；业务/协议失败不触发恢复。
+- **启动应用**：守护进程 `Run` 在启动账号监控协程前，对存在启用 `wifi_wan` 的配置调用一次 `Wifi.Apply(ctx, "", baseURL)`；全部禁用时对各上联调用幂等的 `Wifi.Remove(ctx, name)` 清理可能遗留的插件段；未配置任何 `wifi_wan` 时直接跳过。失败只记录英文日志，不阻塞其它账号；随后由账号循环动态解析与检查，保证重启路由器或 `giwifi-portal` 配置 reload 后上联配置自动生效。
+
 ### 定时与手动任务
 
 - **每日定时强制重登**：`relogin_enabled`、`relogin_time` 控制，账号间附加 0～`relogin_jitter` 秒随机延迟（配置钳位 0～300 秒）；同一账号同一分钟只触发一次。
@@ -107,6 +117,7 @@ default
 ```
 
 - 只为已启用、账号/密码完整、绑定合法且当前具备全局 IPv4 与可用网关邻居的接口生成 nexthop；同一接口只计一次；
+- 绑定 `wifi_wan` 的账号没有静态 `interface`，策略脚本经 `config_get wifi_wan` 读取段名与可选 `network`，校验插件前缀后以 `ubus call network.interface.<net> status` 解析当前 STA 的 `l3_device`（优先 `jsonfilter -e '@.l3_device'`，缺失时回退读取 ubus 文本输出中同一行的 `l3_device` 字段），再执行与静态接口相同的 IPv4/默认网关/ARP 邻居健康过滤；WiFi 逻辑接口未就绪、被禁用、缺少 `ubus` 或无法解析设备时不生成 nexthop；
 - 账号认证套接字通过 `SO_BINDTODEVICE` 和源 IPv4 绑定直接出对应 WAN，不需要每账号路由表或源地址 `ip rule`；
 - LAN 与 UA3F 代理流量走 main 表的原生 ECMP 默认路由；内核对每条新连接做哈希，因此收益是**多连接总带宽叠加**，单条 TCP 连接仍只走一条 WAN；
 - `giwifi-policy` 仅在成功安装带 `proto 199` 标记的 ECMP 默认路由后临时设置 `net.ipv4.fib_multipath_hash_policy = 1`，让哈希包含 L4 端口；`/etc/sysctl.d/99-giwifi-ecmp.conf` 不再无条件覆盖全局 sysctl，cleanup/降到单 WAN 时会恢复原值；
@@ -120,7 +131,9 @@ default
 | 路径 | 说明 |
 |:---|:---|
 | `/usr/bin/giwifi-portal` | Go 静态后端 ELF |
-| `/etc/config/giwifi-portal` | UCI 配置（apk/ipk conffile，升级保留） |
+| `/etc/config/giwifi-portal` | UCI 配置（apk/ipk conffile，升级保留）；含 `wifi_wan`、`account` 等配置段与 LuCI 空占位段 |
+| `/etc/config/wireless`、`/etc/config/network` | 仅由 `wifimanage` 追加/更新/删除 `giwifi_sta_*`、`giwifi_wwan*` 插件前缀段，不改动用户段；失败时按快照回滚 |
+| `/run/giwifi-portal-wifi.lock` | WiFi 配置修改跨进程 `flock` 锁文件（`wifimanage` 与 CLI/守护共用） |
 | `/etc/init.d/giwifi-portal` | procd 服务脚本 |
 | `/usr/sbin/giwifi-policy` | 原生 ECMP 策略脚本 |
 | `/etc/hotplug.d/iface/90-giwifi-policy` | 接口状态 hotplug，异步触发策略重建 |

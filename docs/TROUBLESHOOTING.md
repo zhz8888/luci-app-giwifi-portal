@@ -93,6 +93,20 @@ sysctl net.ipv4.fib_multipath_hash_policy
 
 确认账号 `interface` 填的是 Linux 网络设备名（如 `wan`、`eth0`、`mwan1`），不是 UCI interface 段名；多 WAN 时每个账号应绑定各自 WAN 设备。Go 传输层在 Linux 上先 `SO_BINDTODEVICE` 再绑定该接口源 IPv4，绑定失败会直接报错而不会回退到默认路由。
 
+绑定 `wifi_wan` 的账号不使用静态 `interface`：先看 `/usr/bin/giwifi-portal wifi status` 中该上联的 `state`、`l3_device`、`ipv4`、`gateway` 与 `account_online`；解析失败时账号会报 `WiFi uplink ... is not connected yet` 等错误并跳过认证，这是防止误用默认路由的预期 fail-closed 行为。
+
+### WiFi 上联无法连接、扫描失败或账号离线
+
+依次排查：
+
+1. **查看结构化状态**：`/usr/bin/giwifi-portal wifi status`。`state=down` 表示未关联或逻辑接口未 up/无 `l3_device`；`no_ipv4` 表示 DHCP 未完成；`no_gateway` 表示 netifd 未报告默认网关；只有 `ready` 且绑定账号在线才可正常认证；
+2. **确认配置与生成段**：`uci show giwifi-portal` 中 `wifi_wan` 段名与 `account.wifi_wan` 引用一致且未被禁用；`uci show wireless | grep giwifi_sta_` 与 `uci show network | grep giwifi_wwan` 应只见插件前缀段。配置改动后可执行 `/usr/bin/giwifi-portal wifi apply [name]`，或点 LuCI 对应上联 **连接并登录**；失败时查看英文错误（可能已回滚 UCI，避免留下半写入配置）；
+3. **扫描为空或失败**：`/usr/bin/giwifi-portal wifi scan [radio]` 会先尝试 ubus `iwinfo`，再回退 `iwinfo <device> scan`；缺少 `iwinfo` 能力、radio 未启用/未 up 或驱动不支持扫描时返回明确错误。先确认 `ubus call network.wireless status` 中有可用 radio 与接口名；
+4. **信号/关联字段缺失**：`wifi status` 的信号依赖 ubus `iwinfo` 或 `iwinfo <device> info`，不可用时保持 0/空但不影响 netifd 状态是否 ready；
+5. **切换配置或恢复**：配置变化时 `wifi apply` 走 `network reload` + `wifi reload` + `ifup <逻辑接口>`；配置未变但链路未就绪只用 `ifdown/ifup <逻辑接口>`。守护对连续 3 次不可用的 WiFi 账号节流调用同样逻辑接口恢复。不要用 `ip link set <STA> down/up` 替代，它可能不会触发 wpa_supplicant 重关联，也可能影响同接口 AP；
+6. **Portal 认证仍失败**：核对绑定账号是否启用且用户名/密码完整；WiFi 就绪仅保证 L3，Portal 业务失败仍按认证排障处理。若用 WiFi 上联给 LAN 设备共享上网，确认生成的 `giwifi_wwan_*` 已加入 WAN 防火墙区域并启用转发/NAT（插件不自动改 `firewall`）；
+7. **WiFi 密码未泄露给进程表**：后端只通过 `uci batch` 标准输入传递密钥并脱敏错误；排查时不要将含 `key` 的 UCI 文件、LuCI 页面或抓包输出贴到公开 Issue。
+
 ## 4. 认证与在线状态问题
 
 ### 一直显示掉线 / 查询异常
@@ -144,7 +158,9 @@ logread -f | grep giwifi-portal
 - **WAN 侧认证**：插件用于路由器接入校园网并在 WAN 侧完成 Portal 认证，从而让内网设备经路由上网；不适用于必须在每台终端浏览器中单独认证的场景；
 - **平台与打包**：发布面同时覆盖 OpenWrt **24.10.x**（`opkg`，`.ipk`）与 **25.12.x**（`apk`，`.apk`）；Go 二进制按架构打包，不提供未列出架构的预构建包；其他 OpenWrt 版本未列入验证矩阵；
 - **ECMP 行为**：只能对多连接进行哈希分摊，单连接仍使用单 WAN；ECMP 会保留自然的网关/接口健康要求，接口短暂异常时该 WAN 可能暂不参与；
-- **自动化验证范围**：仓库测试覆盖 Go 单测、mock Portal 端到端与脚本静态检查，不替代真实校园网环境、真实 OpenWrt 多 WAN 设备的部署验证。
+- **WiFi 上联驱动/固件差异（尚未实机验证）**：不同无线驱动、wpad 变体与 OpenWrt 版本对 STA 扫描、WPA2/WPA3（`psk2`/`sae`/`sae-mixed`）、BSSID 锁定、同 radio STA+AP 并发、信道/ACS 约束及固定 MAC/`auto_rebind` 的实际行为可能不同；某些驱动在同一 radio 新建 STA 会中断 AP 客户端。当前仅通过 Go 单元/桩测试与脚本静态检查验证，未完成真实路由器/真实校园网 WiFi 的实机验收，部署前请在目标设备验证。若需要 `jsonfilter`/`ubus`/`iwinfo`，请通过 `opkg`/`apk` 安装对应基础工具；
+- **上游依赖未就绪**：WiFi 上联就绪判定要求接口具备 IPv4 与默认网关；仅有 IPv6（IPv6-only）的上游不满足当前 `IfaceReady`/`Apply` 条件；
+- **自动化验证范围**：仓库测试覆盖 Go 单测、mock Portal 端到端与脚本静态检查，不替代真实校园网环境、真实 OpenWrt 多 WAN 或无线设备的部署验证。
 
 ## 8. 上游原始参考项目
 

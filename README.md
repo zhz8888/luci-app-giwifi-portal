@@ -8,16 +8,17 @@
 
 - **自动认证与掉线重登**：轮询在线状态，掉线后自动重新登录；连续失败采用指数退避，并支持热点共享/配额耗尽类提示的长退避。
 - **多账号、多 WAN**：每个账号可绑定独立 WAN 设备，分别维护在线状态；支持原生 ECMP 默认路由，多连接总带宽可跨 WAN 聚合。
+- **插件内 WiFi 上联（STA）**：可在 LuCI 的 **WiFi 上联** 页签扫描/配置多个 `wifi_wan`（radio、SSID、BSSID、加密方式、密钥），由插件仅生成自有前缀的 wireless/network 段并拉起 STA；账号通过 `wifi_wan` 绑定后按当前 netifd `l3_device` 动态认证，连接失败/超时回滚，连续不可用与强制重登可按节流策略重启逻辑接口，并参与原生 ECMP。该能力目前完成代码与桩/静态测试，真实无线驱动与校园网的实机验收尚待进行。
 - **自动换绑**：可选在 Portal 绑定冲突/设备数超限时自动换绑到当前接口 MAC；不会对密码错误、风控或封禁类失败触发换绑。
 - **终端标识控制**：支持 Windows / iPad / iPhone / Android 预设 UA 或自定义 UA，并可同步给 UA3F。
 - **定时任务**：可按天定时强制重登（账号间随机抖动）或定时重启接口。
-- **LuCI 图形管理**：运行状态、账号管理、在线登录/停止、定时设置与认证日志，保存并应用后由 procd 自动重载配置。
+- **LuCI 图形管理**：运行状态、账号管理、WiFi 上联扫描/配置/状态/连接、在线登录/停止、定时设置与认证日志，保存并应用后由 procd 自动重载配置。
 - **轻量部署**：后端仅使用 Go 标准库，不依赖 Python/OpenSSL；兼容 OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk），每个目标架构提供独立的 `.ipk` / `.apk` 包，本地/交叉构建由 `scripts/build.sh` 与 `scripts/build.ps1` 双脚本完成（OpenWrt SDK 打包仍使用包内 `Makefile` 配方）。发布维护者可用 `scripts/sign_openwrt.py` 与仓库外私钥完成 APK v3 重签、opkg 索引签名和公钥验签，详见 [构建文档](docs/BUILDING.md#54-软件包签名)。
 
 ## 支持环境
 
 - **系统**：OpenWrt 24.10.x（`opkg`，`.ipk` 包）与 OpenWrt 25.12.x（`apk`，`.apk` 包）。安装脚本会自动识别包管理器，选择对应的包格式。
-- **运行期依赖**：`ip-full`（原生 ECMP multipath）、`ca-bundle`（HTTPS Portal 证书校验）；标准 rootfs 通常已有，最小固件可能需补装。
+- **运行期依赖**：`ip-full`（原生 ECMP multipath）、`ca-bundle`（HTTPS Portal 证书校验），WiFi 上联另需 OpenWrt 基础的 `uci`、`ubus`、netifd（`ifup`/`ifdown`/`wifi reload`）与可选 `iwinfo`（扫描/信号查询）、`jsonfilter`（策略脚本解析 `l3_device`，缺失时回退读取 ubus 文本输出）；标准 rootfs 通常已有，最小固件可能需补装。
 - **LuCI 依赖**：`luci-base`、`luci-mod-network`、`giwifi-portal`（由界面包自动声明）。
 
 后端是架构相关的静态二进制，当前发布矩阵如下；其他架构需自行交叉编译或通过 SDK 构建：
@@ -98,7 +99,9 @@ config account 'campus'
 	option device_type 'windows'
 ```
 
-保存后重启服务使配置生效：`/etc/init.d/giwifi-portal restart`。日志可用 `logread -f | grep giwifi-portal` 或 `/usr/bin/giwifi-portal log` 查看。
+如使用插件内 WiFi 上联，可添加 `config wifi_wan 'campus_5g'` 配置段并在账号中填写 `option wifi_wan 'campus_5g'`（无需静态 `interface`），完整选项、加密方式与密钥要求见 [配置参考](docs/CONFIGURATION.md#wifi_wan-无线上联段)。
+
+保存后重启服务（或 LuCI 保存并应用）使配置生效：`/etc/init.d/giwifi-portal restart`；WiFi 上联也可先执行 `/usr/bin/giwifi-portal wifi connect <名称>` 应用配置并通过绑定账号验证认证。日志可用 `logread -f | grep giwifi-portal` 或 `/usr/bin/giwifi-portal log` 查看。
 
 ### 3. 常用命令
 
@@ -109,12 +112,17 @@ config account 'campus'
 | `giwifi-portal status`        | 查看各账号在线状态与在线时长                         |
 | `giwifi-portal check`         | 在线检查：0=全部在线，1=存在掉线，2=查询异常         |
 | `giwifi-portal log`           | 查看最近认证日志（最新在上，最多 50 条）             |
-| `giwifi-portal check-config`  | 检查重复接口绑定：0=通过，1=冲突                     |
+| `giwifi-portal check-config`  | 检查重复接口/wifi_wan 绑定：0=通过，1=冲突           |
+| `giwifi-portal wifi status`   | 查看 WiFi 上联状态 JSON（关联/信号/l3_device/IPv4/网关/账号在线） |
+| `giwifi-portal wifi scan [radio]` | 扫描 WiFi 并输出结果 JSON 列表                    |
+| `giwifi-portal wifi apply [名称]` | 生成/同步插件管理的无线与网络段并等待就绪       |
+| `giwifi-portal wifi connect <名称>` | 应用指定上联并对其绑定账号执行登录/验证         |
+| `giwifi-portal wifi remove <名称>` | 断开并清理该上联生成的插件 wireless/network 段    |
 | `giwifi-portal run`           | 常驻监控循环（由 procd 启动）                        |
 
 ## 多 WAN 与原生 ECMP
 
-启用多个账号并绑定不同 WAN 后，`giwifi-policy` 会根据已启用的健康接口生成一条带多个 nexthop 的原生 ECMP 默认路由；账号认证请求通过 `SO_BINDTODEVICE` 与源 IPv4 绑定各自接口发出。该方案**不使用 mwan3**，启用多 WAN 前请停用 mwan3，并确保已安装 `ip-full`、内核支持 multipath 且接口已获得 IPv4 与可用网关。
+启用多个账号并绑定不同 WAN（静态 `interface` 或 `wifi_wan` 上联）后，`giwifi-policy` 会根据已启用的健康接口（WiFi 绑定账号按当前 netifd `l3_device` 动态解析）生成一条带多个 nexthop 的原生 ECMP 默认路由；账号认证请求通过 `SO_BINDTODEVICE` 与源 IPv4 绑定各自接口发出。该方案**不使用 mwan3**，启用多 WAN 前请停用 mwan3，并确保已安装 `ip-full`、内核支持 multipath 且接口已获得 IPv4 与可用网关。
 
 ECMP 按连接做哈希，因此多连接下载可以叠加总带宽，但单个 TCP 连接仍只使用一条 WAN。开关为 `main.ecmp_enabled`（默认开启），权重为账号 `weight`（1～100）。详细说明与排障见 [配置文档](docs/CONFIGURATION.md#6-原生-ecmp-多-wan-使用说明) 和 [排障指南](docs/TROUBLESHOOTING.md#3-ecmp-与多-wan-问题)。
 

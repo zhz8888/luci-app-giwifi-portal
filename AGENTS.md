@@ -11,14 +11,15 @@
 ## 代码地图
 
 - `main.go` → `cmd/root.go`：进程入口、信号处理，调用 `daemon.NewApp` 与 `App.Execute` 并返回退出码。
-- `internal/config`：流式解析 UCI、投影全局/账号配置、检测重复接口绑定；仅标准库，不调用 `uci` 解析配置。
+- `internal/config`：流式解析 UCI、投影全局/账号/`wifi_wan` 配置、检测重复接口与重复 `wifi_wan` 绑定；绑定 `wifi_wan` 引用非法/不存在/被禁用/重复时跳过账号并输出英文告警，此时忽略静态 `interface`；仅标准库，不调用 `uci` 解析配置。
 - `internal/portal`：纯协议函数（不读写网络/文件）：登录页表单解析、AES-128-CBC/编码、认证/查询/注销/换绑响应解析、换绑判定、60 秒会话缓存。
 - `internal/transport`：每次请求独立 HTTP/HTTPS 客户端，控制超时/响应体上限/TLS，Linux 下绑定出接口与源 IPv4；错误按类型分类。
+- `internal/wifimanage`：插件内 WiFi 上联（STA）管理：扫描 radio、查询状态与关联/信号、将 `wifi_wan` 幂等生成/回滚/清理为 `wireless.giwifi_sta_*` 与 `network.giwifi_wwan*` 插件前缀段、解析当前 `l3_device`、经 `ifdown/ifup` 恢复逻辑接口。外部命令 argv 切片并带超时；WiFi 密码只经 `uci batch` 标准输入传递，不进 argv/日志/错误文本；失败/超时/取消按快照回滚 UCI 并重载。修改操作使用进程内互斥与 `/run/giwifi-portal-wifi.lock` 跨进程锁；`Recover` 不调用 `wifi reload`，避免影响同 radio 的 AP 客户端。
 - `internal/netstate`：调用 `ip`、`ubus`、`ifdown/ifup`、`ping` 查询并恢复接口；argv 执行且逐条超时，接口名白名单校验。
 - `internal/logfile`：认证日志的脱敏、净化、限长、追加、跨进程锁、原子裁剪与读取；固定 UTC+8、权限 0600，I/O 失败静默不影响认证。
-- `internal/daemon`：CLI 子命令、Portal 登录/注销/查询协议编排、强制重登、换绑、退避、定时任务、重登队列与 watchdog、UA3F UA 同步。
+- `internal/daemon`：CLI 子命令（含 `wifi scan|status|apply|connect|remove`）、Portal 登录/注销/查询协议编排、强制重登、换绑、退避、定时任务、重登队列与 watchdog、UA3F UA 同步；绑定 `wifi_wan` 的账号在每个检查周期与强登路径按 netifd 当前 `l3_device` 动态解析接口，解析失败 fail-closed（绝不回退静态接口或默认路由）；WiFi 账号不可用连续 3 次且距上次恢复 ≥300 秒通过 `Wifi.Recover` 恢复，强制重登可恢复故障重解析后仅重试一次，定时重启亦走 `Wifi.Recover`；`Run` 启动时会应用启用的 `wifi_wan`（全部禁用时清理遗留插件段，未配置则跳过）。
 - `internal/version`：版本变量，由 `-ldflags` 注入；本地脚本默认 `1.0.0_rc1`，`--version` 输出 `giwifi-portal <版本>`。
-- `configs/giwifi-portal`：默认 UCI 模板；其中 `status`、`log` 占位段供 LuCI 的 `DummyValue` 承载，后端忽略它们但不要删除。
+- `configs/giwifi-portal`：默认 UCI 模板；其中 `status`、`wifi`、`log` 占位段供 LuCI 的 `DummyValue` 承载，后端忽略它们但不要删除；`wifi_wan` 示例以注释形式给出。
 - `openwrt/Makefile` 与 `openwrt/files/`：后端 SDK 包定义、procd init、原生 ECMP 策略 `giwifi-policy`、hotplug 与 sysctl 模板。
 - `openwrt/luci-app-giwifi-portal/`：LuCI 视图 `htdocs/luci-static/resources/view/network/giwifi.js`、菜单/ACL JSON、`po/` 翻译与包定义。
 - `scripts/`：`build.sh` 与 `build.ps1` 是等价的本地/交叉构建与检查入口，另有在线安装器 `install.sh`、OpenWrt 签名工具 `sign_openwrt.py`。仓库根没有 Makefile，不要重新添加或依赖它。
@@ -34,7 +35,7 @@
 | 本机构建 | `sh scripts/build.sh build` 或 `pwsh scripts/build.ps1 build` → `dist/giwifi-portal[.exe]` |
 | 其他构建动作 | `sh scripts/build.sh [动作 ...]`（PowerShell 为 `pwsh scripts/build.ps1 [动作 ...]`）；可用动作：`build`、`fmt`、`vet`、`test`、`check`、`clean`；`fmt` 会执行 `gofmt -w .`，`clean` 会删除整个 `dist/` |
 | 交叉编译示例 | `GOOS=linux GOARCH=amd64 OUT=dist/giwifi-portal-linux-amd64 sh scripts/build.sh build`；PowerShell 设置 `$env:GOOS`、`$env:GOARCH`、`$env:OUT` 后运行 `pwsh scripts/build.ps1 build` |
-| 包级快速测试 | `go test -count=1 ./internal/daemon ./internal/netstate`（按改动包替换路径） |
+| 包级快速测试 | `go test -count=1 ./internal/daemon ./internal/wifimanage ./internal/netstate`（按改动包替换路径） |
 | 竞态检查（需 C 编译器） | `CGO_ENABLED=1 go test -race ./... -count=1`；不要改变发布构建的 `CGO_ENABLED=0` |
 | LuCI 静态约束 | `python test/test_luci_ui.py` |
 | 仓库质量检查 | 首次 `python -m pip install -r requirements-dev.txt`，然后 `python test/test_repository_quality.py`（PyYAML、yamllint、codespell 仅开发/CI） |
@@ -48,7 +49,7 @@
 - **Go 固定文案为英文**：CLI/守护日志、错误链、配置告警、同步提示、`reasoncode` 含义说明与认证日志固定文案均使用英文；认证日志成功/失败标记为 `Success`/`Failure`。新增或修改 Go 运行时字符串时保持英文，并同步更新对应测试；不要重新引入中文日志文案。
 - **外部数据不翻译**：[internal/portal/auth.go](internal/portal/auth.go) 的 `BindHints`/`BanHints`、[internal/daemon/protocol.go](internal/daemon/protocol.go) 的限流提示匹配、[internal/daemon/schedule.go](internal/daemon/schedule.go) 的 `LongBackoffSeconds` 需要识别 Portal 原始中文 `info`；`reasoncode=55` 的英文兜底说明也必须继续触发 900 秒风控退避。Portal 原始 `info`、原始响应体与外部命令 `stderr` 属外部数据，按原文透传/记录，不要为了“全英文”改写协议识别词或原始响应。
 - **原因分类保持结构化**：[internal/netstate/netstate.go](internal/netstate/netstate.go) 的 `IfaceReady` 英文原因由 `IsMissingDefaultGateway` 与 `IsGatewayOrRouteFailure` 分类；不要恢复宽泛的 `ARP`/`gateway`/`route` 子串判断（接口名本身可能包含这些词）。`internal/daemon/protocol.go` 中 `loginFailureNetwork`、`reloginFailureIfaceUnavailable` 仅是展示/日志文案；重登是否触发接口恢复由 `tryLogin`、`loginWithRetry`、`reloginOnce` 返回的独立可恢复标志决定，不得再用展示字符串比较判断业务/网络错误，也不得让 Portal 原始 `info` 文案碰撞内部状态。
-- **LuCI 只做原始文本展示**：[giwifi.js](openwrt/luci-app-giwifi-portal/htdocs/luci-static/resources/view/network/giwifi.js) 只直接消费 Go 的 `log`（页面加载）、`status`（状态区刷新）与 `login`（单账号登录弹窗）；不解析“在线/掉线”等文字，只依赖 `fs.exec` 的 `code`/`stdout`/`stderr`、输出是否为空与退出码，并通过文本节点写入 `<pre>` 或 `dom.content`。英文输出与多行文本可直接显示；原始命令输出不经过 LuCI 的 `_()` 翻译，中文界面出现英文后端原文是预期行为，别让前端逻辑依赖输出语言。
+- **LuCI 只做原始文本展示**：[giwifi.js](openwrt/luci-app-giwifi-portal/htdocs/luci-static/resources/view/network/giwifi.js) 的 `log`（页面加载）、`status`（状态区刷新）与 `login`（单账号登录弹窗）只直接消费原始英文文本，不解析“在线/掉线”等文字，只依赖 `fs.exec` 的 `code`/`stdout`/`stderr`、输出是否为空与退出码，并通过文本节点写入 `<pre>` 或 `dom.content`；原始命令输出不经过 LuCI 的 `_()` 翻译。WiFi 上联页签额外消费后端结构化 JSON：`wifi status`（radios/uplinks/state/l3_device/account_online 等固定字段）、`wifi scan`（结果数组）与 `wifi connect|remove` 的文本输出；只按固定字段键渲染文本节点，退出码非零或 JSON 非法时显示明确错误，不依赖自然语言；表单中的 WiFi 密码仅通过 LuCI UCI 流程保存，命令行只传递 `wifi_wan` 段名。
 - 修改 LuCI 展示逻辑或可翻译字符串时，保持 `_()` 文案与动态文本节点约定，并同步 `openwrt/luci-app-giwifi-portal/po/zh_Hans/giwifi.po`（及 `openwrt/luci-app-giwifi-portal/po/templates/giwifi.pot`）；`test_luci_ui.py` 会校验 `_()` 覆盖、版本/layout/ACL、动态文本以文本节点渲染、错误回退等静态约束。
 
 ## 不可破坏的工程约束
@@ -56,6 +57,8 @@
 - **传输层回退禁止**：`internal/transport` 故意不跟随重定向、不读代理环境变量、不自动解压、不使用 cookie jar、不协商 HTTP/2，每次请求独立客户端。Linux 出接口/源 IPv4 绑定失败必须 fail closed，绝不能回退系统默认路由；`BindError` 与超时等分类由业务层恢复逻辑依赖，不要用默认 `http.Client` 简化。
 - **Portal 协议兼容**：`internal/config` 的 UCI 解析与 `internal/portal` 的 HTML/数值判定、自动换绑条件必须保持与测试夹具语义一致；换绑仅用于绑定冲突/设备数超限类失败，密码错误/风控/封禁/手机号绑定等不得自动换绑；换绑成功后冷却 6 秒再认证。表单固定 AES 密钥只是协议编码常量，不是保密手段。
 - **网络操作安全**：`internal/netstate` 外部命令必须用 argv 切片、禁止拼接 shell，接口名先校验；恢复流程的互斥锁、超时/取消语义、失败时尽力把接口重新拉起、只增不覆盖其它 WAN 默认路由的行为都不可退化。
+- **WiFi 上联安全边界**：`wifimanage` 只允许操作 `giwifi_sta_*` 与 `giwifi_wwan*` 插件前缀 UCI 段，绝不删除/覆盖用户无线或网络段；`wifi_wan` 段名/radio/network/BSSID/加密/密钥须经白名单校验；生成/重载/等待失败的写入必须回滚快照并恢复运行配置；配置未变且接口未就绪时只能逻辑接口 `ifdown/ifup`，`Recover` 不得 `wifi reload`；WiFi 密码不得进入 argv、日志、错误文本或 JSON 输出；动态解析失败必须 fail-closed。`giwifi-policy` 对 `wifi_wan` 账号按当前 `l3_device` 解析并继续只读健康过滤，不扩大原有清理范围；其脚本继续用阻塞锁与私有状态目录。
+- **WiFi 上联依赖能力**：后端使用 OpenWrt 标准 `ubus`/`uci`/netifd 命令与可选 `iwinfo`、`jsonfilter`（策略脚本在 jsonfilter 缺失时回退解析 ubus 文本输出中的 `l3_device`）；扫描/信号/策略解析缺少能力时返回明确错误或跳过，不伪造成功；不要硬加 `wpad-*` 依赖。真实无线驱动/wpad/iwinfo、STA+AP 同 radio 并发、IPv6-only 上游等尚未实机验证，文档与提交中不得写成已实测。
 - **守护与重登所有权**：每个账号独立 goroutine/会话；同一接口只能绑定一个账号；守护运行时 CLI `login` 只能把重登请求写入私有队列（目录属主/权限校验、拒绝符号链接、原子 rename），不得与守护并发认证。强制重登首次遇到可恢复网络错误或接口未就绪时才允许恢复接口并重试一次，业务/协议失败不应触发 WAN 重启。
 - **原生 ECMP 策略**：[openwrt/files/giwifi-policy](openwrt/files/giwifi-policy) 使用阻塞 `flock` 串行化 apply/cleanup，状态/锁固定在私有 `/run/giwifi-policy`（原子创建、校验属主与 0700、拒绝符号链接）；当前代只删除带自有 `proto 199` 标记的默认路由，保护原始默认路由与 `fib_multipath_hash_policy` 原值；`cleanup_all` 还会兼容清理旧代遗留的特定源规则/路由表与 `fwmark 0xc9` 规则、恢复原始策略并删除私有状态目录，不要扩大清理范围，也不与 mwan3 混用。修改前先看 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 第 5 节与 `test_luci_ui.py` 中的 ECMP 约束测试。
 - **日志隐私**：禁止输出完整手机号/用户名、密码、Cookie 等敏感值。`internal/logfile` 负责账号只保留前 3 个字符的脱敏、动态字段控制符净化与长度上限、0600 权限、最近 50 条/超过 100 条裁剪及固定 UTC+8 时间；日志写入失败必须不影响认证主流程。
