@@ -99,6 +99,11 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("capture_original_defaults", script)
         self.assertIn("gateway_on_link", script)
         self.assertIn("not on-link", script)
+        # 绑定 wifi_wan 的账号按 netifd 当前 STA 的 l3_device 动态解析出口，不能使用静态 interface。
+        self.assertIn("resolve_wifi_iface()", script)
+        self.assertIn("config_get wifi_wan \"$cfg\" wifi_wan ''", script)
+        self.assertIn("@.l3_device", script)
+        self.assertIn("iface=$(resolve_wifi_iface \"$wifi_wan\")", script)
         # 恢复只允许 0..3 的合法 sysctl 原值；陈旧快照只能用 add 补缺，不能 replace 覆盖现行默认路由。
         self.assertIn("0|1|2|3)", script)
         self.assertIn("ip -4 route add $line", script)
