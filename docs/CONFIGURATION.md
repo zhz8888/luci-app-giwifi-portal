@@ -1,6 +1,6 @@
 # 安装、配置与使用
 
-本文覆盖 OpenWrt 上的安装方式、LuCI 界面、UCI 配置参考、CLI 子命令、原生 ECMP 使用与升级卸载。架构原理见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+本文覆盖 OpenWrt 上的安装方式、LuCI 界面、UCI 配置参考、CLI 子命令、插件内 WiFi 上联管理、原生 ECMP 使用与升级卸载。架构原理见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 > **候选版提示**：当前候选版的 GitHub 标签为 `v1.0.0-rc1`，OpenWrt 包版本为 `1.0.0_rc1-r1`（APK 规范要求候选标识使用下划线），不是正式稳定版。文中的包名与安装器默认值均对应当前候选版；正式版发布后请按实际版本标签替换。
 
@@ -12,7 +12,8 @@
 - **后端**：`giwifi-portal` 是 Go 静态二进制（`CGO_ENABLED=0`、`GOOS=linux`），Go 语言基线为 1.23（同时兼容 OpenWrt 24.10 的 Go 1.23 工具链与 25.12 的 Go 1.26 工具链），无需 Python、OpenSSL 或解释器。
 - **后端运行期依赖**：
   - `ip-full`：提供支持 multipath/ECMP 的 `ip` 命令（BusyBox 自带 `ip` 不支持）；
-  - `ca-bundle`：HTTPS Portal 的标准证书信任库（标准 rootfs 通常已包含，最小固件可能需补装）。
+  - `ca-bundle`：HTTPS Portal 的标准证书信任库（标准 rootfs 通常已包含，最小固件可能需补装）；
+  - **WiFi 上联管理**：使用 OpenWrt 基础组件 `uci`、`ubus` 与 netifd 的 `ifup`/`ifdown`/`wifi reload`；策略脚本优先用 `jsonfilter` 解析 netifd 的 `l3_device`，缺失时回退读取 ubus 文本输出。缺少无线扫描/信号查询能力时 `wifi scan` 或状态中的信号字段会返回/保持不可用，不会伪造结果。本插件不硬依赖特定 `wpad-*` 变体，能否使用 WPA2/WPA3 取决于设备无线栈。
 - **LuCI 界面依赖**：`luci-base`、`luci-mod-network` 与 `giwifi-portal`，由 `luci-app-giwifi-portal` 包自动声明。
 
 ### 支持架构
@@ -129,7 +130,7 @@ LuCI 菜单位于 **网络 → GiWiFi 认证**。若安装后菜单未出现，�
 
 ## 3. UCI 配置参考
 
-配置文件为 `/etc/config/giwifi-portal`，默认模板见 `configs/giwifi-portal`。`main` 段控制全局行为，每个 `account` 段对应一个账号；`config status 'status'` 与 `config log 'log'` 是 LuCI 页面使用的空占位段，无配置项。
+配置文件为 `/etc/config/giwifi-portal`，默认模板见 `configs/giwifi-portal`。`main` 段控制全局行为，每个 `account` 段对应一个账号，`wifi_wan` 段（可选、可多个）描述插件管理的无线 STA 上联；`config status 'status'`、`config wifi 'wifi'` 与 `config log 'log'` 是 LuCI 页面使用的空占位段，无配置项。`wifi_wan` 段名与 `account.wifi_wan` 引用值只能包含英文字母、数字与下划线，长度 1～64。
 
 ### `main` 全局段
 
@@ -153,13 +154,49 @@ LuCI 菜单位于 **网络 → GiWiFi 认证**。若安装后菜单未出现，�
 | 选项 | 类型/取值 | 默认 | 说明 |
 |:---|:---|:---|:---|
 | `enabled` | 布尔 | `1` | 是否启用该账号（账号级默认启用，但全局 `main.enabled` 默认关闭） |
-| `interface` | Linux 网卡名 | 空 | 认证请求绑定出口的**网络设备名**（如 `wan`、`eth0`、`mwan1`），不是 UCI interface 段名；空表示走系统默认路由。非空时同接口仅允许一个账号绑定 |
+| `interface` | Linux 网卡名 | 空 | 认证请求绑定出口的**网络设备名**（如 `wan`、`eth0`、`mwan1`），不是 UCI interface 段名；空表示走系统默认路由。非空时同接口仅允许一个账号绑定。配置了非空 `wifi_wan` 时此静态字段被忽略，不参与绑定去重 |
 | `username` | 字符串 | 空 | 校园网账号；用户名或密码为空时该账号被跳过 |
 | `password` | 字符串 | 空 | 校园网密码，明文保存在 UCI 中 |
 | `device_type` | `windows` / `ipad` / `iphone` / `android` | `windows` | 终端 UA 预设；未知值回退 Windows |
 | `device_ua` | 字符串 | 空 | 自定义 User-Agent；非空时优先于 `device_type` |
 | `auto_rebind` | 布尔 | `0` | 绑定冲突/设备数超限时自动换绑当前接口 MAC |
 | `weight` | 整数 `1..100` | `1` | 启用 ECMP 时该账号绑定接口的路由权重；越界会被钳位/回退 |
+| `wifi_wan` | `wifi_wan` 段名 | 空 | 可选。把账号绑定到插件内某个启用的 `wifi_wan` 上联，认证出接口在每个检查周期按该上联当前 netifd `l3_device` 动态解析；引用不存在、被禁用、格式非法或解析失败时跳过/拒绝认证，**不会回退到静态接口或默认路由**。同一个 `wifi_wan` 只允许一个启用且配置完整的账号绑定 |
+
+### `wifi_wan` 无线上联段
+
+`config wifi_wan '名称'` 只保存无线连接意图；启用后由 `giwifi-portal wifi apply`（及守护启动）生成插件前缀的 `/etc/config/wireless` 段 `giwifi_sta_<段名>` 与 `/etc/config/network` 逻辑接口（默认 `giwifi_wwan_<段名>`，`proto dhcp`），不修改用户已有的无线或网络段：
+
+| 选项 | 类型/取值 | 默认 | 说明 |
+|:---|:---|:---|:---|
+| `enabled` | 布尔 | `1` | 是否启用该上联；禁用时其绑定账号会被跳过，生成的插件段在下次 apply 时清理（全部禁用且存在遗留插件段时 `wifi apply` 只做清理） |
+| `radio` | 字母/数字/下划线 | 空（必填） | 发射 STA 的无线 radio 名称，例如 `radio0`；可与 AP 共用或使用独立 radio，取决于设备无线栈能力 |
+| `ssid` | UTF-8 字符串，1～32 字节 | 空（必填） | 要关联的 WiFi SSID；不得包含控制字符 |
+| `bssid` | MAC 地址 | 空 | 可选，锁定特定 AP 的 BSSID（`aa:bb:cc:dd:ee:ff`，写入前小写归一） |
+| `encryption` | `none` / `psk2` / `sae` / `sae-mixed` | `psk2` | 加密方式；`none` 为开放网络且密钥必须为空 |
+| `key` | 字符串 | 空 | WPA2/WPA3 预共享密钥，长度 8～63 字符，不得包含控制字符；密码通过 `uci batch` 标准输入写入，不进入命令行参数、日志或错误文本 |
+| `network` | `giwifi_wwan[A-Za-z0-9_]*`，≤64 | `giwifi_wwan_<段名>` | 可选，自定义生成的 netifd 逻辑接口名；必须以 `giwifi_wwan` 开头，不能复用其他 wifi_wan 的名称 |
+
+WiFi 上联示例（与静态 `interface` 账号二选一；绑定后无需填写 `interface`）：
+
+```sh
+config wifi_wan 'campus_5g'
+	option enabled '1'
+	option radio 'radio0'
+	option ssid 'GiWiFi-5G'
+	option encryption 'psk2'
+	option key 'YOUR_WIFI_PASSWORD'
+	# option bssid 'aa:bb:cc:dd:ee:ff'
+	# option network 'giwifi_wwan_campus_5g'
+
+config account 'campus_wifi'
+	option enabled '1'
+	option wifi_wan 'campus_5g'
+	option username 'YOUR_USERNAME'
+	option password 'YOUR_PORTAL_PASSWORD'
+	option device_type 'windows'
+```
+
 
 最小示例：
 
@@ -188,9 +225,11 @@ config account 'campus'
 - **运行状态**：插件版本、守护进程状态、全局开关、各账号在线状态与在线时长；
 - **设置**：全局开关、Portal 地址、轮询间隔、原生 ECMP 开关、定时重启接口、定时强制重登、UA3F UA 同步；
 - **账号**：账号列表展示绑定接口、用户名、终端类型与状态；支持添加/编辑/删除/启用或停用，以及行内 **登录**（在线时强制注销并重登）；
+- **WiFi 上联**：列出已配置 `wifi_wan` 的关联状态、信号、`l3_device`、IPv4、网关、逻辑接口、绑定账号与账号在线状态；支持 **扫描 WiFi**（展示 radio/SSID/BSSID/信道/信号/加密方式列表并从结果带入表单）、添加/编辑/删除多条 `wifi_wan` 配置、**连接并登录** 与 **断开连接**。连接表单通过 LuCI 的 UCI 流程保存，密码不经过命令参数；保存后需点击对应上联的 **连接并登录**（或重启守护）才会应用生成配置并复用账号认证流程验证；
 - **日志**：查看最近认证日志；
-- **绑定接口选择**：下拉框列出 WAN 防火墙区域内的网络设备（不要求区域名必须叫 `wan`）；PPPoE/WireGuard 等动态接口优先只列出承载 IPv4 与默认路由的 `l3_device`，不混入不可用的下层设备；
-- **保存与生效**：**保存** 仅提交配置；**保存并应用** 触发 procd reload，按新配置重启守护进程并尝试同步 UA3F UA；
+- **绑定接口选择**：下拉框列出 WAN 防火墙区域内的网络设备（不要求区域名必须叫 `wan`）；PPPoE/WireGuard 等动态接口优先只列出承载 IPv4 与默认路由的 `l3_device`，不混入不可用的下层设备。账号编辑框另有 **WiFi 上联** 下拉项可绑定 `wifi_wan`，此时后端忽略静态 `interface` 并按当前 `l3_device` 动态解析；
+- **保存与生效**：**保存** 仅提交配置；**保存并应用** 触发 procd reload，按新配置重启守护进程并尝试同步 UA3F UA；重启后的守护进程会在启动账号监控前应用已启用的 `wifi_wan` 配置（全部禁用时清理其遗留的插件自有 wireless/network 段；未配置 `wifi_wan` 时跳过）。WiFi 段首次应用或配置变化时可能等待最长约 45 秒完成关联/DHCP，超时或失败会回滚本次 UCI 文件修改并返回英文错误；
+
 - **界面语言**：视图使用英文 msgid，简体中文由 `po/zh_Hans/giwifi.po` 提供；英文环境显示英文。
 
 ## 5. 命令行用法
@@ -205,18 +244,25 @@ config account 'campus'
 /usr/bin/giwifi-portal log                # 查看最近认证日志（最新在上，最多 50 条）
 /usr/bin/giwifi-portal sync-ua3f          # 将 main.ua3f_sync_ua 同步给已安装的 UA3F
 /usr/bin/giwifi-portal check-config       # 检查重复接口绑定：0=通过，1=存在冲突
+/usr/bin/giwifi-portal wifi scan [radio] # 扫描全部或指定 radio，输出 JSON 数组（SSID/BSSID/信道/信号/加密方式，按信号降序）
+/usr/bin/giwifi-portal wifi status       # 输出 radios/uplinks 状态 JSON；ready 上联的首个绑定账号附带 account_online（探测失败为 null）
+/usr/bin/giwifi-portal wifi apply [name] # 生成/同步启用 wifi_wan 对应的插件 wireless/network 段并等待就绪；name 仅限定等待目标
+/usr/bin/giwifi-portal wifi connect <name> # apply 指定上联后对该上联绑定的启用账号执行登录/验证
+/usr/bin/giwifi-portal wifi remove <name> # 仅删除该 wifi_wan 生成的插件 wireless/network 段并重载，保留 wifi_wan 配置
 /usr/bin/giwifi-portal run                # procd 使用的常驻监控循环
 /usr/bin/giwifi-portal --version          # 显示 giwifi-portal 1.0.0_rc1（亦支持 version/-version/-v）
 ```
 
-- 未知子命令输出用法并返回退出码 `2`；
+- 未知子命令输出用法并返回退出码 `2`；`wifi` 缺省/未知动作/参数个数错误同样返回 `2`，执行失败或未就绪返回 `1`；
 - `login`/`logout` 成功返回 `0`，业务失败返回非零；`logout` 对异常返回 `2`；
 - 守护进程运行时，`login` 对已在线账号会排入强制重登队列，由对应账号监控协程处理；
-- 账号标识优先按 UCI 段内部名匹配，其次用户名、绑定接口等（兼容 LuCI 匿名段）。
+- 账号标识优先按 UCI 段内部名匹配，其次用户名、绑定接口等（兼容 LuCI 匿名段）；绑定 `wifi_wan` 的账号按用户名/段标识匹配，不按静态接口匹配；
+- `wifi apply`（不带 name）等待全部启用上联就绪，`wifi connect` 需要指定段名；`wifi status` 的 JSON 不包含 WiFi 密码或 Portal 密码；
+- `wifi` 管理命令只操作 `giwifi_sta_*` 与 `giwifi_wwan*` 插件前缀段；配置变化经 `uci batch` 写入并 reload network/wireless，失败、被取消或等待就绪超时会恢复原文件并重载回滚。配置未变化且仅链路未就绪时只对逻辑接口执行 `ifdown`/`ifup`，不触发 `wifi reload`；`wifi remove` 不清除 `giwifi-portal` 中的 `wifi_wan` 段。
 
 ## 6. 原生 ECMP 多 WAN 使用说明
 
-1. 至少两个账号分别绑定不同的 WAN 网络设备，并确保各接口已取得全局 IPv4 地址与可用网关；
+1. 至少两个账号分别绑定不同的 WAN 网络设备（静态 `interface` 或 `wifi_wan` 上联，后者按当前 netifd `l3_device` 动态参与），并确保各接口已取得全局 IPv4 地址与可用网关；
 2. 保持 `main.ecmp_enabled=1`；权重通过账号 `weight` 调整（1～100，默认 1）；
 3. **停用 mwan3**：策略路由/fwmark 与原生 ECMP 冲突；检测到 mwan3 进程时本插件会跳过 ECMP；
 4. 确保已安装 `ip-full`；`giwifi-policy` 在自有 ECMP 路由生效期间会自动设置 `net.ipv4.fib_multipath_hash_policy=1`，cleanup 或降到单 WAN 时恢复原值；
@@ -225,6 +271,9 @@ config account 'campus'
 说明：
 
 - ECMP 按 L4 哈希将**不同连接**分摊到多个 WAN，多连接下载可叠加总带宽；单个 TCP 连接仍固定走一条 WAN；
+- `giwifi-policy` 对绑定 `wifi_wan` 的账号通过 `config_get wifi_wan` 读取段名与可选 `network`，再用 `ubus call network.interface.<逻辑接口> status` 解析当前 `l3_device`（优先 `jsonfilter -e '@.l3_device'`，`jsonfilter` 缺失时回退从 ubus 文本输出提取），随后按既有 IPv4/默认网关/ARP 邻居健康规则加入或排除 ECMP；上联未关联、无 `l3_device`、无 IPv4/网关或 `wifi_wan` 被禁用时不会生成 nexthop；
+- WiFi 上联用于承载 LAN/UA3F 上网流量时，请按需把生成的 `giwifi_wwan_*` 逻辑接口加入 WAN 防火墙区域（与普通 WAN 一样需要 NAT/转发）；插件不自动修改 `firewall` 配置；
+- 插件不自动处理无线驱动/wpad 的 STA+AP 并发、同 radio 信道约束或固定 MAC 行为；某些驱动在同一 radio 上建 STA 会中断 AP 客户端，建议优先使用独立 radio，并在目标固件上实测。
 - `giwifi-policy` 只清理本插件生成的多路径默认路由，不删除 netifd 的普通默认路由；
 - UA3F/TPROXY 的出站流量自动使用 main 表 ECMP，不再需要旧的 UA3F fwmark 旁路或每账号源地址规则；
 - 详细排障见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#3-ecmp-与多-wan-问题)。
