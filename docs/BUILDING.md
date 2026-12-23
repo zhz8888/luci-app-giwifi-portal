@@ -370,15 +370,15 @@ python3 .github/scripts/build_release_artifacts.py --verify-only \
 4. 调用 `python3 .github/scripts/build_release_artifacts.py --jobs "$(nproc)" --apk-key ... --opkg-key ... --apk-tool ... --usign ...`：对 OpenWrt 24.10.8 与 25.12.7 的五个架构逐一下载校验官方 SDK、真实打包，重签并验签全部 APK，为全部 IPK 生成并签名 opkg 索引，生成公钥、源码 zip、`SHA256SUMS` 与所有权标记；脚本只输出到被忽略的本地 `artifacts/`，不写 Git 对象库或远端；
 5. 再运行 `build_release_artifacts.py --verify-only`：仅使用仓库公钥复核 `SHA256SUMS` 覆盖范围与每一文件哈希、APK 原生验签、opkg `Packages.sig` 与全部 IPK 负载；任何签名、哈希或索引异常都会在发布前失败；
 6. 清理临时私钥后检查发布矩阵：五个架构各自的后端 `.apk`/`.ipk` 共 10 个、两代 LuCI 包、两代各恰好一个 i18n 包、源码 zip 均存在且没有 `-all.apk`/`-all.ipk` 旧式后端；再执行 `sha256sum -c SHA256SUMS` 核对清单覆盖的全部附件；
-7. 运行 `.github/scripts/generate_release_notes.py` 生成中文 `release-notes.md`（UTF-8、LF）。候选版包版本（如 `1.0.0_rc1`）的说明会显示 GitHub 标签 `v1.0.0-rc1`、包含 Pre-release 声明并提示仍需真实设备验收；正式版号（如 `1.0.0`）则生成正式发布说明。最后由 `softprops/action-gh-release@v3` 创建 GitHub Release：使用中文发布标题，通过 `body_path` 读取该发布说明，设置 `prerelease` 标记，并上传全部后端包、LuCI/i18n、签名索引、公钥、源码 zip 与 `SHA256SUMS`（`fail_on_unmatched_files: true` 确保清单中的附件全部存在）。上传后附件可通过 `https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/<标签>/<附件>` 下载，也正是 `scripts/install.sh` 的默认来源。
+7. 运行 `.github/scripts/generate_release_notes.py --artifacts-dir artifacts --output release-notes.md` 读取已准备的附件名并生成中文单语 `release-notes.md`（UTF-8、LF）。候选版包版本（如 `1.0.0_rc1`）的说明会显示 GitHub 标签 `v1.0.0-rc1`、包含 Pre-release 声明并提示仍需真实设备验收；正式版号（如 `1.0.0`）则生成正式发布说明。最后由 `softprops/action-gh-release@v3` 创建 GitHub Release：Release 名称只使用标签本身（如 `v1.0.0-rc1`），通过 `body_path` 读取该发布说明，设置 `prerelease` 标记，并上传全部后端包、LuCI/i18n、签名索引、公钥、源码 zip 与 `SHA256SUMS`（`fail_on_unmatched_files: true` 确保清单中的附件全部存在）。上传后附件可通过 `https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/<标签>/<附件>` 下载，也正是 `scripts/install.sh` 的默认来源。
 
-发布说明生成脚本仅使用 Python 标准库，正文包含版本亮点、发布包清单、架构对应关系、OpenWrt 24.10.x 与 25.12.x 安装命令、安装前校验及文档链接。脚本优先读取 `GIWIFI_PKG_VERSION`、`GIWIFI_PKG_RELEASE`、`GIWIFI_ARCH_LIST` 环境变量（与工作流共享同一组设置，并兼容旧的无前缀变量），未设置时版本与发布号回退到 `openwrt/Makefile`，架构列表回退到内置的受支持架构表。Release 工作流的环境变量统一加 `GIWIFI_` 前缀：通用名 `PKG_VERSION`/`PKG_RELEASE` 会被 OpenWrt SDK 的 make 子进程继承并覆盖 `csstidy` 等第三方包的版本，导致其源码归档文件名与固定哈希错配。本地可直接运行以下命令预览：
+发布说明生成脚本仅使用 Python 标准库，版式对齐参考项目 `zhz8888/dsh-android-emulator-helper` 的中文 Release 半边并**仅使用中文**：正文以 `## <标签> — <一句摘要>` 开篇，接一段概述与候选版声明（仅预发布），随后固定使用五个三级分区——`本版包含`（实际交付能力）、`相较上一版/初始实现的变化`、`安装`（OpenWrt 24.10.x opkg 与 25.12.x apk 的原生验签安装步骤和在线安装器）、`验证`（实际运行的门禁/复核结果与未验证的实机范围）、`发布产物`（后端多架构包、LuCI/i18n、索引、公钥、源码与校验和清单）。不生成英文镜像，也不添加 `---` 双语分隔线。传入 `--artifacts-dir artifacts` 时脚本从真实附件名写出精确的 i18n 包文件名并核对完整发布矩阵，附件缺失或多余时拒绝生成。脚本优先读取 `GIWIFI_PKG_VERSION`、`GIWIFI_PKG_RELEASE`、`GIWIFI_ARCH_LIST` 环境变量（与工作流共享同一组设置，并兼容旧的无前缀变量），未设置时版本与发布号回退到 `openwrt/Makefile`，架构列表回退到内置的受支持架构表。Release 工作流的环境变量统一加 `GIWIFI_` 前缀：通用名 `PKG_VERSION`/`PKG_RELEASE` 会被 OpenWrt SDK 的 make 子进程继承并覆盖 `csstidy` 等第三方包的版本，导致其源码归档文件名与固定哈希错配。本地可直接运行以下命令预览：
 
 ```sh
 python3 .github/scripts/generate_release_notes.py
 ```
 
-传入 `--output dist/release-notes.md` 可将说明写入文件（自动创建父目录，输出 UTF-8 与 LF）。
+传入 `--artifacts-dir artifacts --output dist/release-notes.md` 可基于实际发布目录写入说明文件（自动创建父目录，输出 UTF-8 与 LF）；本地没有 `artifacts` 时省略该参数会以通配名展示 i18n 附件。
 
 因此候选版发布可在冻结的 `main` 提交上推送匹配的预发布标签（如 `v1.0.0-rc1`），然后观察 **Actions → Release → Build, sign and publish release** 作业：所有构建、签名、公钥复核与上传均在标签工作流内自动完成，发布后自动标记为 Pre-release。候选版完成真实设备与真实校园网验收并修复全部阻断问题后，再更新版本基线并推送无预发布后缀的正式标签（如 `v1.0.0`）。若作业失败，修复后删除/重建尚未发布的标签或重跑工作流；不要改用提交二进制的方式绕过门禁。源码树与 Git 历史均不应包含 `dist/`、`artifacts/`、私钥或本机临时构建文件；公开的验证公钥仍保留在 `keys/` 并随源码提交。
 

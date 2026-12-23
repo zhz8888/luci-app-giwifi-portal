@@ -329,13 +329,15 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertTrue(RELEASE_NOTES_SCRIPT.is_file())
         release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         for marker in (
-            "python3 .github/scripts/generate_release_notes.py --output release-notes.md",
+            "python3 .github/scripts/generate_release_notes.py --artifacts-dir artifacts --output release-notes.md",
             "uses: softprops/action-gh-release@v3",
+            "name: ${{ github.ref_name }}",
             "body_path: release-notes.md",
             "files: ${{ steps.release_assets.outputs.files }}",
             "fail_on_unmatched_files: true",
         ):
             self.assertIn(marker, release_text)
+        self.assertNotIn("GiWiFi LuCI ${{ github.ref_name }} 发布说明", release_text)
         self.assertNotIn("gh release create", release_text)
         self.assertNotIn("GH_TOKEN", release_text)
         self.assertNotIn("Write release notes", release_text)
@@ -370,17 +372,18 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertTrue(notes.endswith("\n"))
         self.assertNotIn("\r", notes)
         for marker in (
-            "# GiWiFi LuCI v1.0.0-rc1 候选版发布说明",
-            "当前发布号为 **1.0.0_rc1-r1**",
+            "## v1.0.0-rc1 — 纯 Go 认证后端、原生 ECMP 与双格式签名发布进入候选验收",
+            "当前发布号为 **1.0.0_rc1-r1**，后端与 LuCI 包覆盖下文列出的 5 个架构。",
             "候选版（Pre-release）声明",
             "GitHub Release 会被标记为预发布，不会被设为 Latest 正式版",
             "真实设备兼容性与稳定性验收",
-            "## 版本亮点",
-            "## 发布包清单",
-            "## 架构对应关系",
-            "## 安装方法",
-            "## 文档",
-            "## 安装前校验",
+            "### 本版包含",
+            "### 相较初始实现的变化",
+            "### 安装",
+            "### 验证",
+            "### 发布产物",
+            "纯 Go 静态后端",
+            "原生签名发布与安全安装",
             "OpenWrt 24.10.x（opkg/ipk）",
             "OpenWrt 25.12.x（apk）",
             "mkdir -p /etc/apk/keys",
@@ -388,7 +391,7 @@ class LuCIPackageTest(unittest.TestCase):
             "usign -V -m ./Packages",
             "opkg install",
             "scripts/install.sh",
-            "GitHub Release 标签",
+            "GitHub Release 标签 `v1.0.0-rc1`",
             "scripts/build.sh",
             "scripts/build.ps1",
             "sha256sum -c SHA256SUMS",
@@ -406,10 +409,15 @@ class LuCIPackageTest(unittest.TestCase):
         for marker in (
             "`luci-app-giwifi-portal-1.0.0_rc1-r1.apk`",
             "`luci-app-giwifi-portal-1.0.0_rc1-r1.ipk`",
-            "`luci-i18n-giwifi-*.apk`",
-            "`luci-i18n-giwifi-*.ipk`",
             "`luci-app-giwifi-portal-1.0.0_rc1.zip`",
             "`SHA256SUMS`",
+            "覆盖其余 20 个附件",
+        ):
+            self.assertIn(marker, notes)
+        # 没有实际产物目录时只给上游语言包通配名，不能凭空写死特定翻译版本。
+        for marker in (
+            "`" + "luci-i18n-giwifi-portal-zh-cn-" + "*.apk`",
+            "`" + "luci-i18n-giwifi-portal-zh-cn-" + "*.ipk`",
         ):
             self.assertIn(marker, notes)
         self.assertNotIn("{{SECRET_", notes)
@@ -420,8 +428,74 @@ class LuCIPackageTest(unittest.TestCase):
             "Install on OpenWrt",
             "Architecture mapping",
             "Verify downloaded files",
+            "What this version contains",
+            "### Install",
+            "### Verification",
+            "### Release artifact",
         ):
             self.assertNotIn(english, notes)
+        # 版式对齐参考项目的五个固定中文小节，仅保留中文单半边，不生成英文镜像或 --- 分隔线。
+        self.assertTrue(notes.startswith("## v1.0.0-rc1 — "))
+        self.assertEqual(len(re.findall(r"^## ", notes, re.MULTILINE)), 1)
+        self.assertNotIn("\n---\n", notes)
+        headings = ["### 本版包含", "### 相较初始实现的变化", "### 安装", "### 验证", "### 发布产物"]
+        self.assertEqual([line for line in notes.splitlines() if line.startswith("### ")], headings)
+        self.assertEqual(notes.count("\n### "), len(headings))
+
+    def test_release_notes_generator_reports_exact_artifacts_and_rejects_mismatch(self):
+        """提供实际产物目录时输出精确 i18n 附件名并验证矩阵；任何多余或缺失附件都必须拒绝生成。"""
+        arches = ["x86_64", "aarch64_generic"]
+        full_version = "1.0.0_rc1-r1"
+        i18n = "luci-i18n-giwifi-portal-zh-cn-0.999999.00001"
+        names = []
+        for arch in arches:
+            names.extend(["giwifi-portal-%s-%s.apk" % (full_version, arch),
+                          "giwifi-portal-%s-%s.ipk" % (full_version, arch)])
+        names.extend([
+            "luci-app-giwifi-portal-%s.apk" % full_version,
+            "luci-app-giwifi-portal-%s.ipk" % full_version,
+            i18n + ".apk", i18n + ".ipk",
+        ])
+        names.extend([
+            "luci-app-giwifi-portal-1.0.0_rc1.zip",
+            "Packages", "Packages.gz", "Packages.sig",
+            "giwifi-apk-public-key.pem", "giwifi-opkg-key-build.pub", "SHA256SUMS",
+        ])
+        self.assertEqual(len(names), 15)
+        env = os.environ.copy()
+        env.update({
+            "GIWIFI_PKG_VERSION": "1.0.0_rc1",
+            "GIWIFI_PKG_RELEASE": "1",
+            "GIWIFI_ARCH_LIST": " ".join(arches),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts = Path(tmp) / "artifacts"
+            artifacts.mkdir()
+            for name in names:
+                (artifacts / name).write_bytes(b"fixture")
+            # 发布构建器会写入隐藏归属标记；它不是上传附件，不得触发矩阵异常。
+            (artifacts / ".giwifi-release-artifacts.json").write_text("{}", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(RELEASE_NOTES_SCRIPT), "--artifacts-dir", str(artifacts)],
+                env=env, capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+            notes = proc.stdout.decode("utf-8")
+            self.assertIn("本 Release 共发布 **15 个附件**", notes)
+            self.assertIn("`" + i18n + ".apk`", notes)
+            self.assertIn("`" + i18n + ".ipk`", notes)
+            self.assertIn("覆盖其余 14 个附件", notes)
+            self.assertNotIn("*.apk", notes)
+            self.assertEqual(len(re.findall(r"^## ", notes, re.MULTILINE)), 1)
+            (artifacts / "unexpected.txt").write_bytes(b"unexpected")
+            invalid = subprocess.run(
+                [sys.executable, str(RELEASE_NOTES_SCRIPT), "--artifacts-dir", str(artifacts)],
+                env=env, capture_output=True, timeout=30)
+            self.assertEqual(invalid.returncode, 1)
+            self.assertEqual(invalid.stdout, b"")
+            error = invalid.stderr.decode("utf-8", "replace")
+            self.assertIn("发布产物与发布矩阵不一致", error)
+            self.assertIn("unexpected.txt", error)
 
     def test_release_notes_generator_defaults_and_validation(self):
         """验证脚本可从 Makefile 读取默认版本，并拒绝未知架构。"""
@@ -434,8 +508,10 @@ class LuCIPackageTest(unittest.TestCase):
             env=env, capture_output=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
         notes = proc.stdout.decode("utf-8")
-        self.assertIn("# GiWiFi LuCI v1.0.0-rc1 候选版发布说明", notes)
+        self.assertIn("## v1.0.0-rc1 — 纯 Go 认证后端、原生 ECMP 与双格式签名发布进入候选验收", notes)
         self.assertEqual(notes.count("| `arm_cortex-a7_neon-vfpv4` |"), 1)
+        self.assertIn("`" + "luci-i18n-giwifi-portal-zh-cn-" + "*.apk`", notes)
+        self.assertIn("`" + "luci-i18n-giwifi-portal-zh-cn-" + "*.ipk`", notes)
 
         invalid_env = env.copy()
         invalid_env["GIWIFI_ARCH_LIST"] = "unknown_arch"
@@ -455,7 +531,8 @@ class LuCIPackageTest(unittest.TestCase):
                               capture_output=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
         notes = proc.stdout.decode("utf-8")
-        self.assertIn("# GiWiFi LuCI v1.0.0 发布说明", notes)
+        self.assertIn("## v1.0.0 — 纯 Go 认证后端、原生 ECMP 与双格式签名发布正式交付", notes)
+        self.assertIn("### 相较 v1.0.0-rc1 的变化", notes)
         self.assertIn("当前发布号为 **1.0.0-r1**", notes)
         self.assertIn("`giwifi-portal-1.0.0-r1-x86_64.apk`", notes)
         self.assertNotIn("候选版", notes)
