@@ -14,7 +14,7 @@ import (
 )
 
 // usageText 是未知子命令时输出的用法说明。
-const usageText = "Usage: giwifi-portal {login [name]|logout [name]|status|log|check|sync-ua3f|check-config|run}"
+const usageText = "Usage: giwifi-portal {login [name]|logout [name]|status|log|check|sync-ua3f|check-config|wifi <command>|run}"
 
 // uciSectionPattern 限定传给 uci CLI 的段名只含字母、数字与下划，防注入。
 var uciSectionPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
@@ -52,6 +52,8 @@ func (a *App) Execute(ctx context.Context, args []string) int {
 		return 0
 	case "check-config":
 		return a.cmdCheckConfig(ctx)
+	case "wifi":
+		return a.cmdWiFi(ctx, args[1:])
 	case "run":
 		if err := a.Run(ctx); err != nil {
 			a.printf("[giwifi-portal] %s\n", err.Error())
@@ -81,10 +83,8 @@ func (a *App) uciSectionUsername(ctx context.Context, sid string) (string, bool)
 	return name, name != ""
 }
 
-// cmdLogin 登录指定账号或全部账号，并返回 0/1/2 退出码。
+// cmdLogin 登录指定账号或全部账号，并返回 0/1/3 退出码。
 func (a *App) cmdLogin(ctx context.Context, name string) int {
-	cfg := a.loadGlobal()
-	baseURL := cfg.BaseURL
 	allAccounts := a.loadAccounts()
 	var targets []config.Account
 	if name != "" {
@@ -101,10 +101,27 @@ func (a *App) cmdLogin(ctx context.Context, name string) int {
 	} else {
 		targets = allAccounts
 	}
+	return a.loginTargets(ctx, targets)
+}
+
+// loginTargets 对一组账号执行既有登录/强制重登逻辑；绑定 wifi_wan 的账号先动态解析出当前 l3_device。
+// 动态解析失败时不登录、也不回退到系统默认路由；守护运行时只把原始账号（稳定队列键）提交给重登队列。
+func (a *App) loginTargets(ctx context.Context, targets []config.Account) int {
+	cfg := a.loadGlobal()
+	baseURL := cfg.BaseURL
 	overallOK := true
 	daemonRuns := a.IsDaemonRunning()
-	for _, acct := range targets {
-		label := accountLabel(acct)
+	for _, raw := range targets {
+		acct, reason, ok := a.resolveAccount(ctx, raw)
+		label := accountLabel(raw)
+		if ok {
+			label = accountLabel(acct)
+		}
+		if !ok {
+			a.printf("[%s] Warning: %s\n", label, reason)
+			overallOK = false
+			continue
+		}
 		ready, why := a.Net.IfaceReady(ctx, acct.Interface, baseURL)
 		if !ready && netstate.IsMissingDefaultGateway(why) {
 			a.Net.EnsureDefaultRoute(ctx, acct.Interface)
@@ -112,7 +129,7 @@ func (a *App) cmdLogin(ctx context.Context, name string) int {
 		}
 		if !ready {
 			a.printf("[%s] Warning: %s\n", label, why)
-			if netstate.IsGatewayOrRouteFailure(why) {
+			if acct.WifiWAN != "" || netstate.IsGatewayOrRouteFailure(why) {
 				overallOK = false
 				continue
 			}
@@ -124,7 +141,7 @@ func (a *App) cmdLogin(ctx context.Context, name string) int {
 		}
 		if online {
 			if daemonRuns {
-				if !a.enqueueRelogin(acct) {
+				if !a.enqueueRelogin(raw) {
 					a.printf("[%s] Failed to submit relogin task: daemon is running but the relogin queue is unavailable\n", label)
 					overallOK = false
 					continue
@@ -140,7 +157,7 @@ func (a *App) cmdLogin(ctx context.Context, name string) int {
 		}
 		if daemonRuns {
 			// 离线账号同样交给账号专属监控协程处理，绝不在 CLI 进程与守护并发登录。
-			if !a.enqueueRelogin(acct) {
+			if !a.enqueueRelogin(raw) {
 				a.printf("[%s] Failed to submit relogin task: daemon is running but the relogin queue is unavailable\n", label)
 				overallOK = false
 				continue
@@ -184,7 +201,16 @@ func (a *App) cmdLogoutCommand(ctx context.Context, name string) int {
 		targets = allAccounts
 	}
 	rc := 0
-	for _, acct := range targets {
+	for _, raw := range targets {
+		acct, reason, ok := a.resolveAccount(ctx, raw)
+		if !ok {
+			a.printf("[%s] Logout error: %s\n", accountLabel(raw), reason)
+			a.recordLog(false, "Logout error: "+reason, "logout", accountLabel(raw))
+			if rc < 2 {
+				rc = 2
+			}
+			continue
+		}
 		r := a.cmdLogout(ctx, baseURL, acct)
 		// 退出码优先级 2(异常) > 1(业务失败) > 0(成功)，不能被后续账号的较小码覆盖。
 		if r > rc {
@@ -203,8 +229,17 @@ func (a *App) cmdStatus(ctx context.Context) int {
 		return 1
 	}
 	allOnline := true
-	for _, acct := range accounts {
-		label := accountLabel(acct)
+	for _, raw := range accounts {
+		acct, reason, ok := a.resolveAccount(ctx, raw)
+		label := accountLabel(raw)
+		if ok {
+			label = accountLabel(acct)
+		}
+		if !ok {
+			a.printf("[%s] Status error: %s\n", label, reason)
+			allOnline = false
+			continue
+		}
 		online, ot, err := a.queryOnlineState(ctx, baseURL, acct, nil)
 		if err != nil {
 			if a.probeConnectivity(ctx, baseURL, acct.Interface) {
@@ -241,8 +276,17 @@ func (a *App) cmdCheck(ctx context.Context) int {
 	}
 	allOnline := true
 	hasError := false
-	for _, acct := range accounts {
-		label := accountLabel(acct)
+	for _, raw := range accounts {
+		acct, reason, ok := a.resolveAccount(ctx, raw)
+		label := accountLabel(raw)
+		if ok {
+			label = accountLabel(acct)
+		}
+		if !ok {
+			a.printf("[%s] Offline (%s)\n", label, reason)
+			allOnline = false
+			continue
+		}
 		online, err := a.checkOnline(ctx, baseURL, acct, nil)
 		if err != nil {
 			a.printf("[%s] Check error: %s\n", label, err.Error())
@@ -287,7 +331,11 @@ func (a *App) cmdCheckConfig(ctx context.Context) int {
 	for _, c := range conflicts {
 		a.printf("Interface %s is bound by both accounts %s and %s\n", c.Interface, c.First, c.Second)
 	}
-	if len(conflicts) > 0 {
+	wifiConflicts := config.CheckWiFiWANConfig(a.UCIPath)
+	for _, c := range wifiConflicts {
+		a.printf("WiFi uplink %s is bound by both accounts %s and %s\n", c.WiFiWAN, c.First, c.Second)
+	}
+	if len(conflicts) > 0 || len(wifiConflicts) > 0 {
 		return 1
 	}
 	return 0

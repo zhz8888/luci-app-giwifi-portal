@@ -19,6 +19,7 @@ import (
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/netstate"
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/portal"
 	"github.com/zhz8888/luci-app-giwifi-portal/internal/transport"
+	"github.com/zhz8888/luci-app-giwifi-portal/internal/wifimanage"
 )
 
 // defaultUCIPath 是未设置 GIWIFI_UCI_PATH 时读取的默认 UCI 配置路径。
@@ -48,6 +49,7 @@ type Options struct {
 	Out             io.Writer
 	Client          HTTPClient
 	Net             NetAPI
+	Wifi            WifiManager
 	Logger          *logfile.Logger
 	Now             func() time.Time
 	Sleep           func(ctx context.Context, d time.Duration) error
@@ -56,6 +58,8 @@ type Options struct {
 	IsDaemonRunning func() bool
 	StopService     func(ctx context.Context)
 	PolicyApply     func(ctx context.Context)
+	// WaitTrigger 抽象账号循环的触发等待，默认使用 waitForTrigger；测试可注入以加速连续失败场景。
+	WaitTrigger func(ctx context.Context, trigger chan struct{}, timeout time.Duration) (hit bool, stopped bool)
 
 	// 以下周期默认值与参考实现一致，测试可缩短。
 	WatchdogInterval   time.Duration
@@ -70,6 +74,7 @@ type App struct {
 	Out             io.Writer
 	Client          HTTPClient
 	Net             NetAPI
+	Wifi            WifiManager
 	Logger          *logfile.Logger
 	Now             func() time.Time
 	Sleep           func(ctx context.Context, d time.Duration) error
@@ -78,6 +83,7 @@ type App struct {
 	IsDaemonRunning func() bool
 	StopService     func(ctx context.Context)
 	PolicyApply     func(ctx context.Context)
+	WaitTrigger     func(ctx context.Context, trigger chan struct{}, timeout time.Duration) (hit bool, stopped bool)
 
 	WatchdogInterval   time.Duration
 	PolicyInterval     time.Duration
@@ -132,6 +138,7 @@ func NewApp(opts Options) *App {
 		Out:                out,
 		Logger:             opts.Logger,
 		Net:                opts.Net,
+		Wifi:               opts.Wifi,
 		Client:             opts.Client,
 		Now:                opts.Now,
 		Sleep:              opts.Sleep,
@@ -140,6 +147,7 @@ func NewApp(opts Options) *App {
 		IsDaemonRunning:    opts.IsDaemonRunning,
 		StopService:        opts.StopService,
 		PolicyApply:        opts.PolicyApply,
+		WaitTrigger:        opts.WaitTrigger,
 		WatchdogInterval:   opts.WatchdogInterval,
 		PolicyInterval:     opts.PolicyInterval,
 		RestartCheckPeriod: opts.RestartCheckPeriod,
@@ -147,6 +155,9 @@ func NewApp(opts Options) *App {
 	}
 	if a.Net == nil {
 		a.Net = netstate.New()
+	}
+	if a.Wifi == nil {
+		a.Wifi = wifimanage.New(wifimanage.Options{UCIPath: ucipath, Readiness: a.Net})
 	}
 	if a.Client == nil {
 		ipv4 := a.Net.IfaceIPv4
@@ -187,6 +198,9 @@ func NewApp(opts Options) *App {
 			defer cancel()
 			_, _ = a.Exec(c, "/usr/sbin/giwifi-policy", "apply")
 		}
+	}
+	if a.WaitTrigger == nil {
+		a.WaitTrigger = waitForTrigger
 	}
 	if a.WatchdogInterval <= 0 {
 		a.WatchdogInterval = time.Second
@@ -243,6 +257,8 @@ func accountLabel(acc config.Account) string {
 	label = logfile.MaskAccount(label)
 	if acc.Interface != "" {
 		label += " (" + acc.Interface + ")"
+	} else if acc.WifiWAN != "" {
+		label += " (wifi:" + acc.WifiWAN + ")"
 	}
 	return label
 }
