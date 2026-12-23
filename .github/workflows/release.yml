@@ -164,7 +164,7 @@ jobs:
       - name: Generate release notes with Python
         run: |
           set -euo pipefail
-          python3 .github/scripts/generate_release_notes.py --output release-notes.md
+          python3 .github/scripts/generate_release_notes.py --artifacts-dir artifacts --output release-notes.md
 
       - name: Prepare release asset list
         id: release_assets
@@ -194,7 +194,8 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
-          name: GiWiFi LuCI ${{ github.ref_name }} 发布说明
+          # Release 名称只使用标签本身；正文由中文单语生成器负责，首行以 ## <标签> — <一句摘要> 开篇。
+          name: ${{ github.ref_name }}
           # 标签或版本号带连字符时（如 v1.0.0-rc1）自动标记为预发布，正式版标签保持正式发布。
           prerelease: ${{ contains(github.ref_name, '-') }}
           body_path: release-notes.md
