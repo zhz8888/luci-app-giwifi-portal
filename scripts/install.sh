@@ -3,7 +3,8 @@
 #
 # 后端自 1.0.0 起是静态 Go 二进制，因此 giwifi-portal 软件包按架构区分：
 # 本脚本自动识别包管理器与设备架构，从 GitHub Release 标签对应的附件下载
-# giwifi-portal-<版本>-r<发布号>-<架构>.<apk|ipk>，同时安装 LuCI 与中文翻译包。
+# 原生命名的 giwifi-portal_<版本>-r<发布号>_<架构>.ipk（24.10）
+# 或 giwifi-portal-<版本>-r<发布号>-<架构>.apk（25.12），同时安装 LuCI 与中文翻译包。
 #
 # 用法（只从官方 GitHub 仓库或管理员显式指定的可信 HTTPS 源下载）：
 #   wget -qO- https://raw.githubusercontent.com/zhz8888/luci-app-giwifi-portal/main/scripts/install.sh | sh
@@ -35,7 +36,6 @@ TAG_VERSION=$(printf '%s' "$VERSION" | sed 's/_rc\([0-9][0-9]*\)$/-rc\1/')
 REF="${GIWIFI_REF:-v$TAG_VERSION}"
 I18N_VERSION="${GIWIFI_I18N_VERSION:-}"
 I18N_PKG="luci-i18n-giwifi-portal-zh-cn"
-I18N_PREFIX="luci-i18n-giwifi-portal-zh-cn-"
 APK_PUBLIC_KEY_ASSET="giwifi-apk-public-key.pem"
 OPKG_PUBLIC_KEY_ASSET="giwifi-opkg-key-build.pub"
 # 固定信任锚：与仓库 keys/ 中项目公钥文件的 SHA-256 一致。签名密钥轮换时
@@ -74,9 +74,14 @@ arch_table() {
 支持的架构（OpenWrt ARCH_PACKAGES）与对应 Go 目标：
   x86_64                    -> GOARCH=amd64
   aarch64_generic           -> GOARCH=arm64
+  aarch64_cortex-a53        -> GOARCH=arm64
+  aarch64_cortex-a72        -> GOARCH=arm64
+  aarch64_cortex-a76        -> GOARCH=arm64
   arm_cortex-a7_neon-vfpv4  -> GOARCH=arm   GOARM=7
+  arm_cortex-a9_vfpv3-d16   -> GOARCH=arm   GOARM=7
+  arm_cortex-a15_neon-vfpv4 -> GOARCH=arm   GOARM=7
+  mips_24kc                 -> GOARCH=mips   GOMIPS=softfloat
   mipsel_24kc               -> GOARCH=mipsle GOMIPS=softfloat
-  mips64el_mips64r2         -> GOARCH=mips64le GOMIPS64=hardfloat
 不在上表中的架构没有预编译包（.apk/.ipk）；可在该架构与版本（24.10.x/25.12.x）
 的 OpenWrt SDK 中打包，或使用 scripts/build.sh / scripts/build.ps1 交叉编译后，
 按 docs/CONFIGURATION.md 手动部署。
@@ -88,9 +93,14 @@ arch_normalize() {
     case "$1" in
         x86_64|amd64|x86-64|x64) echo x86_64 ;;
         aarch64_generic|aarch64|arm64) echo aarch64_generic ;;
+        aarch64_cortex-a53) echo aarch64_cortex-a53 ;;
+        aarch64_cortex-a72) echo aarch64_cortex-a72 ;;
+        aarch64_cortex-a76) echo aarch64_cortex-a76 ;;
         arm_cortex-a7_neon-vfpv4|armv7l|armv7|armv8l) echo arm_cortex-a7_neon-vfpv4 ;;
+        arm_cortex-a9_vfpv3-d16) echo arm_cortex-a9_vfpv3-d16 ;;
+        arm_cortex-a15_neon-vfpv4) echo arm_cortex-a15_neon-vfpv4 ;;
+        mips_24kc|mips|mips32) echo mips_24kc ;;
         mipsel_24kc|mipsel|mipsle|mips32el) echo mipsel_24kc ;;
-        mips64el_mips64r2|mips64el|mips64le) echo mips64el_mips64r2 ;;
         *) echo "" ;;
     esac
 }
@@ -253,6 +263,19 @@ validate_token GIWIFI_RELEASE "$RELEASE"
 validate_token GIWIFI_REF "$REF"
 echo "== 设备架构: $ARCH（包管理器: $PKG_MGR，格式: .$PKG_EXT） =="
 
+# 两代包管理器使用各自的原生文件名：IPK 保留下划线格式，APK 为后端追加架构后缀。
+if [ "$PKG_MGR" = "apk" ]; then
+    I18N_PREFIX="${I18N_PKG}-"
+    I18N_SUFFIX=".apk"
+    BACKEND_PACKAGE="giwifi-portal-$VERSION-r$RELEASE-$ARCH.apk"
+    LUCI_PACKAGE="luci-app-giwifi-portal-$VERSION-r$RELEASE.apk"
+else
+    I18N_PREFIX="${I18N_PKG}_"
+    I18N_SUFFIX="_all.ipk"
+    BACKEND_PACKAGE="giwifi-portal_${VERSION}-r${RELEASE}_${ARCH}.ipk"
+    LUCI_PACKAGE="luci-app-giwifi-portal_${VERSION}-r${RELEASE}_all.ipk"
+fi
+
 fetch() {
     if command -v wget >/dev/null 2>&1; then
         wget -q -O "$2" "$1" || return 1
@@ -272,7 +295,7 @@ fi
 [ -s "$SUMS_FILE" ] || fail "SHA256SUMS 为空或无效。"
 
 if [ -z "$I18N_VERSION" ]; then
-    i18n_names=$(awk -v prefix="$I18N_PREFIX" -v suffix=".$PKG_EXT" '
+    i18n_names=$(awk -v prefix="$I18N_PREFIX" -v suffix="$I18N_SUFFIX" '
         NF >= 2 {
             n = $2
             sub(/^\*/, "", n)
@@ -282,11 +305,12 @@ if [ -z "$I18N_VERSION" ]; then
                 print n
         }' "$SUMS_FILE")
     i18n_count=$(printf '%s\n' "$i18n_names" | awk 'NF { n++ } END { print n + 0 }')
-    [ "$i18n_count" = "1" ] || fail "SHA256SUMS 中应恰有一个 ${I18N_PREFIX}*.${PKG_EXT} 翻译包，实际 $i18n_count 个。"
+    [ "$i18n_count" = "1" ] || fail "SHA256SUMS 中应恰有一个 ${I18N_PREFIX}*${I18N_SUFFIX} 翻译包，实际 $i18n_count 个。"
     I18N_VERSION=${i18n_names#"$I18N_PREFIX"}
-    I18N_VERSION=${I18N_VERSION%".$PKG_EXT"}
+    I18N_VERSION=${I18N_VERSION%"$I18N_SUFFIX"}
 fi
 validate_token GIWIFI_I18N_VERSION "$I18N_VERSION"
+I18N_PACKAGE="${I18N_PREFIX}${I18N_VERSION}${I18N_SUFFIX}"
 
 # 防降级：在任何安装动作前比较三个包的已装版本；默认拒绝，管理员可显式覆盖。
 DOWNGRADES=""
@@ -297,9 +321,6 @@ if [ -n "$DOWNGRADES" ]; then
     fail "检测到已安装版本高于本次目标，已拒绝降级：$DOWNGRADES。如确需降级，请显式设置 GIWIFI_ALLOW_DOWNGRADE=1 后重试。"
 fi
 
-BACKEND_PACKAGE="giwifi-portal-$VERSION-r$RELEASE-$ARCH.$PKG_EXT"
-LUCI_PACKAGE="luci-app-giwifi-portal-$VERSION-r$RELEASE.$PKG_EXT"
-I18N_PACKAGE="${I18N_PKG}-${I18N_VERSION}.$PKG_EXT"
 PACKAGES="$BACKEND_PACKAGE
 $LUCI_PACKAGE
 $I18N_PACKAGE"

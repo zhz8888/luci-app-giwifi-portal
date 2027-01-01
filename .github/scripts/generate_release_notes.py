@@ -25,10 +25,15 @@ DOCS_URL = REPOSITORY_URL + "/blob/main/docs"
 # OpenWrt ARCH_PACKAGES 与 Go 交叉编译参数的对应关系。
 ARCH_MATRIX = {
     "x86_64": ("amd64", "`amd64 v1` 基线"),
-    "aarch64_generic": ("arm64", "`ARMv8.0` 基线"),
+    "aarch64_generic": ("arm64", "`GOARM64=v8.0`"),
+    "aarch64_cortex-a53": ("arm64", "`GOARM64=v8.0`"),
+    "aarch64_cortex-a72": ("arm64", "`GOARM64=v8.0`"),
+    "aarch64_cortex-a76": ("arm64", "`GOARM64=v8.2`"),
     "arm_cortex-a7_neon-vfpv4": ("arm", "`GOARM=7`"),
+    "arm_cortex-a9_vfpv3-d16": ("arm", "`GOARM=7`"),
+    "arm_cortex-a15_neon-vfpv4": ("arm", "`GOARM=7`"),
+    "mips_24kc": ("mips", "`GOMIPS=softfloat`"),
     "mipsel_24kc": ("mipsle", "`GOMIPS=softfloat`"),
-    "mips64el_mips64r2": ("mips64le", "`GOMIPS64=hardfloat`"),
 }
 
 _IDENTIFIER_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+~-]*")
@@ -108,14 +113,14 @@ def _load_artifact_names(directory):
 def _resolve_i18n_names(artifact_names, full_version, version, release, architectures):
     """返回 (APK 名, IPK 名, 预期附件总数)；无实际目录时用通配名并保留附件矩阵计数。"""
     fallback_apk = I18N_PACKAGE + "-*.apk"
-    fallback_ipk = I18N_PACKAGE + "-*.ipk"
+    fallback_ipk = I18N_PACKAGE + "_*_all.ipk"
     expected_base = []
     for arch in architectures:
-        for ext in ("apk", "ipk"):
-            expected_base.append("giwifi-portal-%s-%s.%s" % (full_version, arch, ext))
-    for ext in ("apk", "ipk"):
-        expected_base.append("luci-app-giwifi-portal-%s.%s" % (full_version, ext))
+        expected_base.append("giwifi-portal-%s-%s.apk" % (full_version, arch))
+        expected_base.append("giwifi-portal_%s_%s.ipk" % (full_version, arch))
     expected_base.extend([
+        "luci-app-giwifi-portal-%s.apk" % full_version,
+        "luci-app-giwifi-portal_%s_all.ipk" % full_version,
         "luci-app-giwifi-portal-%s.zip" % version,
         "Packages", "Packages.gz", "Packages.sig",
         "giwifi-apk-public-key.pem", "giwifi-opkg-key-build.pub", "SHA256SUMS",
@@ -124,7 +129,7 @@ def _resolve_i18n_names(artifact_names, full_version, version, release, architec
         return fallback_apk, fallback_ipk, len(expected_base) + 2
     names = set(artifact_names)
     i18n_apk = sorted(n for n in names if n.startswith(I18N_PACKAGE + "-") and n.endswith(".apk"))
-    i18n_ipk = sorted(n for n in names if n.startswith(I18N_PACKAGE + "-") and n.endswith(".ipk"))
+    i18n_ipk = sorted(n for n in names if n.startswith(I18N_PACKAGE + "_") and n.endswith("_all.ipk"))
     if len(i18n_apk) != 1 or len(i18n_ipk) != 1:
         raise ValueError("发布产物应各包含唯一的中文翻译 APK 与 IPK；实际为 %d / %d 个" % (len(i18n_apk), len(i18n_ipk)))
     expected = set(expected_base) | set(i18n_apk) | set(i18n_ipk)
@@ -173,7 +178,7 @@ def render_release_notes(version, release, architectures, artifact_names=None):
         "- **纯 Go 静态后端。** 后端仅使用 Go 标准库，以 `CGO_ENABLED=0`、`GOOS=linux` 编译架构相关的静态二进制，无需路由器上的 Python 运行时，也不依赖 OpenSSL。",
         "- **认证守护与多 WAN 能力。** 支持自动认证与掉线重登、指数退避与热点共享/配额耗尽类长退避、多账号独立绑定 WAN、在绑定冲突或设备数超限时可选自动换绑、定时重登与接口重启，以及终端 UA 预设/自定义和 UA3F 同步。",
         "- **原生 ECMP 与精简运行期依赖。** 多账号绑定不同 WAN 时由原生 `giwifi-policy` 管理带自有标记的 ECMP 默认路由，不依赖 mwan3；运行期仅需 `ip-full`（multipath 路由）与 `ca-bundle`（TLS 证书信任库）。",
-        "- **双 OpenWrt 版本与目标架构矩阵。** 同一套 UCI 配置、命令行工具与 LuCI 界面同时兼容 OpenWrt 24.10.x 与 25.12.x；Go 后端提供各架构独立的 `.ipk` 与 `.apk`，LuCI 与简体中文语言包为 `noarch`。",
+        "- **双 OpenWrt 版本与目标架构矩阵。** 同一套 UCI 配置、命令行工具与 LuCI 界面同时兼容 OpenWrt 24.10.x 与 25.12.x；Go 后端提供各架构独立的 `.ipk` 与 `.apk`（IPK 保留下划线原生名，APK 采用连字符并在包名附加 `-<arch>` 后缀），LuCI 与简体中文语言包为 `noarch`。",
         "- **LuCI 中文管理界面。** 提供运行状态、账号管理、在线登录/停止、定时设置与认证日志查看，保存并应用后由 procd 自动重载服务。",
         "- **原生签名发布与安全安装。** APK 使用项目 ECDSA P-256 密钥重签并逐包验签；opkg 软件源索引由项目 usign 密钥签名并在安装前校验；在线安装器强制 HTTPS 与完整 SHA256，并默认拒绝降级。",
         "",
@@ -213,8 +218,8 @@ def render_release_notes(version, release, architectures, artifact_names=None):
         "usign -F -p ./giwifi-opkg-key-build.pub",
         "usign -V -m ./Packages -p ./giwifi-opkg-key-build.pub -x ./Packages.sig",
         "opkg install \\",
-        "  ./giwifi-portal-%s-<arch>.ipk \\" % full_version,
-        "  ./luci-app-giwifi-portal-%s.ipk \\" % full_version,
+        "  ./giwifi-portal_%s_<arch>.ipk \\" % full_version,
+        "  ./luci-app-giwifi-portal_%s_all.ipk \\" % full_version,
         "  ./%s" % i18n_ipk,
         "```",
         "",
@@ -227,8 +232,8 @@ def render_release_notes(version, release, architectures, artifact_names=None):
     ])
     if tag == "v1.0.0-rc1":
         lines.extend([
-            "- **发布提交的自动化门禁。** 对应提交的 CI 测试与 Release 工作流均为成功状态；Release 作业完成了五个架构在 OpenWrt 24.10.8 与 25.12.7 真实 SDK 中的打包、项目原生重签、纯公钥复验、附件矩阵和校验和检查，全部步骤通过后才上传。",
-            "- **发布后独立复核。** 从 GitHub 实际下载全部 21 个附件：`SHA256SUMS` 覆盖的其余 20 个文件 20/20 校验通过；使用随发布提供的项目公钥复验 7 个 APK 与 7 个 IPK（opkg 经已签索引）全部通过。",
+            "- **发布提交的自动化门禁。** 对应提交的 CI 测试与 Release 工作流均为成功状态；Release 作业完成了 %d 个架构在 OpenWrt 24.10.8 与 25.12.7 真实 SDK 中的打包、项目原生重签、纯公钥复验、附件矩阵和校验和检查，全部步骤通过后才上传。" % len(architectures),
+            "- **发布后独立复核。** 从 GitHub 实际下载全部 %d 个附件：`SHA256SUMS` 覆盖的其余 %d 个文件 %d/%d 校验通过；使用随发布提供的项目公钥复验 %d 个 APK 与 %d 个 IPK（opkg 经已签索引）全部通过。" % (asset_count, asset_count - 1, asset_count - 1, asset_count - 1, len(architectures) + 2, len(architectures) + 2),
         ])
     else:
         lines.extend([
@@ -246,11 +251,11 @@ def render_release_notes(version, release, architectures, artifact_names=None):
     ])
     for arch in architectures:
         lines.append("  - `giwifi-portal-%s-%s.apk`（OpenWrt 25.12.x，apk）" % (full_version, arch))
-        lines.append("  - `giwifi-portal-%s-%s.ipk`（OpenWrt 24.10.x，opkg）" % (full_version, arch))
+        lines.append("  - `giwifi-portal_%s_%s.ipk`（OpenWrt 24.10.x，opkg）" % (full_version, arch))
     lines.extend([
         "- **LuCI 管理界面**（`noarch`，两代包格式各一个）：",
         "  - `luci-app-giwifi-portal-%s.apk`（OpenWrt 25.12.x，apk）" % full_version,
-        "  - `luci-app-giwifi-portal-%s.ipk`（OpenWrt 24.10.x，opkg）" % full_version,
+        "  - `luci-app-giwifi-portal_%s_all.ipk`（OpenWrt 24.10.x，opkg）" % full_version,
         "- **LuCI 简体中文语言包**（`noarch`，翻译包版本由上游语言包生成规则确定）：",
         "  - `%s`（OpenWrt 25.12.x，apk）" % i18n_apk,
         "  - `%s`（OpenWrt 24.10.x，opkg）" % i18n_ipk,

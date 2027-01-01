@@ -29,15 +29,17 @@ class ReleasePackagingTest(unittest.TestCase):
 
     def test_release_names_match_installer_contract(self):
         f = self.tool.release_package_name
-        self.assertEqual(f("backend", "giwifi-portal_1.0.0-r1_x86_64.ipk", "1.0.0", "1", "ipk"), "giwifi-portal-1.0.0-r1-x86_64.ipk")
+        self.assertEqual(f("backend", "giwifi-portal_1.0.0-r1_x86_64.ipk", "1.0.0", "1", "ipk"), "giwifi-portal_1.0.0-r1_x86_64.ipk")
         self.assertEqual(f("backend", "giwifi-portal-1.0.0-r1.apk", "1.0.0", "1", "apk"), "giwifi-portal-1.0.0-r1-x86_64.apk")
-        self.assertEqual(f("luci", "luci-app-giwifi-portal_1.0.0-r1_all.ipk", "1.0.0", "1", "ipk"), "luci-app-giwifi-portal-1.0.0-r1.ipk")
+        self.assertEqual(f("luci", "luci-app-giwifi-portal_1.0.0-r1_all.ipk", "1.0.0", "1", "ipk"), "luci-app-giwifi-portal_1.0.0-r1_all.ipk")
         self.assertEqual(f("luci", "luci-app-giwifi-portal-1.0.0-r1.apk", "1.0.0", "1", "apk"), "luci-app-giwifi-portal-1.0.0-r1.apk")
-        self.assertEqual(f("i18n", "luci-i18n-giwifi-portal-zh-cn_0.261220.61591_all.ipk", "1.0.0", "1", "ipk"), "luci-i18n-giwifi-portal-zh-cn-0.261220.61591.ipk")
+        self.assertEqual(f("i18n", "luci-i18n-giwifi-portal-zh-cn_0.261220.61591_all.ipk", "1.0.0", "1", "ipk"), "luci-i18n-giwifi-portal-zh-cn_0.261220.61591_all.ipk")
         self.assertEqual(f("i18n", "luci-i18n-giwifi-portal-zh-cn-0.261220.61591.apk", "1.0.0", "1", "apk"), "luci-i18n-giwifi-portal-zh-cn-0.261220.61591.apk")
-        # 预发布候选版的连字符只属于 PKG_VERSION，必须完整保留到统一资产名与安装器约定中。
+        # 预发布候选版的连字符只属于 PKG_VERSION，必须完整保留到发布资产名与安装器约定中。
         self.assertEqual(f("backend", "giwifi-portal-1.0.0_rc1-r1.apk", "1.0.0_rc1", "1", "apk"), "giwifi-portal-1.0.0_rc1-r1-x86_64.apk")
-        self.assertEqual(f("luci", "luci-app-giwifi-portal_1.0.0_rc1-r1_all.ipk", "1.0.0_rc1", "1", "ipk"), "luci-app-giwifi-portal-1.0.0_rc1-r1.ipk")
+        self.assertEqual(f("backend", "giwifi-portal_1.0.0_rc1-r1_x86_64.ipk", "1.0.0_rc1", "1", "ipk"), "giwifi-portal_1.0.0_rc1-r1_x86_64.ipk")
+        self.assertEqual(f("luci", "luci-app-giwifi-portal_1.0.0_rc1-r1_all.ipk", "1.0.0_rc1", "1", "ipk"), "luci-app-giwifi-portal_1.0.0_rc1-r1_all.ipk")
+        self.assertEqual(f("luci", "luci-app-giwifi-portal-1.0.0_rc1-r1.apk", "1.0.0_rc1", "1", "apk"), "luci-app-giwifi-portal-1.0.0_rc1-r1.apk")
 
     def test_foreign_output_directory_is_refused_without_deletion(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -72,9 +74,9 @@ class ReleasePackagingTest(unittest.TestCase):
             output = repo / "dist" / "export"
             result = self.tool.publish_package_directory(output, packages, "1.0.0", "1", "ipk", repo)
             self.assertEqual([p.name for p in result], [
-                "giwifi-portal-1.0.0-r1-x86_64.ipk",
-                "luci-app-giwifi-portal-1.0.0-r1.ipk",
-                "luci-i18n-giwifi-portal-zh-cn-0.261220.61591.ipk",
+                "giwifi-portal_1.0.0-r1_x86_64.ipk",
+                "luci-app-giwifi-portal_1.0.0-r1_all.ipk",
+                "luci-i18n-giwifi-portal-zh-cn_0.261220.61591_all.ipk",
             ])
             self.assertTrue(all(p.is_file() and p.parent == output for p in result))
             marker = json.loads((output / self.tool.OUTPUT_MARKER).read_text(encoding="utf-8"))
@@ -82,7 +84,7 @@ class ReleasePackagingTest(unittest.TestCase):
             # 带所有权标记且仅含脚本产物时允许再次发布，并清理旧目录备份。
             result2 = self.tool.publish_package_directory(output, packages, "1.0.0", "1", "ipk", repo)
             self.assertEqual([p.name for p in result2], [p.name for p in result])
-            self.assertEqual(sorted(p.name for p in output.iterdir()), sorted([".giwifi-package-output.json", "giwifi-portal-1.0.0-r1-x86_64.ipk", "luci-app-giwifi-portal-1.0.0-r1.ipk", "luci-i18n-giwifi-portal-zh-cn-0.261220.61591.ipk"]))
+            self.assertEqual(sorted(p.name for p in output.iterdir()), sorted([".giwifi-package-output.json", "giwifi-portal_1.0.0-r1_x86_64.ipk", "luci-app-giwifi-portal_1.0.0-r1_all.ipk", "luci-i18n-giwifi-portal-zh-cn_0.261220.61591_all.ipk"]))
             self.assertEqual([p.name for p in output.parent.iterdir()], ["export"])
             # 用户向脚本输出目录放入未知文件后必须拒绝整体替换且保留文件。
             sentinel = output / "notes.txt"
@@ -171,11 +173,18 @@ exit 0
 ''')
         # 本用例只保留被测包管理器，防止另一实现的伪造命令干扰探测优先级。
         (bindir / ("opkg" if manager == "apk" else "apk")).unlink()
-        names = [
-            "giwifi-portal-%s-r%s-x86_64.%s" % (self.VERSION, self.RELEASE, ext),
-            "luci-app-giwifi-portal-%s-r%s.%s" % (self.VERSION, self.RELEASE, ext),
-            "luci-i18n-giwifi-portal-zh-cn-%s.%s" % (self.I18N_VERSION, ext),
-        ]
+        if ext == "apk":
+            names = [
+                "giwifi-portal-%s-r%s-x86_64.apk" % (self.VERSION, self.RELEASE),
+                "luci-app-giwifi-portal-%s-r%s.apk" % (self.VERSION, self.RELEASE),
+                "luci-i18n-giwifi-portal-zh-cn-%s.apk" % self.I18N_VERSION,
+            ]
+        else:
+            names = [
+                "giwifi-portal_%s-r%s_x86_64.ipk" % (self.VERSION, self.RELEASE),
+                "luci-app-giwifi-portal_%s-r%s_all.ipk" % (self.VERSION, self.RELEASE),
+                "luci-i18n-giwifi-portal-zh-cn_%s_all.ipk" % self.I18N_VERSION,
+            ]
         sums = []
         package_payloads = []
         for index, name in enumerate(names):
@@ -235,11 +244,18 @@ exit 0
                 rc, output = self._run(env)
                 self.assertEqual(rc, 0, output)
                 prefix = "https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/%s/" % self.PUBLIC_TAG
-                names = [
-                    "giwifi-portal-%s-r%s-x86_64.%s" % (self.VERSION, self.RELEASE, ext),
-                    "luci-app-giwifi-portal-%s-r%s.%s" % (self.VERSION, self.RELEASE, ext),
-                    "luci-i18n-giwifi-portal-zh-cn-%s.%s" % (self.I18N_VERSION, ext),
-                ]
+                if ext == "apk":
+                    names = [
+                        "giwifi-portal-%s-r%s-x86_64.apk" % (self.VERSION, self.RELEASE),
+                        "luci-app-giwifi-portal-%s-r%s.apk" % (self.VERSION, self.RELEASE),
+                        "luci-i18n-giwifi-portal-zh-cn-%s.apk" % self.I18N_VERSION,
+                    ]
+                else:
+                    names = [
+                        "giwifi-portal_%s-r%s_x86_64.ipk" % (self.VERSION, self.RELEASE),
+                        "luci-app-giwifi-portal_%s-r%s_all.ipk" % (self.VERSION, self.RELEASE),
+                        "luci-i18n-giwifi-portal-zh-cn_%s_all.ipk" % self.I18N_VERSION,
+                    ]
                 names += ["giwifi-apk-public-key.pem"] if ext == "apk" else ["Packages", "Packages.sig", "giwifi-opkg-key-build.pub"]
                 expected = [prefix + "SHA256SUMS"] + [prefix + name for name in names]
                 urls = Path(env["FAKE_URLS"]).read_text(encoding="utf-8").splitlines()
@@ -386,6 +402,37 @@ exit 0
             self.assertEqual(len(backend), 1, urls)
             self.assertTrue(backend[0].endswith("-arm_cortex-a7_neon-vfpv4.apk"), backend[0])
             self.assertNotIn("aarch64_generic", output)
+
+    def test_release_architectures_use_native_format_names(self):
+        """十个发布架构及常用别名都必须归一化到对应的原生 IPK/APK 文件名。"""
+        cases = [
+            ("x86_64", "x86_64"),
+            ("aarch64_generic", "aarch64_generic"),
+            ("aarch64_cortex-a53", "aarch64_cortex-a53"),
+            ("aarch64_cortex-a72", "aarch64_cortex-a72"),
+            ("aarch64_cortex-a76", "aarch64_cortex-a76"),
+            ("arm_cortex-a7_neon-vfpv4", "arm_cortex-a7_neon-vfpv4"),
+            ("arm_cortex-a9_vfpv3-d16", "arm_cortex-a9_vfpv3-d16"),
+            ("arm_cortex-a15_neon-vfpv4", "arm_cortex-a15_neon-vfpv4"),
+            ("mips_24kc", "mips_24kc"),
+            ("mips", "mips_24kc"),
+            ("mipsel_24kc", "mipsel_24kc"),
+            ("mipsel", "mipsel_24kc"),
+        ]
+        for manager, ext in (("apk", "apk"), ("opkg", "ipk")):
+            for given, expected_arch in cases:
+                with self.subTest(manager=manager, arch=given), tempfile.TemporaryDirectory() as tmp:
+                    env, _, _ = self._prepare(Path(tmp), manager, {})
+                    env["GIWIFI_ARCH"] = given
+                    _, output = self._run(env)
+                    urls = Path(env["FAKE_URLS"]).read_text(encoding="utf-8").splitlines()
+                    if ext == "apk":
+                        expected = "https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/%s/giwifi-portal-%s-r%s-%s.apk" % (
+                            self.PUBLIC_TAG, self.VERSION, self.RELEASE, expected_arch)
+                    else:
+                        expected = "https://github.com/zhz8888/luci-app-giwifi-portal/releases/download/%s/giwifi-portal_%s-r%s_%s.ipk" % (
+                            self.PUBLIC_TAG, self.VERSION, self.RELEASE, expected_arch)
+                    self.assertIn(expected, urls, output)
 
     def test_installed_version_query_failure_fails_closed(self):
         for manager, fail_env in (("apk", "FAKE_APK_QUERY_FAIL"), ("opkg", "FAKE_OPKG_QUERY_FAIL")):
@@ -620,18 +667,25 @@ class ReleaseAssetBuilderTest(unittest.TestCase):
 
     def test_sdk_matrix_covers_all_release_arches_with_verified_metadata(self):
         tool = self.builder.builder
-        self.assertEqual(set(tool.ARCH_TARGETS), {
-            "x86_64", "aarch64_generic", "arm_cortex-a7_neon-vfpv4", "mipsel_24kc", "mips64el_mips64r2",
-        })
+        expected_arches = {
+            "x86_64", "aarch64_generic", "aarch64_cortex-a53", "aarch64_cortex-a72",
+            "aarch64_cortex-a76", "arm_cortex-a7_neon-vfpv4", "arm_cortex-a9_vfpv3-d16",
+            "arm_cortex-a15_neon-vfpv4", "mips_24kc", "mipsel_24kc",
+        }
+        self.assertEqual(set(tool.ARCH_TARGETS), expected_arches)
         self.assertEqual(set(tool.ELF_TARGETS), set(tool.ARCH_TARGETS))
+        self.assertEqual(set(tool.KNOWN_ARCH_SDKS), {"24.10.8", "25.12.7"})
         for version in ("24.10.8", "25.12.7"):
             self.assertEqual(set(tool.KNOWN_ARCH_SDKS[version]), set(tool.ARCH_TARGETS))
             for arch, image in tool.KNOWN_ARCH_SDKS[version].items():
                 self.assertRegex(image["sha256"], r"^[0-9a-f]{64}$", (version, arch))
+                self.assertTrue(image["file"].startswith("openwrt-sdk-%s-" % version), (version, arch))
                 self.assertTrue(image["file"].endswith("Linux-x86_64.tar.zst"), (version, arch))
+                target, subtarget = tool.ARCH_TARGETS[arch]
+                self.assertIn("-%s-%s_" % (target, subtarget), image["file"])
         self.assertEqual(
             tool.release_package_name("backend", "giwifi-portal_1.0.0-r1_aarch64_generic.ipk", "1.0.0", "1", "ipk", "aarch64_generic"),
-            "giwifi-portal-1.0.0-r1-aarch64_generic.ipk",
+            "giwifi-portal_1.0.0-r1_aarch64_generic.ipk",
         )
         self.assertEqual(
             tool.release_package_name("backend", "giwifi-portal-1.0.0-r1.apk", "1.0.0", "1", "apk", "arm_cortex-a7_neon-vfpv4"),

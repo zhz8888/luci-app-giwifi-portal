@@ -143,7 +143,7 @@ class SigningUnitTest(unittest.TestCase):
             package_dir.mkdir()
             packages = []
             for arch in ("aarch64_generic", "arm_cortex-a7_neon-vfpv4"):
-                path = package_dir / ("giwifi-portal-1.0.0-r1-%s.ipk" % arch)
+                path = package_dir / ("giwifi-portal_1.0.0-r1_%s.ipk" % arch)
                 make_ipk(path, "Package: giwifi-portal\nVersion: 1.0.0-r1\nArchitecture: %s\nDescription: multiarch\n" % arch)
                 packages.append(path)
             usign = root / "fake-usign"
@@ -162,7 +162,7 @@ class SigningUnitTest(unittest.TestCase):
             summary = self.signer.verify_signed_directory(package_dir, usign=str(usign), opkg_public_key=str(public_key))
             self.assertEqual(summary["opkg"].get("count"), 2)
 
-            duplicate = package_dir / "giwifi-portal-dup-aarch64_generic.ipk"
+            duplicate = package_dir / "giwifi-portal_1.0.0-r1_dup_aarch64_generic.ipk"
             make_ipk(duplicate, "Package: giwifi-portal\nVersion: 1.0.0-r1\nArchitecture: aarch64_generic\nDescription: duplicate\n")
             publish(packages + [duplicate])
             with self.assertRaises(self.signer.SigningError):

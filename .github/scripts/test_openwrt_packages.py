@@ -33,12 +33,18 @@ OUTPUT_MARKER = ".giwifi-package-output.json"
 
 # OpenWrt ARCH_PACKAGES -> 官方 SDK 的 target/subtarget。每个架构使用对应目标 SDK，
 # 由真实 OpenWrt 打包规则生成该架构的后端包；LuCI 与 i18n 为 noarch。
+# 架构矩阵与 UA3F v3.7.0 发布保持一致（OpenWrt SDK 仍使用 24.10.8 / 25.12.7）。
 ARCH_TARGETS = {
     "x86_64": ("x86", "64"),
     "aarch64_generic": ("armsr", "armv8"),
-    "arm_cortex-a7_neon-vfpv4": ("ipq40xx", "generic"),
-    "mipsel_24kc": ("ramips", "mt7621"),
-    "mips64el_mips64r2": ("malta", "le64"),
+    "aarch64_cortex-a53": ("bcm27xx", "bcm2710"),
+    "aarch64_cortex-a72": ("bcm27xx", "bcm2711"),
+    "aarch64_cortex-a76": ("bcm27xx", "bcm2712"),
+    "arm_cortex-a7_neon-vfpv4": ("bcm27xx", "bcm2709"),
+    "arm_cortex-a9_vfpv3-d16": ("mvebu", "cortexa9"),
+    "arm_cortex-a15_neon-vfpv4": ("armsr", "armv7"),
+    "mips_24kc": ("ath79", "generic"),
+    "mipsel_24kc": ("malta", "le"),
 }
 
 # 各发布架构后端 ELF 的 e_ident 类别/字节序与 e_machine（ELF 规范）。
@@ -46,9 +52,14 @@ ARCH_TARGETS = {
 ELF_TARGETS = {
     "x86_64": (2, 62, 1),                    # ELFCLASS64, EM_X86_64, ELFDATA2LSB
     "aarch64_generic": (2, 183, 1),          # ELFCLASS64, EM_AARCH64, ELFDATA2LSB
+    "aarch64_cortex-a53": (2, 183, 1),       # ELFCLASS64, EM_AARCH64, ELFDATA2LSB
+    "aarch64_cortex-a72": (2, 183, 1),       # ELFCLASS64, EM_AARCH64, ELFDATA2LSB
+    "aarch64_cortex-a76": (2, 183, 1),       # ELFCLASS64, EM_AARCH64, ELFDATA2LSB
     "arm_cortex-a7_neon-vfpv4": (1, 40, 1),  # ELFCLASS32, EM_ARM, ELFDATA2LSB
+    "arm_cortex-a9_vfpv3-d16": (1, 40, 1),   # ELFCLASS32, EM_ARM, ELFDATA2LSB
+    "arm_cortex-a15_neon-vfpv4": (1, 40, 1), # ELFCLASS32, EM_ARM, ELFDATA2LSB
+    "mips_24kc": (1, 8, 2),                  # ELFCLASS32, EM_MIPS, ELFDATA2MSB
     "mipsel_24kc": (1, 8, 1),                # ELFCLASS32, EM_MIPS, ELFDATA2LSB
-    "mips64el_mips64r2": (2, 8, 1),          # ELFCLASS64, EM_MIPS, ELFDATA2LSB
 }
 
 # 官方预编译 Go 工具链（linux-amd64）SHA256，用于跳过 feed 中耗时的源码级联编译。
@@ -69,7 +80,7 @@ KNOWN_SDKS = {
     },
 }
 
-# 发布矩阵五个架构各自的官方 SDK 镜像文件名与 SHA256（来自 downloads.openwrt.org
+# 发布矩阵十个架构各自的官方 SDK 镜像文件名与 SHA256（来自 downloads.openwrt.org
 # 对应版本的 target/subtarget/sha256sums）。KNOWN_SDKS 保留为 x86_64 的兼容入口。
 KNOWN_ARCH_SDKS = {
     "24.10.8": {
@@ -78,17 +89,37 @@ KNOWN_ARCH_SDKS = {
             "file": "openwrt-sdk-24.10.8-armsr-armv8_gcc-13.3.0_musl.Linux-x86_64.tar.zst",
             "sha256": "5f430f5b30c9ea6dc472710356c139abf916b7ebd5de14e108e9cc204f40a2a4",
         },
+        "aarch64_cortex-a53": {
+            "file": "openwrt-sdk-24.10.8-bcm27xx-bcm2710_gcc-13.3.0_musl.Linux-x86_64.tar.zst",
+            "sha256": "9c89335497b1e590fb1a6024c33d31d5b4f1a721b299b92c0aa848441371f471",
+        },
+        "aarch64_cortex-a72": {
+            "file": "openwrt-sdk-24.10.8-bcm27xx-bcm2711_gcc-13.3.0_musl.Linux-x86_64.tar.zst",
+            "sha256": "d97df62039b38cfea152de7c4c8981178dd3d078187f0cb00f95c0e86fb07ea0",
+        },
+        "aarch64_cortex-a76": {
+            "file": "openwrt-sdk-24.10.8-bcm27xx-bcm2712_gcc-13.3.0_musl.Linux-x86_64.tar.zst",
+            "sha256": "7b5fd1f72047c09986c1c24191971bb7caebf276406c7ea6281d62a1931593c1",
+        },
         "arm_cortex-a7_neon-vfpv4": {
-            "file": "openwrt-sdk-24.10.8-ipq40xx-generic_gcc-13.3.0_musl_eabi.Linux-x86_64.tar.zst",
-            "sha256": "b1b6a4a0d18305431c005af5b3750bedcdc4f5578eb757c53a4ce5956337f9f2",
+            "file": "openwrt-sdk-24.10.8-bcm27xx-bcm2709_gcc-13.3.0_musl_eabi.Linux-x86_64.tar.zst",
+            "sha256": "d8e0b0ade0fe09ed173b48c828692c5df31b4ac23cb84a8714ee9c53d016986e",
+        },
+        "arm_cortex-a9_vfpv3-d16": {
+            "file": "openwrt-sdk-24.10.8-mvebu-cortexa9_gcc-13.3.0_musl_eabi.Linux-x86_64.tar.zst",
+            "sha256": "4a2ce19ffe18f615135849ba5e0a4b0b83aa324b2551984c38e2df782307860e",
+        },
+        "arm_cortex-a15_neon-vfpv4": {
+            "file": "openwrt-sdk-24.10.8-armsr-armv7_gcc-13.3.0_musl_eabi.Linux-x86_64.tar.zst",
+            "sha256": "c30c6fc09d8038351e1cccb7d8565d8f3e4447dd017d15de8c7e83960fdb4718",
+        },
+        "mips_24kc": {
+            "file": "openwrt-sdk-24.10.8-ath79-generic_gcc-13.3.0_musl.Linux-x86_64.tar.zst",
+            "sha256": "e46c4d0127061486ef4ce681f527f8a3980702011cafbf7801aff965a366dd8d",
         },
         "mipsel_24kc": {
-            "file": "openwrt-sdk-24.10.8-ramips-mt7621_gcc-13.3.0_musl.Linux-x86_64.tar.zst",
-            "sha256": "9dd11b0517883b016ad7684f5c408a3483eec5b2455b2ffe004c9edd84063e45",
-        },
-        "mips64el_mips64r2": {
-            "file": "openwrt-sdk-24.10.8-malta-le64_gcc-13.3.0_musl.Linux-x86_64.tar.zst",
-            "sha256": "54f50ab279eea90cb45285e5ac1ce68e9bf917992522227129f7646040f6cd24",
+            "file": "openwrt-sdk-24.10.8-malta-le_gcc-13.3.0_musl.Linux-x86_64.tar.zst",
+            "sha256": "3f2c57511619cdb9aa22b7445f52095b4dc4b787a1eeebb03eedc1cbd13f4ed1",
         },
     },
     "25.12.7": {
@@ -97,17 +128,37 @@ KNOWN_ARCH_SDKS = {
             "file": "openwrt-sdk-25.12.7-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst",
             "sha256": "ad105188a7a5152096a49123c679d0a2ffdb921dedb3c0d048b726568abf4d34",
         },
+        "aarch64_cortex-a53": {
+            "file": "openwrt-sdk-25.12.7-bcm27xx-bcm2710_gcc-14.3.0_musl.Linux-x86_64.tar.zst",
+            "sha256": "1dcf44f165391a2ca3c2e26e411b0efef852f995081e8dc829dd8d68a5375e80",
+        },
+        "aarch64_cortex-a72": {
+            "file": "openwrt-sdk-25.12.7-bcm27xx-bcm2711_gcc-14.3.0_musl.Linux-x86_64.tar.zst",
+            "sha256": "8b3a13f5ab99037556db6bd52e3c0e337b44f817d222e65cddde322cf31c4d50",
+        },
+        "aarch64_cortex-a76": {
+            "file": "openwrt-sdk-25.12.7-bcm27xx-bcm2712_gcc-14.3.0_musl.Linux-x86_64.tar.zst",
+            "sha256": "b2af26efdf503dec5b58a6743074b177f3c13c176696b2c6260fe0413c3285ef",
+        },
         "arm_cortex-a7_neon-vfpv4": {
-            "file": "openwrt-sdk-25.12.7-ipq40xx-generic_gcc-14.3.0_musl_eabi.Linux-x86_64.tar.zst",
-            "sha256": "5efad7132579490f8c8c6f144a0ebea5d7fcb38cae59821ef25d6d8143e2b83c",
+            "file": "openwrt-sdk-25.12.7-bcm27xx-bcm2709_gcc-14.3.0_musl_eabi.Linux-x86_64.tar.zst",
+            "sha256": "abb7348617ff33be7f1a4f2904bb5e82a25b3c62228f9cbfc9c932b924c071b2",
+        },
+        "arm_cortex-a9_vfpv3-d16": {
+            "file": "openwrt-sdk-25.12.7-mvebu-cortexa9_gcc-14.3.0_musl_eabi.Linux-x86_64.tar.zst",
+            "sha256": "e6e3945ae9470d21b6fad0c80faebadc4a80e0fa5bfd01b77dd946fb5bf6bd37",
+        },
+        "arm_cortex-a15_neon-vfpv4": {
+            "file": "openwrt-sdk-25.12.7-armsr-armv7_gcc-14.3.0_musl_eabi.Linux-x86_64.tar.zst",
+            "sha256": "ba9e4b8533b7cae0c838258ea6dc57248ed781c3cc5ab703c3ea6d090b5d141d",
+        },
+        "mips_24kc": {
+            "file": "openwrt-sdk-25.12.7-ath79-generic_gcc-14.3.0_musl.Linux-x86_64.tar.zst",
+            "sha256": "3a247b11c2873effa721c5bc1a116942a46d940364b0fc3479bb8e24ae0f0819",
         },
         "mipsel_24kc": {
-            "file": "openwrt-sdk-25.12.7-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst",
-            "sha256": "9d11a54d3cebc81879a9c4b1a68e871cbeba230ac89a4502ee36a21bbd888077",
-        },
-        "mips64el_mips64r2": {
-            "file": "openwrt-sdk-25.12.7-malta-le64_gcc-14.3.0_musl.Linux-x86_64.tar.zst",
-            "sha256": "400c6cda7c47b073962d32ab86a4fa963889212e001d136ee082b09b68cea496",
+            "file": "openwrt-sdk-25.12.7-malta-le_gcc-14.3.0_musl.Linux-x86_64.tar.zst",
+            "sha256": "31c8b79b60bf0062b29cad353da93419c68d00a6f50e471cbfa7ed4e38272908",
         },
     },
 }
@@ -561,20 +612,26 @@ def choose_package(sdk_dir, extension, version, release, pattern, target=TARGET)
 
 
 def release_package_name(label, path, version, release, extension, target=TARGET):
-    """把 SDK 原始产物名归一化为仓库发布清单使用的连字符文件名。"""
+    """按 UA3F 发布命名约定导出：IPK 保留下划线原生名，架构 APK 追加 -<arch> 后缀。"""
     path = Path(path)
     if label == "backend":
-        return "giwifi-portal-%s-r%s-%s.%s" % (version, release, target, extension)
+        if extension == "ipk":
+            return "giwifi-portal_%s-r%s_%s.ipk" % (version, release, target)
+        return "giwifi-portal-%s-r%s-%s.apk" % (version, release, target)
     if label == "luci":
-        return "luci-app-giwifi-portal-%s-r%s.%s" % (version, release, extension)
+        if extension == "ipk":
+            return "luci-app-giwifi-portal_%s-r%s_all.ipk" % (version, release)
+        return "luci-app-giwifi-portal-%s-r%s.apk" % (version, release)
     if label == "i18n":
         if extension == "apk":
             match = re.fullmatch(r"luci-i18n-giwifi-portal-zh-cn-(.+)\.apk", path.name)
-        else:
-            match = re.fullmatch(r"luci-i18n-giwifi-portal-zh-cn_(.+)_all\.ipk", path.name)
+            if not match:
+                raise BuildFailure("无法从翻译包原始文件名解析 PO 版本: %s" % path.name)
+            return "luci-i18n-giwifi-portal-zh-cn-%s.apk" % match.group(1)
+        match = re.fullmatch(r"luci-i18n-giwifi-portal-zh-cn_(.+)_all\.ipk", path.name)
         if not match:
             raise BuildFailure("无法从翻译包原始文件名解析 PO 版本: %s" % path.name)
-        return "luci-i18n-giwifi-portal-zh-cn-%s.%s" % (match.group(1), extension)
+        return "luci-i18n-giwifi-portal-zh-cn_%s_all.ipk" % match.group(1)
     raise BuildFailure("未知的软件包角色: %s" % label)
 
 
@@ -810,7 +867,8 @@ def verify_packages(sdk_dir, extension, version, release, output_dir, target=TAR
     expected_class, expected_machine, expected_data = ELF_TARGETS[target]
     require(binary_bytes[4] == expected_class, "后端 ELF 字长不符 %s: class=%d" % (target, binary_bytes[4]))
     require(binary_bytes[5] == expected_data, "后端 ELF 字节序不符 %s: data=%d" % (target, binary_bytes[5]))
-    machine = int.from_bytes(binary_bytes[18:20], "little")
+    byteorder = "little" if expected_data == 1 else "big"
+    machine = int.from_bytes(binary_bytes[18:20], byteorder)
     require(machine == expected_machine, "后端 ELF 目标架构不是 %s: e_machine=%d" % (target, machine))
     with tempfile.TemporaryDirectory(prefix="giwifi-pkg-run-") as temp_dir:
         binary = Path(temp_dir) / "giwifi-portal"
@@ -895,7 +953,7 @@ def publish_package_directory(output_dir, labeled_packages, version, release, ex
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="基于官方 OpenWrt SDK 完整构建并校验 giwifi-portal 软件包（24.10 ipk / 25.12 apk）。")
     parser.add_argument("--version", default=os.environ.get("OPENWRT_SDK_VERSION", ""), help="OpenWrt SDK 版本（如 24.10.8、25.12.7），默认读取 OPENWRT_SDK_VERSION")
-    parser.add_argument("--arch", default=os.environ.get("OPENWRT_PACKAGE_ARCH", TARGET), help="目标 OpenWrt ARCH_PACKAGES（默认 x86_64；发布矩阵还支持 aarch64_generic、arm_cortex-a7_neon-vfpv4、mipsel_24kc、mips64el_mips64r2）")
+    parser.add_argument("--arch", default=os.environ.get("OPENWRT_PACKAGE_ARCH", TARGET), help="目标 OpenWrt ARCH_PACKAGES（默认 x86_64；发布矩阵还支持 aarch64_generic、aarch64_cortex-a53、aarch64_cortex-a72、aarch64_cortex-a76、arm_cortex-a7_neon-vfpv4、arm_cortex-a9_vfpv3-d16、arm_cortex-a15_neon-vfpv4、mips_24kc、mipsel_24kc）")
     parser.add_argument("--sdk-base-url", default=os.environ.get("OPENWRT_SDK_BASE_URL", DEFAULT_SDK_BASE_URL), help="SDK 下载镜像根地址，例如北大镜像 https://mirrors.pku.edu.cn/openwrt/releases")
     parser.add_argument("--git-mirror", default=os.environ.get("OPENWRT_GIT_MIRROR", ""), help="GitHub 官方仓库的加速前缀（如 https://gh-proxy.com/），留空则直连 GitHub")
     parser.add_argument("--go-mirror", default=os.environ.get("OPENWRT_GO_MIRROR", DEFAULT_GO_MIRROR), help="Go 源码包下载镜像，例如 https://mirrors.aliyun.com/golang")

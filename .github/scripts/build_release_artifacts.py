@@ -3,7 +3,7 @@
 """构建、签名并汇总完整的多架构 OpenWrt 发布资产（仅使用 Python 标准库）。
 
 产物布局（默认仓库根 artifacts/；该目录已被 .gitignore 忽略，仅作为本地构建与 GitHub Release 上传的中间产物，不进入提交）：
-  - 五个架构各自的后端 .apk 与 .ipk（共 10 个，已用项目 APK 密钥重签）；
+  - 十个架构各自的后端 .apk 与 .ipk（共 20 个，已用项目 APK 密钥重签）；
   - 两代格式的 LuCI 界面包与唯一简体中文 i18n 包（noarch）；
   - opkg 已签软件源索引 Packages / Packages.gz / Packages.sig；
   - 项目 APK/opkg 公钥（扁平命名，供在线安装器随 SHA256SUMS 校验后使用）；
@@ -153,9 +153,14 @@ def expected_build_files(output_dir, version, release, arch, ext=None):
     output_dir = Path(output_dir)
     if ext is None:
         ext = "ipk" if version.startswith("24.10.") else "apk"
-    backend = output_dir / ("giwifi-portal-%s-r%s-%s.%s" % (version, release, arch, ext))
-    luci = output_dir / ("luci-app-giwifi-portal-%s-r%s.%s" % (version, release, ext))
-    i18n = sorted(output_dir.glob("luci-i18n-giwifi-portal-zh-cn-*.%s" % ext))
+    if ext == "ipk":
+        backend = output_dir / ("giwifi-portal_%s-r%s_%s.ipk" % (version, release, arch))
+        luci = output_dir / ("luci-app-giwifi-portal_%s-r%s_all.ipk" % (version, release))
+        i18n = sorted(output_dir.glob("luci-i18n-giwifi-portal-zh-cn_*_all.ipk"))
+    else:
+        backend = output_dir / ("giwifi-portal-%s-r%s-%s.apk" % (version, release, arch))
+        luci = output_dir / ("luci-app-giwifi-portal-%s-r%s.apk" % (version, release))
+        i18n = sorted(output_dir.glob("luci-i18n-giwifi-portal-zh-cn-*.apk"))
     if len(i18n) != 1:
         raise ReleaseFailure("架构 %s/%s 输出应有唯一 i18n 包，实际 %d 个: %s" % (version, arch, len(i18n), output_dir))
     for path in (backend, luci, i18n[0]):

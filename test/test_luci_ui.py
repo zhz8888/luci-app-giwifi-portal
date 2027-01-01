@@ -239,11 +239,16 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn('PKG_EXT="apk"', text)
         self.assertIn('PKG_MGR="opkg"', text)
         self.assertIn('PKG_EXT="ipk"', text)
-        self.assertIn("giwifi-portal-$VERSION-r$RELEASE-$ARCH.$PKG_EXT", text)
-        self.assertIn("luci-app-giwifi-portal-$VERSION-r$RELEASE.$PKG_EXT", text)
+        self.assertIn("giwifi-portal-$VERSION-r$RELEASE-$ARCH.apk", text)
+        self.assertIn("giwifi-portal_${VERSION}-r${RELEASE}_${ARCH}.ipk", text)
+        self.assertIn("luci-app-giwifi-portal-$VERSION-r$RELEASE.apk", text)
+        self.assertIn("luci-app-giwifi-portal_${VERSION}-r${RELEASE}_all.ipk", text)
         self.assertNotIn("-all.apk", text)
         self.assertNotIn("-all.ipk", text)
-        self.assertIn("luci-i18n-giwifi-portal-zh-cn-", text)
+        self.assertIn('I18N_PKG="luci-i18n-giwifi-portal-zh-cn"', text)
+        self.assertIn('I18N_PREFIX="${I18N_PKG}-"', text)
+        self.assertIn('I18N_PREFIX="${I18N_PKG}_"', text)
+        self.assertIn('I18N_SUFFIX="_all.ipk"', text)
         self.assertNotIn("https://gh-proxy.com/", text)
         self.assertNotIn("ghproxy.net", text)
         for marker in ("SHA256SUMS", "mktemp -d", "sha256sum", "GIWIFI_I18N_VERSION", "manifest_hash"):
@@ -269,7 +274,7 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("IPKG_UPGRADE", postinst)
         self.assertNotIn("uci show giwifi-portal", postinst)
         release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("I18N_GLOB: 'luci-i18n-giwifi-portal-zh-cn-*'", release)
+        self.assertIn("I18N_GLOB: 'luci-i18n-giwifi-portal-zh-cn*'", release)
         self.assertIn('if [ "$i18n_count" -ne 1 ]', release)
         self.assertNotIn('if [ "$i18n_count" -lt 1 ]', release)
         # 标签发布前必须真实复核 SHA256SUMS 与原生签名，而不是仅检查同名文件存在。
@@ -354,9 +359,14 @@ class LuCIPackageTest(unittest.TestCase):
         arches = [
             "x86_64",
             "aarch64_generic",
+            "aarch64_cortex-a53",
+            "aarch64_cortex-a72",
+            "aarch64_cortex-a76",
             "arm_cortex-a7_neon-vfpv4",
+            "arm_cortex-a9_vfpv3-d16",
+            "arm_cortex-a15_neon-vfpv4",
+            "mips_24kc",
             "mipsel_24kc",
-            "mips64el_mips64r2",
         ]
         env = os.environ.copy()
         for name in ("GIWIFI_PKG_VERSION", "GIWIFI_PKG_RELEASE", "GIWIFI_ARCH_LIST"):
@@ -380,7 +390,7 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertNotIn("\r", notes)
         for marker in (
             "## v1.0.0-rc1 — 纯 Go 认证后端、原生 ECMP 与双格式签名发布进入候选验收",
-            "当前发布号为 **1.0.0_rc1-r1**，后端与 LuCI 包覆盖下文列出的 5 个架构。",
+            "当前发布号为 **1.0.0_rc1-r1**，后端与 LuCI 包覆盖下文列出的 10 个架构。",
             "候选版（Pre-release）声明",
             "GitHub Release 会被标记为预发布，不会被设为 Latest 正式版",
             "真实设备兼容性与稳定性验收",
@@ -407,24 +417,26 @@ class LuCIPackageTest(unittest.TestCase):
             "docs/TROUBLESHOOTING.md",
             "`GOARM=7`",
             "`GOMIPS=softfloat`",
-            "`GOMIPS64=hardfloat`",
+            "`GOARM64=v8.0`",
+            "`GOARM64=v8.2`",
         ):
             self.assertIn(marker, notes)
+        self.assertNotIn("GOMIPS64=hardfloat", notes)
         for arch in arches:
             self.assertIn("`giwifi-portal-1.0.0_rc1-r1-%s.apk`" % arch, notes)
-            self.assertIn("`giwifi-portal-1.0.0_rc1-r1-%s.ipk`" % arch, notes)
+            self.assertIn("`giwifi-portal_1.0.0_rc1-r1_%s.ipk`" % arch, notes)
         for marker in (
             "`luci-app-giwifi-portal-1.0.0_rc1-r1.apk`",
-            "`luci-app-giwifi-portal-1.0.0_rc1-r1.ipk`",
+            "`luci-app-giwifi-portal_1.0.0_rc1-r1_all.ipk`",
             "`luci-app-giwifi-portal-1.0.0_rc1.zip`",
             "`SHA256SUMS`",
-            "覆盖其余 20 个附件",
+            "覆盖其余 30 个附件",
         ):
             self.assertIn(marker, notes)
         # 没有实际产物目录时只给上游语言包通配名，不能凭空写死特定翻译版本。
         for marker in (
             "`" + "luci-i18n-giwifi-portal-zh-cn-" + "*.apk`",
-            "`" + "luci-i18n-giwifi-portal-zh-cn-" + "*.ipk`",
+            "`" + "luci-i18n-giwifi-portal-zh-cn_" + "*_all.ipk`",
         ):
             self.assertIn(marker, notes)
         self.assertNotIn("{{SECRET_", notes)
@@ -453,15 +465,18 @@ class LuCIPackageTest(unittest.TestCase):
         """提供实际产物目录时输出精确 i18n 附件名并验证矩阵；任何多余或缺失附件都必须拒绝生成。"""
         arches = ["x86_64", "aarch64_generic"]
         full_version = "1.0.0_rc1-r1"
-        i18n = "luci-i18n-giwifi-portal-zh-cn-0.999999.00001"
+        i18n_base = "luci-i18n-giwifi-portal-zh-cn"
+        i18n_version = "0.999999.00001"
+        i18n_apk = i18n_base + "-" + i18n_version + ".apk"
+        i18n_ipk = i18n_base + "_" + i18n_version + "_all.ipk"
         names = []
         for arch in arches:
             names.extend(["giwifi-portal-%s-%s.apk" % (full_version, arch),
-                          "giwifi-portal-%s-%s.ipk" % (full_version, arch)])
+                          "giwifi-portal_%s_%s.ipk" % (full_version, arch)])
         names.extend([
             "luci-app-giwifi-portal-%s.apk" % full_version,
-            "luci-app-giwifi-portal-%s.ipk" % full_version,
-            i18n + ".apk", i18n + ".ipk",
+            "luci-app-giwifi-portal_%s_all.ipk" % full_version,
+            i18n_apk, i18n_ipk,
         ])
         names.extend([
             "luci-app-giwifi-portal-1.0.0_rc1.zip",
@@ -489,8 +504,8 @@ class LuCIPackageTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
             notes = proc.stdout.decode("utf-8")
             self.assertIn("本 Release 共发布 **15 个附件**", notes)
-            self.assertIn("`" + i18n + ".apk`", notes)
-            self.assertIn("`" + i18n + ".ipk`", notes)
+            self.assertIn("`" + i18n_apk + "`", notes)
+            self.assertIn("`" + i18n_ipk + "`", notes)
             self.assertIn("覆盖其余 14 个附件", notes)
             self.assertNotIn("*.apk", notes)
             self.assertEqual(len(re.findall(r"^## ", notes, re.MULTILINE)), 1)
@@ -518,7 +533,11 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("## v1.0.0-rc1 — 纯 Go 认证后端、原生 ECMP 与双格式签名发布进入候选验收", notes)
         self.assertEqual(notes.count("| `arm_cortex-a7_neon-vfpv4` |"), 1)
         self.assertIn("`" + "luci-i18n-giwifi-portal-zh-cn-" + "*.apk`", notes)
-        self.assertIn("`" + "luci-i18n-giwifi-portal-zh-cn-" + "*.ipk`", notes)
+        self.assertIn("`" + "luci-i18n-giwifi-portal-zh-cn_" + "*_all.ipk`", notes)
+        for arch in ("aarch64_cortex-a53", "aarch64_cortex-a72", "aarch64_cortex-a76",
+                     "arm_cortex-a9_vfpv3-d16", "arm_cortex-a15_neon-vfpv4",
+                     "mips_24kc"):
+            self.assertIn("| `%s` |" % arch, notes)
 
         invalid_env = env.copy()
         invalid_env["GIWIFI_ARCH_LIST"] = "unknown_arch"
@@ -542,6 +561,8 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertIn("### 相较 v1.0.0-rc1 的变化", notes)
         self.assertIn("当前发布号为 **1.0.0-r1**", notes)
         self.assertIn("`giwifi-portal-1.0.0-r1-x86_64.apk`", notes)
+        self.assertIn("`giwifi-portal_1.0.0-r1_x86_64.ipk`", notes)
+        self.assertIn("`luci-app-giwifi-portal_1.0.0-r1_all.ipk`", notes)
         self.assertNotIn("候选版", notes)
         self.assertNotIn("Pre-release", notes)
 
