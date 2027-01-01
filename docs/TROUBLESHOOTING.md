@@ -25,7 +25,7 @@ uci show giwifi-portal
 
 ### 提示架构不支持或找不到预编译包
 
-- OpenWrt 24.10.x 使用 `opkg`，可运行 `opkg print-architecture` 或 `cat /etc/openwrt_release`（查看 `DISTRIB_ARCH`）确认 `ARCH_PACKAGES`；OpenWrt 25.12.x 使用 `apk`，可运行 `apk --print-arch` 或 `cat /etc/apk/arch`；当前预编译矩阵仅包含 `x86_64`、`aarch64_generic`、`arm_cortex-a7_neon-vfpv4`、`mipsel_24kc`、`mips64el_mips64r2`；
+- OpenWrt 24.10.x 使用 `opkg`，可运行 `opkg print-architecture` 或 `cat /etc/openwrt_release`（查看 `DISTRIB_ARCH`）确认 `ARCH_PACKAGES`；OpenWrt 25.12.x 使用 `apk`，可运行 `apk --print-arch` 或 `cat /etc/apk/arch`；当前预编译矩阵包含 `x86_64`、`aarch64_generic`、`aarch64_cortex-a53`、`aarch64_cortex-a72`、`aarch64_cortex-a76`、`arm_cortex-a7_neon-vfpv4`、`arm_cortex-a9_vfpv3-d16`、`arm_cortex-a15_neon-vfpv4`、`mips_24kc`、`mipsel_24kc`；
 - `giwifi-portal` 是架构相关 Go 二进制，不能安装其他架构的包，也不能在 24.10 上安装 25.12 的 `.apk` 或反之：24.10.x 需使用 `.ipk`（经已签 `Packages` 核验后 `opkg install`），25.12.x 需使用已签 `.apk`（导入项目 `giwifi-apk-public-key.pem` 后 `apk add`，无需 `--allow-untrusted`）；LuCI 与 i18n 包才是 `noarch`；
 - 其他架构请使用对应版本（24.10.x 或 25.12.x）与架构的 SDK 编译打包，或按 [BUILDING.md](BUILDING.md) 交叉编译静态 ELF，再按 [CONFIGURATION.md](CONFIGURATION.md#2-安装)「方式三：手动安装」部署。
 

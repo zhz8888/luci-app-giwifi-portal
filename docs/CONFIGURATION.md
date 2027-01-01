@@ -23,10 +23,15 @@ Go 静态二进制必须按目标架构编译，因此**每个受支持架构、
 | OpenWrt `ARCH_PACKAGES` | Go 目标 | 额外变量 | 说明 |
 |:---|:---|:---|:---|
 | `x86_64` | `GOARCH=amd64` | — | amd64 v1 基线 |
-| `aarch64_generic` | `GOARCH=arm64` | — | ARMv8.0 基线（Cortex-A53 及以上） |
+| `aarch64_generic` | `GOARCH=arm64` | — | ARMv8.0 基线 |
+| `aarch64_cortex-a53` | `GOARCH=arm64` | — | Cortex-A53 / ARMv8.0 |
+| `aarch64_cortex-a72` | `GOARCH=arm64` | — | Cortex-A72 / ARMv8.0 |
+| `aarch64_cortex-a76` | `GOARCH=arm64` | `GOARM64=v8.2` | Cortex-A76 / ARMv8.2 |
 | `arm_cortex-a7_neon-vfpv4` | `GOARCH=arm` | `GOARM=7` | 32 位 ARMv7 + NEON/VFPv4 |
+| `arm_cortex-a9_vfpv3-d16` | `GOARCH=arm` | `GOARM=7` | 32 位 ARMv7 + VFPv3-D16 |
+| `arm_cortex-a15_neon-vfpv4` | `GOARCH=arm` | `GOARM=7` | 32 位 ARMv7 + NEON/VFPv4 |
+| `mips_24kc` | `GOARCH=mips` | `GOMIPS=softfloat` | MIPS 24Kc 大端，无 FPU |
 | `mipsel_24kc` | `GOARCH=mipsle` | `GOMIPS=softfloat` | MIPS 24Kc 小端，无 FPU |
-| `mips64el_mips64r2` | `GOARCH=mips64le` | `GOMIPS64=hardfloat` | MIPS64r2 小端，带 FPU |
 
 用 `cat /etc/openwrt_release`（查看 `DISTRIB_ARCH`）、`cat /etc/apk/arch`（25.12）或 `opkg print-architecture`（24.10）确认设备架构。不在上表的架构没有预编译包，可在对应架构、对应版本（24.10.x 或 25.12.x）的 OpenWrt SDK 中自行构建，或按 [BUILDING.md](BUILDING.md) 交叉编译静态 ELF 后按下方「方式三」手动部署。
 
@@ -36,8 +41,8 @@ Go 静态二进制必须按目标架构编译，因此**每个受支持架构、
 
 从 [Releases](https://github.com/zhz8888/luci-app-giwifi-portal/releases) 下载与设备架构、OpenWrt 版本匹配的发布包：
 
-- **OpenWrt 25.12.x（apk）**：`giwifi-portal-<版本>-r<发布号>-<ARCH_PACKAGES>.apk`、`luci-app-giwifi-portal-<版本>-r<发布号>.apk`、`luci-i18n-giwifi-*.apk`
-- **OpenWrt 24.10.x（opkg）**：`giwifi-portal-<版本>-r<发布号>-<ARCH_PACKAGES>.ipk`、`luci-app-giwifi-portal-<版本>-r<发布号>.ipk`、`luci-i18n-giwifi-*.ipk`
+- **OpenWrt 25.12.x（apk）**：`giwifi-portal-<版本>-r<发布号>-<ARCH_PACKAGES>.apk`、`luci-app-giwifi-portal-<版本>-r<发布号>.apk`、`luci-i18n-giwifi-portal-zh-cn-<PO版本>.apk`
+- **OpenWrt 24.10.x（opkg）**：`giwifi-portal_<版本>-r<发布号>_<ARCH_PACKAGES>.ipk`、`luci-app-giwifi-portal_<版本>-r<发布号>_all.ipk`、`luci-i18n-giwifi-portal-zh-cn_<PO版本>_all.ipk`
 
 以 `1.0.0_rc1-r1`、`aarch64_generic` 为例：
 
@@ -55,8 +60,8 @@ apk add \
 cat /etc/openwrt_release   # 查看 DISTRIB_ARCH
 usign -V -m ./Packages -p ./giwifi-opkg-key-build.pub -x ./Packages.sig
 opkg install \
-  ./giwifi-portal-1.0.0_rc1-r1-aarch64_generic.ipk \
-  ./luci-app-giwifi-portal-1.0.0_rc1-r1.ipk \
+  ./giwifi-portal_1.0.0_rc1-r1_aarch64_generic.ipk \
+  ./luci-app-giwifi-portal_1.0.0_rc1-r1_all.ipk \
   ./luci-i18n-giwifi-*.ipk
 ```
 
@@ -110,8 +115,8 @@ SSL error: error:00000005:lib(0)::reason(5)
      ./luci-app-giwifi-portal-1.0.0_rc1-r1.apk ./luci-i18n-giwifi-*.apk
 
    # 自编译 IPK（未纳入项目已签索引时）
-   opkg install ./giwifi-portal-1.0.0_rc1-r1-aarch64_generic.ipk \
-     ./luci-app-giwifi-portal-1.0.0_rc1-r1.ipk ./luci-i18n-giwifi-*.ipk
+   opkg install ./giwifi-portal_1.0.0_rc1-r1_aarch64_generic.ipk \
+     ./luci-app-giwifi-portal_1.0.0_rc1-r1_all.ipk ./luci-i18n-giwifi-*.ipk
    ```
 
    软件包会声明并安装 `ip-full`、`ca-bundle`、LuCI 依赖并部署服务/配置文件；请确保路由器软件源可用。

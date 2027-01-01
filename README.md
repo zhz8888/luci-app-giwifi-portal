@@ -23,13 +23,18 @@
 
 后端是架构相关的静态二进制，当前发布矩阵如下；其他架构需自行交叉编译或通过 SDK 构建：
 
-| OpenWrt `ARCH_PACKAGES`    | Go 目标      | 额外变量               |
-| :--------------------------- | :----------- | :--------------------- |
-| `x86_64`                   | `amd64`    | —                     |
-| `aarch64_generic`          | `arm64`    | —                     |
-| `arm_cortex-a7_neon-vfpv4` | `arm`      | `GOARM=7`            |
-| `mipsel_24kc`              | `mipsle`   | `GOMIPS=softfloat`   |
-| `mips64el_mips64r2`        | `mips64le` | `GOMIPS64=hardfloat` |
+| OpenWrt `ARCH_PACKAGES`    | Go 目标    | 额外变量                  |
+| :--------------------------- | :--------- | :------------------------ |
+| `x86_64`                   | `amd64`  | —                        |
+| `aarch64_generic`          | `arm64`  | —                        |
+| `aarch64_cortex-a53`       | `arm64`  | —                        |
+| `aarch64_cortex-a72`       | `arm64`  | —                        |
+| `aarch64_cortex-a76`       | `arm64`  | `GOARM64=v8.2`           |
+| `arm_cortex-a7_neon-vfpv4` | `arm`    | `GOARM=7`                |
+| `arm_cortex-a9_vfpv3-d16`  | `arm`    | `GOARM=7`                |
+| `arm_cortex-a15_neon-vfpv4` | `arm`    | `GOARM=7`                |
+| `mips_24kc`                 | `mips`   | `GOMIPS=softfloat`       |
+| `mipsel_24kc`              | `mipsle` | `GOMIPS=softfloat`       |
 
 用 `cat /etc/openwrt_release`（查看 `DISTRIB_ARCH`）或 `cat /etc/apk/arch` 确认设备架构；24.10 也可使用 `opkg print-architecture`。LuCI 界面包与翻译包为 `noarch`，所有架构通用。
 
@@ -41,8 +46,8 @@
 
 从 [Releases](https://github.com/zhz8888/luci-app-giwifi-portal/releases) 下载与设备架构、OpenWrt 版本匹配的发布包：
 
-- **OpenWrt 25.12.x（apk）**：`giwifi-portal-1.0.0_rc1-r1-<ARCH>.apk`、`luci-app-giwifi-portal-1.0.0_rc1-r1.apk`、`luci-i18n-giwifi-*.apk`
-- **OpenWrt 24.10.x（opkg）**：`giwifi-portal-1.0.0_rc1-r1-<ARCH>.ipk`、`luci-app-giwifi-portal-1.0.0_rc1-r1.ipk`、`luci-i18n-giwifi-*.ipk`
+- **OpenWrt 25.12.x（apk）**：`giwifi-portal-1.0.0_rc1-r1-<ARCH>.apk`、`luci-app-giwifi-portal-1.0.0_rc1-r1.apk`、`luci-i18n-giwifi-portal-zh-cn-<PO版本>.apk`
+- **OpenWrt 24.10.x（opkg）**：`giwifi-portal_1.0.0_rc1-r1_<ARCH>.ipk`、`luci-app-giwifi-portal_1.0.0_rc1-r1_all.ipk`、`luci-i18n-giwifi-portal-zh-cn_<PO版本>_all.ipk`
 
 Release 同时提供项目公钥 `giwifi-apk-public-key.pem`、`giwifi-opkg-key-build.pub`、opkg 已签索引 `Packages` / `Packages.gz` / `Packages.sig`。请将对应格式的公钥与签名材料同发布包下载到同一目录后安装：
 
@@ -58,8 +63,8 @@ apk add \
 # OpenWrt 24.10.x（opkg），以 aarch64_generic 为例；需要 usign 校验已签索引
 usign -V -m ./Packages -p ./giwifi-opkg-key-build.pub -x ./Packages.sig
 opkg install \
-  ./giwifi-portal-1.0.0_rc1-r1-aarch64_generic.ipk \
-  ./luci-app-giwifi-portal-1.0.0_rc1-r1.ipk \
+  ./giwifi-portal_1.0.0_rc1-r1_aarch64_generic.ipk \
+  ./luci-app-giwifi-portal_1.0.0_rc1-r1_all.ipk \
   ./luci-i18n-giwifi-*.ipk
 ```
 
