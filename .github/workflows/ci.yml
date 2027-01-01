@@ -284,28 +284,23 @@ jobs:
           - goarch: amd64
             goarm: ''
             gomips: ''
-            gomips64: ''
             out: dist/giwifi-portal-linux-amd64
           - goarch: arm64
             goarm: ''
             gomips: ''
-            gomips64: ''
             out: dist/giwifi-portal-linux-arm64
           - goarch: arm
             goarm: '7'
             gomips: ''
-            gomips64: ''
             out: dist/giwifi-portal-linux-arm
+          - goarch: mips
+            goarm: ''
+            gomips: softfloat
+            out: dist/giwifi-portal-linux-mips
           - goarch: mipsle
             goarm: ''
             gomips: softfloat
-            gomips64: ''
             out: dist/giwifi-portal-linux-mipsle
-          - goarch: mips64le
-            goarm: ''
-            gomips: ''
-            gomips64: hardfloat
-            out: dist/giwifi-portal-linux-mips64le
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -323,7 +318,7 @@ jobs:
           mkdir -p "$log_dir"
           GOOS=linux GOARCH="${{ matrix.goarch }}" \
             GOARM="${{ matrix.goarm }}" GOMIPS="${{ matrix.gomips }}" \
-            GOMIPS64="${{ matrix.gomips64 }}" OUT="${{ matrix.out }}" \
+            OUT="${{ matrix.out }}" \
             sh scripts/build.sh build 2>&1 | tee "$log_dir/build.log"
           test -x "${{ matrix.out }}"
           echo "[OK] 已构建 ${{ matrix.out }} ($(stat -c%s "${{ matrix.out }}") bytes)"

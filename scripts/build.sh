@@ -34,7 +34,7 @@
 #   GOOS=linux GOARCH=arm64 OUT=dist/giwifi-portal-linux-arm64 sh scripts/build.sh build
 #   GOOS=linux GOARCH=arm GOARM=7 OUT=dist/giwifi-portal-linux-arm sh scripts/build.sh build
 #   GOOS=linux GOARCH=mipsle GOMIPS=softfloat OUT=dist/giwifi-portal-linux-mipsle sh scripts/build.sh build
-#   GOOS=linux GOARCH=mips64le GOMIPS64=hardfloat OUT=dist/giwifi-portal-linux-mips64le sh scripts/build.sh build
+#   GOOS=linux GOARCH=mips GOMIPS=softfloat OUT=dist/giwifi-portal-linux-mips sh scripts/build.sh build
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
