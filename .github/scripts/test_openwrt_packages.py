@@ -31,7 +31,7 @@ from pathlib import Path
 
 DEFAULT_SDK_BASE_URL = "https://downloads.openwrt.org/releases"
 DEFAULT_GO_MIRROR = "https://go.dev/dl"
-DOWNLOAD_ATTEMPTS = 3
+DOWNLOAD_ATTEMPTS = 5
 DOWNLOAD_RETRY_DELAY_SECONDS = 2.0
 RETRYABLE_HTTP_STATUS = frozenset((408, 425, 429, 500, 502, 503, 504))
 TARGET = "x86_64"
@@ -245,7 +245,7 @@ def is_retryable_download_error(error):
 
 
 def download_file(url, destination, expected_sha256):
-    """流式下载并校验 SHA256，对瞬时网络错误重试且失败时不留下完整缓存文件。"""
+    """流式下载并校验 SHA256，对瞬时网络错误断点续传且失败时不留下完整缓存文件。"""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.is_file():
@@ -256,48 +256,74 @@ def download_file(url, destination, expected_sha256):
         log("现有下载校验不符，重新下载: %s" % destination.name)
         destination.unlink()
     partial = destination.with_name(destination.name + ".part")
+    if partial.is_file() and sha256_file(partial) == expected_sha256:
+        os.replace(partial, destination)
+        log("复用已完成的断点文件并校验通过: %s" % destination.name)
+        return destination
     log("下载 %s" % url)
     try:
         for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
-            if partial.exists():
-                partial.unlink()
-            request = urllib.request.Request(url, headers={"User-Agent": "giwifi-openwrt-package-test/1.0"})
-            digest = hashlib.sha256()
-            total = 0
-            next_report = 64 * 1024 * 1024
+            resume_offset = partial.stat().st_size if partial.exists() else 0
+            headers = {"User-Agent": "giwifi-openwrt-package-test/1.0"}
+            if resume_offset > 0:
+                headers["Range"] = "bytes=%d-" % resume_offset
+            request = urllib.request.Request(url, headers=headers)
             try:
-                with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as target:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    status = int(getattr(response, "status", 200) or 200)
+                    resuming = resume_offset > 0 and status == 206
+                    if resuming:
+                        content_range = response.headers.get("Content-Range", "")
+                        range_match = re.match(r"^bytes (\d+)-(\d+)/", content_range)
+                        if not range_match or int(range_match.group(1)) != resume_offset:
+                            raise ConnectionError("服务器返回无效 Content-Range: %s" % content_range)
+                        digest = hashlib.sha256()
+                        with partial.open("rb") as existing:
+                            for previous in iter(lambda: existing.read(1024 * 1024), b""):
+                                digest.update(previous)
+                        total = resume_offset
+                        open_mode = "ab"
+                        log("从 %d 字节断点续传: %s" % (resume_offset, destination.name))
+                    else:
+                        if resume_offset > 0:
+                            log("服务器未接受断点续传，重新下载: %s" % destination.name)
+                        digest = hashlib.sha256()
+                        total = 0
+                        open_mode = "wb"
+                    next_report = (total // (64 * 1024 * 1024) + 1) * 64 * 1024 * 1024
                     header_length = response.headers.get("Content-Length")
-                    expected_total = None
+                    expected_response_bytes = None
                     if header_length is not None:
                         try:
-                            expected_total = int(header_length)
+                            expected_response_bytes = int(header_length)
                         except ValueError:
-                            expected_total = None
-                    while True:
-                        chunk = response.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        target.write(chunk)
-                        digest.update(chunk)
-                        total += len(chunk)
-                        if total >= next_report:
-                            log("已下载 %.0f MiB" % (total / (1024.0 * 1024.0)))
-                            next_report += 64 * 1024 * 1024
-                    if expected_total is not None and total != expected_total:
+                            expected_response_bytes = None
+                    received = 0
+                    with partial.open(open_mode) as target:
+                        while True:
+                            chunk = response.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            target.write(chunk)
+                            digest.update(chunk)
+                            total += len(chunk)
+                            received += len(chunk)
+                            if total >= next_report:
+                                log("已下载 %.0f MiB" % (total / (1024.0 * 1024.0)))
+                                next_report += 64 * 1024 * 1024
+                    if expected_response_bytes is not None and received != expected_response_bytes:
                         raise ConnectionError(
-                            "下载提前结束: 已读取 %d 字节，Content-Length 为 %d 字节"
-                            % (total, expected_total)
+                            "下载提前结束: 本次响应已读取 %d 字节，Content-Length 为 %d 字节"
+                            % (received, expected_response_bytes)
                         )
             except Exception as error:
-                if partial.exists():
-                    partial.unlink()
                 if not is_retryable_download_error(error) or attempt >= DOWNLOAD_ATTEMPTS:
                     raise
+                retained = partial.stat().st_size if partial.exists() else 0
                 delay = DOWNLOAD_RETRY_DELAY_SECONDS * attempt
                 log(
-                    "下载中断（第 %d/%d 次）: %s: %s；%.1f 秒后重试"
-                    % (attempt, DOWNLOAD_ATTEMPTS, type(error).__name__, error, delay)
+                    "下载中断（第 %d/%d 次）: %s: %s；已保留 %d 字节用于续传，%.1f 秒后重试"
+                    % (attempt, DOWNLOAD_ATTEMPTS, type(error).__name__, error, retained, delay)
                 )
                 time.sleep(delay)
                 continue

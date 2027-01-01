@@ -447,11 +447,14 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         truncated = content[:10]
 
         class FakeResponse:
-            """模拟 HTTPResponse 提前返回 EOF，但仍声明完整 Content-Length 的行为。"""
+            """模拟 HTTPResponse 提前 EOF 以及后续 HTTP 206 断点续传响应。"""
 
-            def __init__(self, chunks):
+            def __init__(self, chunks, status, content_length, content_range=None):
                 self.chunks = iter(chunks)
-                self.headers = {"Content-Length": str(len(content))}
+                self.status = status
+                self.headers = {"Content-Length": str(content_length)}
+                if content_range is not None:
+                    self.headers["Content-Range"] = content_range
 
             def __enter__(self):
                 return self
@@ -463,8 +466,13 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
                 return next(self.chunks)
 
         responses = [
-            FakeResponse([truncated, b""]),
-            FakeResponse([content, b""]),
+            FakeResponse([truncated, b""], 200, len(content)),
+            FakeResponse(
+                [content[len(truncated):], b""],
+                206,
+                len(content) - len(truncated),
+                "bytes %d-%d/%d" % (len(truncated), len(content) - 1, len(content)),
+            ),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
@@ -480,6 +488,10 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), content)
             self.assertFalse(destination.with_name(destination.name + ".part").exists())
             self.assertEqual(urlopen.call_count, 2)
+            first_request = urlopen.call_args_list[0].args[0]
+            second_request = urlopen.call_args_list[1].args[0]
+            self.assertNotIn("Range", first_request.headers)
+            self.assertEqual(second_request.headers.get("Range"), "bytes=%d-" % len(truncated))
             sleep.assert_called_once_with(0.0)
 
     def test_download_file_does_not_retry_checksum_mismatch(self):
