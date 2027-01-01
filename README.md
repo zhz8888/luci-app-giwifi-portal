@@ -13,7 +13,7 @@
 - **终端标识控制**：支持 Windows / iPad / iPhone / Android 预设 UA 或自定义 UA，并可同步给 UA3F。
 - **定时任务**：可按天定时强制重登（账号间随机抖动）或定时重启接口。
 - **LuCI 图形管理**：运行状态、账号管理、WiFi 上联扫描/配置/状态/连接、在线登录/停止、定时设置与认证日志，保存并应用后由 procd 自动重载配置。
-- **轻量部署**：后端仅使用 Go 标准库，不依赖 Python/OpenSSL；兼容 OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk），每个目标架构提供独立的 `.ipk` / `.apk` 包，本地/交叉构建由 `scripts/build.sh` 与 `scripts/build.ps1` 双脚本完成（OpenWrt SDK 打包仍使用包内 `Makefile` 配方）。发布维护者可用 `scripts/sign_openwrt.py` 与仓库外私钥完成 APK v3 重签、opkg 索引签名和公钥验签，详见 [构建文档](docs/BUILDING.md#54-软件包签名)。
+- **轻量部署**：后端仅使用 Go 标准库，不依赖 Python/OpenSSL；兼容 OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk），每个目标架构提供独立的 `.ipk` / `.apk` 包，本地/交叉构建由单一 Python 脚本 `scripts/build.py` 完成（仅开发/CI 使用，不进入路由器运行时；OpenWrt SDK 打包仍使用包内 `Makefile` 配方）。发布维护者可用 `scripts/sign_openwrt.py` 与仓库外私钥完成 APK v3 重签、opkg 索引签名和公钥验签，详见 [构建文档](docs/BUILDING.md#54-软件包签名)。
 
 ## 支持环境
 
@@ -137,19 +137,18 @@ ECMP 按连接做哈希，因此多连接下载可以叠加总带宽，但单个
 | :--------------------------------------------- | :-------------------------------------------------------------------------- |
 | [架构与工作原理](docs/ARCHITECTURE.md)          | 组件职责、认证与在线查询流程、调度/退避、ECMP 策略原理                      |
 | [安装、配置与使用](docs/CONFIGURATION.md)       | 安装方式、架构、UCI 配置项、LuCI 功能、CLI、ECMP 使用与升级卸载             |
-| [构建、测试与发布](docs/BUILDING.md)            | shell 与 PowerShell 7 双构建脚本、测试、CI、OpenWrt SDK 打包与 Release 流程 |
+| [构建、测试与发布](docs/BUILDING.md)            | 单一 Python 构建脚本、测试、CI、OpenWrt SDK 打包与 Release 流程            |
 | [故障排查、安全与限制](docs/TROUBLESHOOTING.md) | 常见故障、日志诊断、安全实践、已知限制与上游参考说明                        |
 
 ## 开发与测试
 
-环境要求：Go 1.23+（CI 同时验证 Go 1.23 与 1.26，对应 OpenWrt 24.10 与 25.12 的工具链基线）；POSIX `sh` 或 PowerShell 7+（两套构建脚本行为等价，任选其一）；Python 3 用于回归测试、仓库质量检查、发布说明生成与 OpenWrt 软件包签名；完整的 OpenWrt 软件包构建校验需要 Linux x86_64 SDK 环境，且 PATH 上的 Python 3 需可 `import setuptools`（部分目标 SDK 的 u-boot 主机工具 prereq 所需），软件包签名另需 SDK 主机工具 apk-tools 3.x（APK）和 usign（opkg）。
+环境要求：Go 1.23+（CI 同时验证 Go 1.23 与 1.26，对应 OpenWrt 24.10 与 25.12 的工具链基线）；Python 3 用于本地/交叉构建、回归测试、仓库质量检查、发布说明生成与 OpenWrt 软件包签名（仅开发/CI 使用，不进入路由器运行时；Unix 使用 `python3`，Windows PowerShell 可使用 `python`）；完整的 OpenWrt 软件包构建校验需要 Linux x86_64 SDK 环境，且 PATH 上的 Python 3 需可 `import setuptools`（部分目标 SDK 的 u-boot 主机工具 prereq 所需），软件包签名另需 SDK 主机工具 apk-tools 3.x（APK）和 usign（opkg）。
 
 ```sh
 python -m pip install -r requirements-dev.txt   # YAML、拼写等质量检查的开发依赖（仅开发/CI）
-sh scripts/build.sh check                  # 只读检查：gofmt、go vet、go test
-sh scripts/build.sh build                  # 构建当前平台二进制到 dist/
-pwsh scripts/build.ps1 check               # PowerShell 7 等价脚本（Windows/Linux/macOS）
-pwsh scripts/build.ps1 build
+python3 scripts/build.py check             # 只读检查：gofmt、go vet、go test
+python3 scripts/build.py build             # 构建当前平台二进制到 dist/
+python test/test_build.py                  # 构建脚本动作、环境与诊断日志测试
 python test/test_luci_ui.py                # LuCI 布局/版本/i18n/双版本兼容静态检查
 python test/test_repository_quality.py    # YAML 语法/格式、拼写、工作流结构与开发依赖检查
 python test/test_openwrt_signing.py        # 软件包签名工具单元测试（真实产物集成测试按环境变量启用）
@@ -158,20 +157,20 @@ GIWIFI_PORTAL_BIN="$PWD/dist/giwifi-portal" python test/test_openwrt_auth.py
 python3 .github/scripts/test_openwrt_packages.py --version 24.10.8
 ```
 
-交叉编译示例（例如 ARM64 静态 ELF；PowerShell 写法为设置同名 `$env:GOOS`、`$env:GOARCH`、`$env:OUT` 后运行 `pwsh scripts/build.ps1 build`）：
+交叉编译示例（例如 ARM64 静态 ELF；Windows PowerShell 设置同名 `$env:GOOS`、`$env:GOARCH`、`$env:OUT` 后运行 `python scripts/build.py build`）：
 
 ```sh
-GOOS=linux GOARCH=arm64 OUT=dist/giwifi-portal-linux-arm64 sh scripts/build.sh build
+GOOS=linux GOARCH=arm64 OUT=dist/giwifi-portal-linux-arm64 python3 scripts/build.py build
 ```
 
-构建脚本环境变量、各架构交叉编译、OpenWrt SDK 打包、CI 矩阵和发布校验详见 [构建、测试与发布](docs/BUILDING.md)。项目仅使用 Go 标准库；Python 回归测试与 Release 发布说明生成脚本仅使用 Python 标准库（`pytest` 为可选的测试运行器），仓库质量检查的第三方工具固定于 `requirements-dev.txt` 且不进入运行时；请勿提交 `dist/`、本地配置、真实账号凭据或测试抓包数据。
+`scripts/build.py` 会输出构建环境摘要、动作阶段、实际命令、耗时、退出码和产物大小，失败时保留命令原始输出并定位到具体动作；构建脚本环境变量、各架构交叉编译、OpenWrt SDK 打包、CI 矩阵和发布校验详见 [构建、测试与发布](docs/BUILDING.md)。项目仅使用 Go 标准库；本地构建脚本、Python 回归测试与 Release 发布说明生成脚本仅使用 Python 标准库（`pytest` 为可选的测试运行器），仓库质量检查的第三方工具固定于 `requirements-dev.txt` 且不进入运行时；请勿提交 `dist/`、本地配置、真实账号凭据或测试抓包数据。
 
 ## 贡献
 
 欢迎提交 Issue 与 Pull Request。参与贡献前请：
 
 1. 将改动范围保持一致，遵循现有 Go/LuCI 代码风格与中文注释约定；文本文件统一使用 LF 换行（由 `.gitattributes` 强制）；
-2. 为行为变更补充或更新对应测试，并至少运行 `sh scripts/build.sh check`（或 `pwsh scripts/build.ps1 check`）、相关 Python 回归与 `python test/test_repository_quality.py`；
+2. 为行为变更补充或更新对应测试，并至少运行 `python3 scripts/build.py check`、相关 Python 回归与 `python test/test_repository_quality.py`；
 3. 变更配置字段、CLI、打包或发布流程时同步更新 `docs/` 文档；
 4. 提交信息建议使用 Conventional Commits（如 `fix(portal): ...`、`docs: ...`）。
 

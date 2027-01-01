@@ -18,8 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BACKEND_MAKEFILE = ROOT / "openwrt" / "Makefile"
 UI = ROOT / "openwrt" / "luci-app-giwifi-portal"
 CONFIG = ROOT / "configs" / "giwifi-portal"
-BUILD_SH = ROOT / "scripts" / "build.sh"
-BUILD_PS1 = ROOT / "scripts" / "build.ps1"
+BUILD_PY = ROOT / "scripts" / "build.py"
 INSTALL_ONLINE = ROOT / "scripts" / "install.sh"
 RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
 RELEASE_NOTES_SCRIPT = ROOT / ".github" / "scripts" / "generate_release_notes.py"
@@ -44,9 +43,11 @@ class LuCIPackageTest(unittest.TestCase):
             self.assertTrue((ROOT / required).is_file(), required)
         for folder in ("cmd", "configs", "docs", "internal", "openwrt", "scripts"):
             self.assertTrue((ROOT / folder).is_dir(), folder)
-        # scripts/ 仅保留双构建脚本、在线安装脚本与 OpenWrt 软件包签名工具；根 Makefile 不再作为构建入口。
+        # scripts/ 仅保留单一 Python 构建脚本、在线安装脚本与 OpenWrt 软件包签名工具；根 Makefile 不再作为构建入口。
         script_files = sorted(p.name for p in (ROOT / "scripts").iterdir() if p.is_file())
-        self.assertEqual(script_files, ["build.ps1", "build.sh", "install.sh", "sign_openwrt.py"])
+        self.assertEqual(script_files, ["build.py", "install.sh", "sign_openwrt.py"])
+        self.assertFalse((ROOT / "scripts" / "build.sh").exists())
+        self.assertFalse((ROOT / "scripts" / "build.ps1").exists())
         self.assertFalse((ROOT / "scripts" / "install-online.sh").exists())
         self.assertFalse((ROOT / "Makefile").exists())
         self.assertTrue((ROOT / "cmd" / "root.go").is_file())
@@ -55,11 +56,12 @@ class LuCIPackageTest(unittest.TestCase):
         ci_workflow = ROOT / ".github" / "workflows" / "ci.yml"
         self.assertTrue(ci_workflow.is_file())
         ci_text = ci_workflow.read_text(encoding="utf-8")
-        for marker in ("workflow_dispatch:", "pull_request:", "sh scripts/build.sh check",
-                       "sh scripts/build.sh build",
-                       "pwsh -NoLogo -NoProfile -File scripts/build.ps1 build",
-                       "test/test_luci_ui.py", "test/test_openwrt_auth.py", "matrix:"):
+        for marker in ("workflow_dispatch:", "pull_request:", "python3 scripts/build.py check",
+                       "python3 scripts/build.py build",
+                       "test/test_build.py", "test/test_luci_ui.py", "test/test_openwrt_auth.py", "matrix:"):
             self.assertIn(marker, ci_text)
+        self.assertNotIn("scripts/build.sh", ci_text)
+        self.assertNotIn("scripts/build.ps1", ci_text)
         self.assertNotIn("make -f Makefile", ci_text)
         self.assertNotIn("gh release", ci_text)
         self.assertTrue(BACKEND_MAKEFILE.is_file())
@@ -175,18 +177,17 @@ class LuCIPackageTest(unittest.TestCase):
                      "../configs/giwifi-portal"):
             self.assertIn(path, backend_makefile)
 
-    def test_build_scripts(self):
-        """验证 shell 与 PowerShell 7 双构建脚本存在且构建参数一致。"""
+    def test_build_script(self):
+        """验证单一 Python 构建脚本包含完整动作、固定构建参数与详细诊断日志。"""
         self.assertFalse((ROOT / "Makefile").exists(), "根 Makefile 已停用")
-        self.assertTrue(BUILD_SH.is_file())
-        self.assertTrue(BUILD_PS1.is_file())
-        sh_text = BUILD_SH.read_text(encoding="utf-8")
-        ps_text = BUILD_PS1.read_text(encoding="utf-8")
+        self.assertTrue(BUILD_PY.is_file())
+        text = BUILD_PY.read_text(encoding="utf-8")
         for marker in ("build", "fmt", "vet", "test", "check", "clean", "PKG_VERSION",
                        "CGO_ENABLED", "GOTOOLCHAIN", "GOPROXY", "GOWORK",
-                       "internal/version.Version", "netgo osusergo", "trimpath", "buildvcs=false"):
-            self.assertIn(marker, sh_text)
-            self.assertIn(marker, ps_text)
+                       "internal/version.Version", "netgo osusergo", "trimpath", "buildvcs=false",
+                       "logger.command", "命令完成", "构建环境", "构建产物大小", "命令失败"):
+            self.assertIn(marker, text)
+        self.assertNotIn("subprocess.run(shell=True", text)
     def test_current_release_baseline_versions_are_consistent_everywhere(self):
         """验证当前候选版基线在 Makefile、脚本、工作流和文档资产命名中一致，防止候选版被标成正式版。"""
         # OpenWrt apk 仅接受下划线候选标识；GitHub 标签保持连字符，两者由工作流与安装器显式映射。
@@ -200,7 +201,7 @@ class LuCIPackageTest(unittest.TestCase):
         self.assertEqual(backend, expected)
         self.assertEqual(ui, expected)
         self.assertEqual(view, expected)
-        for script in (INSTALL_ONLINE, BUILD_SH, BUILD_PS1):
+        for script in (INSTALL_ONLINE, BUILD_PY):
             text = script.read_text(encoding="utf-8")
             self.assertIn(expected, text, "%s must reference %s" % (script, expected))
             # 安装与构建脚本不得引用上游历史 2.1.20 资产；历史 Python 实现仅作为测试夹具存在。
@@ -409,8 +410,7 @@ class LuCIPackageTest(unittest.TestCase):
             "opkg install",
             "scripts/install.sh",
             "GitHub Release 标签 `v1.0.0-rc1`",
-            "scripts/build.sh",
-            "scripts/build.ps1",
+            "scripts/build.py",
             "sha256sum -c SHA256SUMS",
             "docs/CONFIGURATION.md",
             "docs/BUILDING.md",

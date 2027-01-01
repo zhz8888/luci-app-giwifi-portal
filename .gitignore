@@ -2,7 +2,7 @@
 #
 # 明确保留（不得忽略）：
 #   go.mod、go.sum、main.go、cmd/、internal/       Go 源码
-#   scripts/build.sh、scripts/build.ps1         本地/交叉构建脚本（shell 与 PowerShell 7 双入口）
+#   scripts/build.py                           单一 Python 本地/交叉构建脚本（仅开发/CI）
 #   openwrt/、configs/                           OpenWrt 打包资产、服务文件与默认 UCI 配置
 #   scripts/、docs/、README.md、LICENSE         构建/安装脚本、文档与许可证
 #   test/                                       Go 单测随包提交；Python 回归与参考夹具在 test/
@@ -11,7 +11,7 @@
 # 生成但禁止提交的发布资产：artifacts/ 仅由本地发布脚本或 CI 生成，
 # 通过 GitHub Release 附件分发；Git 历史只保存源码、测试、工作流与公钥。
 
-# 本地构建产物：scripts/build.sh 与 scripts/build.ps1 默认输出到 dist/；
+# 本地构建产物：scripts/build.py 默认输出到 dist/；
 # 旧式直接 go build 也可能在仓库根生成 giwifi-portal* 可执行文件。
 dist/
 bin/

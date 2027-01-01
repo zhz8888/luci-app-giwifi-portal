@@ -83,7 +83,7 @@ arch_table() {
   mips_24kc                 -> GOARCH=mips   GOMIPS=softfloat
   mipsel_24kc               -> GOARCH=mipsle GOMIPS=softfloat
 不在上表中的架构没有预编译包（.apk/.ipk）；可在该架构与版本（24.10.x/25.12.x）
-的 OpenWrt SDK 中打包，或使用 scripts/build.sh / scripts/build.ps1 交叉编译后，
+的 OpenWrt SDK 中打包，或使用 scripts/build.py 交叉编译后，
 按 docs/CONFIGURATION.md 手动部署。
 TABLE
 }

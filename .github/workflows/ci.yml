@@ -39,12 +39,17 @@ jobs:
           go-version: ${{ matrix.go-version }}
           cache-dependency-path: go.sum
 
-      - name: Format check, vet and unit tests (scripts/build.sh check)
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Format check, vet and unit tests (scripts/build.py check)
         run: |
           set -euo pipefail
           log_dir="dist/ci-logs/go-test/go${{ matrix.go-version }}"
           mkdir -p "$log_dir"
-          sh scripts/build.sh check 2>&1 | tee "$log_dir/check.log"
+          python3 scripts/build.py check 2>&1 | tee "$log_dir/check.log"
 
       - name: Run Go race detector
         run: |
@@ -53,12 +58,12 @@ jobs:
           mkdir -p "$log_dir"
           CGO_ENABLED=1 go test -race ./... -count=1 2>&1 | tee "$log_dir/race.log"
 
-      - name: Build native binary with the shell build script
+      - name: Build native binary with scripts/build.py
         run: |
           set -euo pipefail
           log_dir="dist/ci-logs/go-test/go${{ matrix.go-version }}"
           mkdir -p "$log_dir"
-          sh scripts/build.sh build 2>&1 | tee "$log_dir/build-shell.log"
+          python3 scripts/build.py build 2>&1 | tee "$log_dir/build.log"
           test -x dist/giwifi-portal
           pkg_version=$(tr -d '\r' < openwrt/Makefile \
             | sed -n 's/^PKG_VERSION:=\(.*\)$/\1/p' | head -n 1)
@@ -67,29 +72,16 @@ jobs:
           test "$got" = "giwifi-portal $pkg_version"
           test -n "$(dist/giwifi-portal 2>&1 || true)"
 
-      - name: Verify with the PowerShell 7 build script
-        run: |
-          set -euo pipefail
-          rm -f dist/giwifi-portal
-          log_dir="dist/ci-logs/go-test/go${{ matrix.go-version }}"
-          mkdir -p "$log_dir"
-          pwsh -NoLogo -NoProfile -File scripts/build.ps1 build 2>&1 | tee "$log_dir/build-pwsh.log"
-          test -x dist/giwifi-portal
-          pkg_version=$(tr -d '\r' < openwrt/Makefile \
-            | sed -n 's/^PKG_VERSION:=\(.*\)$/\1/p' | head -n 1)
-          got=$(dist/giwifi-portal --version)
-          echo "pwsh version: $got"
-          test "$got" = "giwifi-portal $pkg_version"
-
       - name: Python static checks and backend regression tests
         run: |
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
+          python3 test/test_build.py
           python3 test/test_luci_ui.py
           GIWIFI_PORTAL_BIN="$PWD/dist/giwifi-portal" python3 test/test_openwrt_auth.py
           python3 test/test_openwrt_signing.py
           python3 test/test_release_packaging.py
-          python3 -m py_compile .github/scripts/generate_release_notes.py .github/scripts/test_openwrt_packages.py scripts/sign_openwrt.py test/test_luci_ui.py test/test_openwrt_auth.py test/test_openwrt_signing.py test/test_release_packaging.py test/test_repository_quality.py
+          python3 -m py_compile .github/scripts/generate_release_notes.py .github/scripts/test_openwrt_packages.py scripts/build.py scripts/sign_openwrt.py test/test_build.py test/test_luci_ui.py test/test_openwrt_auth.py test/test_openwrt_signing.py test/test_release_packaging.py test/test_repository_quality.py
 
       - name: Upload build logs (Go ${{ matrix.go-version }})
         if: always()
@@ -275,7 +267,7 @@ jobs:
           if-no-files-found: error
 
   cross-build:
-    name: shell 脚本交叉构建 ${{ matrix.goarch }}
+    name: Python 构建脚本交叉构建 ${{ matrix.goarch }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: true
@@ -311,7 +303,12 @@ jobs:
           go-version: "1.23.x"
           cache-dependency-path: go.sum
 
-      - name: Cross-compile static ELF with scripts/build.sh
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Cross-compile static ELF with scripts/build.py
         run: |
           set -euo pipefail
           log_dir="dist/ci-logs/cross-build/${{ matrix.goarch }}"
@@ -319,7 +316,7 @@ jobs:
           GOOS=linux GOARCH="${{ matrix.goarch }}" \
             GOARM="${{ matrix.goarm }}" GOMIPS="${{ matrix.gomips }}" \
             OUT="${{ matrix.out }}" \
-            sh scripts/build.sh build 2>&1 | tee "$log_dir/build.log"
+            python3 scripts/build.py build 2>&1 | tee "$log_dir/build.log"
           test -x "${{ matrix.out }}"
           echo "[OK] 已构建 ${{ matrix.out }} ($(stat -c%s "${{ matrix.out }}") bytes)"
 

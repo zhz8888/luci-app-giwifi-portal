@@ -225,7 +225,7 @@ def render_release_notes(version, release, architectures, artifact_names=None):
         "",
         "**在线安装脚本。** 也可使用仓库的 `scripts/install.sh`：脚本自动识别 apk/opkg 与设备架构，默认从本 GitHub Release 标签 `%s` 的附件下载并强制校验 `SHA256SUMS`，使用项目公钥验证 APK 签名或 opkg 已签索引、默认拒绝降级，然后安装对应发布包。" % tag,
         "",
-        "文档：[项目说明与使用指南](%s#readme) · [安装、配置与使用](%s/CONFIGURATION.md) · [构建、测试与发布](%s/BUILDING.md) · [故障排查、安全与限制](%s/TROUBLESHOOTING.md)。未列出的架构不提供预编译包，可在对应版本 SDK 中自行构建，或用 `scripts/build.sh`、`scripts/build.ps1` 交叉编译后按安装文档手动部署。" % (REPOSITORY_URL, DOCS_URL, DOCS_URL, DOCS_URL),
+        "文档：[项目说明与使用指南](%s#readme) · [安装、配置与使用](%s/CONFIGURATION.md) · [构建、测试与发布](%s/BUILDING.md) · [故障排查、安全与限制](%s/TROUBLESHOOTING.md)。未列出的架构不提供预编译包，可在对应版本 SDK 中自行构建，或用 `scripts/build.py` 交叉编译后按安装文档手动部署。" % (REPOSITORY_URL, DOCS_URL, DOCS_URL, DOCS_URL),
         "",
         "### 验证",
         "",

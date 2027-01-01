@@ -32,9 +32,9 @@
 │   └── files/              # procd init、hotplug、ECMP 策略脚本、sysctl 模板
 ├── openwrt/luci-app-giwifi-portal/  # LuCI 包：视图、菜单、ACL、翻译、LICENSE
 ├── scripts/
-│   ├── build.sh            # POSIX sh 本地/交叉构建与 fmt/vet/test/check/clean 脚本
-│   ├── build.ps1           # PowerShell 7 等价构建脚本
-│   └── install.sh   # 唯一保留的在线安装脚本
+│   ├── build.py            # 单一 Python 本地/交叉构建与 fmt/vet/test/check/clean 脚本
+│   ├── install.sh          # 唯一保留的在线安装脚本
+│   └── sign_openwrt.py     # OpenWrt 软件包签名与验签工具
 ├── test/                   # Python 回归与归档参考夹具（仅测试运行）
 └── docs/                   # 项目文档
 ```
@@ -50,7 +50,7 @@
 | `internal/logfile` | 固定 UTC+8 时间戳写入认证日志；账号脱敏；动态字段净化限长；跨进程锁下原子裁剪 | 默认保留最新 50 条，超过 100 条触发裁剪；日志权限 0600；日志失败不影响认证 |
 | `internal/wifimanage` | 扫描 radio；幂等生成/同步/移除插件自有 wireless/network 段并 reload；查询 radios/uplinks 状态；解析 `wifi_wan` 当前 `l3_device`；`ifdown`/`ifup` 逻辑接口恢复 | 仅操作插件前缀段；`uci batch` 经 stdin 传密码，不进 argv/日志；失败/超时/取消回滚；同主机修改加跨进程锁；恢复不调用 `wifi reload` |
 | `internal/daemon` | 实现 CLI；登录、注销、在线查询、强制重登、自动换绑；账号轮询、退避、定时任务、接口恢复、策略同步；`wifi` 子命令与动态出接口 | 每个账号独立协程；同一接口只允许一个账号；恢复动作互斥；WiFi 账号解析失败 fail-closed，不退化默认路由 |
-| `internal/version` | 保存构建时注入的 `Version` | 本地构建由 `scripts/build.sh` / `scripts/build.ps1` 的 `PKG_VERSION` 注入；OpenWrt SDK 打包由 `openwrt/Makefile` 注入 |
+| `internal/version` | 保存构建时注入的 `Version` | 本地构建由 `scripts/build.py` 的 `PKG_VERSION` 注入；OpenWrt SDK 打包由 `openwrt/Makefile` 注入 |
 
 ## 3. 认证流程
 

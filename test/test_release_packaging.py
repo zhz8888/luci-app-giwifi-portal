@@ -573,7 +573,7 @@ class ReleaseAssetBuilderTest(unittest.TestCase):
             root.mkdir()
             for name in ("go.mod", "go.sum", "main.go", "LICENSE"):
                 (root / name).write_text("fixture " + name + "\n", encoding="utf-8")
-            for relative in ("scripts/build.sh", "docs/guide.md", "internal/a.go", "test/sample.py", "cmd/root.go", "openwrt/Makefile", "keys/apk/public-key.pem"):
+            for relative in ("scripts/build.py", "docs/guide.md", "internal/a.go", "test/sample.py", "cmd/root.go", "openwrt/Makefile", "keys/apk/public-key.pem"):
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("source " + relative + "\n", encoding="utf-8")
@@ -590,11 +590,11 @@ class ReleaseAssetBuilderTest(unittest.TestCase):
             with zipfile.ZipFile(first) as archive:
                 names = sorted(archive.namelist())
                 self.assertIn("luci-app-giwifi-portal-1.0.0/internal/a.go", names)
-                self.assertIn("luci-app-giwifi-portal-1.0.0/scripts/build.sh", names)
+                self.assertIn("luci-app-giwifi-portal-1.0.0/scripts/build.py", names)
                 self.assertIn("luci-app-giwifi-portal-1.0.0/keys/apk/public-key.pem", names)
                 self.assertFalse(any("/dist/" in name or ".agents" in name or "__pycache__" in name or name.endswith(".pyc") for name in names))
                 self.assertFalse(any("MIGRATION-PLAN" in name or ".pytest_cache" in name for name in names))
-                info = archive.getinfo("luci-app-giwifi-portal-1.0.0/scripts/build.sh")
+                info = archive.getinfo("luci-app-giwifi-portal-1.0.0/scripts/build.py")
                 self.assertEqual(info.date_time, (2026, 1, 1, 0, 0, 0))
 
     def test_manifest_detects_tamper_missing_extra_and_rejects_subdirs(self):

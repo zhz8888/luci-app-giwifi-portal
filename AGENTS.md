@@ -5,7 +5,7 @@
 ## 项目概览
 
 - `luci-app-giwifi-portal` 是面向 OpenWrt 24.10.x（opkg/ipk）与 25.12.x（apk）的 GiWiFi 校园网认证插件：`giwifi-portal` Go 静态二进制负责认证与守护，`openwrt/files/giwifi-policy` 负责原生 ECMP 网络策略，`luci-app-giwifi-portal` 提供 LuCI 页面并依赖后端包。
-- Go 后端仅使用标准库（`go.sum` 为空），必须保持 Go 1.23 语言/标准库兼容，不使用 1.24+ 才新增的 API；CI 同时验证 Go 1.23.x 与 1.26.x。Python 只用于开发期测试、质量检查、签名与发布脚本，不进入路由器运行时。
+- Go 后端仅使用标准库（`go.sum` 为空），必须保持 Go 1.23 语言/标准库兼容，不使用 1.24+ 才新增的 API；CI 同时验证 Go 1.23.x 与 1.26.x。Python 只用于开发期构建、测试、质量检查、签名与发布脚本，不进入路由器运行时。
 - 仓库文本一律 UTF-8 无 BOM、LF 换行（`.gitattributes`、`.editorconfig` 强制）；文档、注释与提交说明使用简体中文，代码标识符、命令与协议字段使用英文；Go 端运行时日志文案使用英文（边界见下文）。
 
 ## 代码地图
@@ -22,27 +22,27 @@
 - `configs/giwifi-portal`：默认 UCI 模板；其中 `status`、`wifi`、`log` 占位段供 LuCI 的 `DummyValue` 承载，后端忽略它们但不要删除；`wifi_wan` 示例以注释形式给出。
 - `openwrt/Makefile` 与 `openwrt/files/`：后端 SDK 包定义、procd init、原生 ECMP 策略 `giwifi-policy`、hotplug 与 sysctl 模板。
 - `openwrt/luci-app-giwifi-portal/`：LuCI 视图 `htdocs/luci-static/resources/view/network/giwifi.js`、菜单/ACL JSON、`po/` 翻译与包定义。
-- `scripts/`：`build.sh` 与 `build.ps1` 是等价的本地/交叉构建与检查入口，另有在线安装器 `install.sh`、OpenWrt 签名工具 `sign_openwrt.py`。仓库根没有 Makefile，不要重新添加或依赖它。
+- `scripts/`：`build.py` 是唯一的本地/交叉构建与检查入口（仅依赖 Python 标准库，仅用于开发/CI，不进入路由器运行时），另有在线安装器 `install.sh`、OpenWrt 签名工具 `sign_openwrt.py`。仓库根没有 Makefile，不要重新添加或依赖它。
 - `test/`：Go 单测在 `cmd/`、`internal/` 各包内；`test/` 存放 Python 静态检查、端到端回归与 `reference/giwifi-portal-legacy.py`（仅白盒回归夹具，不是运行时入口，不打包）。
 
 ## 常用命令
 
-以下命令默认在仓库根执行；POSIX shell 与 PowerShell 7+ 脚本行为等价，任选其一并保持两者同步。
+以下命令默认在仓库根执行；构建与检查统一使用 Python 3 脚本（Unix 为 `python3 scripts/build.py`，Windows PowerShell 可使用 `python scripts/build.py`）。
 
 | 目的 | 命令 |
 |:---|:---|
-| 只读 Go 质量检查 | `sh scripts/build.sh check` 或 `pwsh scripts/build.ps1 check`（先检查 `gofmt -l .` 无输出，再 `go vet ./...`、`go test ./... -count=1`） |
-| 本机构建 | `sh scripts/build.sh build` 或 `pwsh scripts/build.ps1 build` → `dist/giwifi-portal[.exe]` |
-| 其他构建动作 | `sh scripts/build.sh [动作 ...]`（PowerShell 为 `pwsh scripts/build.ps1 [动作 ...]`）；可用动作：`build`、`fmt`、`vet`、`test`、`check`、`clean`；`fmt` 会执行 `gofmt -w .`，`clean` 会删除整个 `dist/` |
-| 交叉编译示例 | `GOOS=linux GOARCH=amd64 OUT=dist/giwifi-portal-linux-amd64 sh scripts/build.sh build`；PowerShell 设置 `$env:GOOS`、`$env:GOARCH`、`$env:OUT` 后运行 `pwsh scripts/build.ps1 build` |
+| 只读 Go 质量检查 | `python3 scripts/build.py check`（先检查 `gofmt -l .` 无输出，再 `go vet ./...`、`go test ./... -count=1`） |
+| 本机构建 | `python3 scripts/build.py build` → `dist/giwifi-portal[.exe]` |
+| 其他构建动作 | `python3 scripts/build.py [动作 ...]`；可用动作：`build`、`fmt`、`vet`、`test`、`check`、`clean`；`fmt` 会执行 `gofmt -w .`，`clean` 会删除整个 `dist/` |
+| 交叉编译示例 | `GOOS=linux GOARCH=amd64 OUT=dist/giwifi-portal-linux-amd64 python3 scripts/build.py build`；Windows PowerShell 设置 `$env:GOOS`、`$env:GOARCH`、`$env:OUT` 后运行 `python scripts/build.py build` |
 | 包级快速测试 | `go test -count=1 ./internal/daemon ./internal/wifimanage ./internal/netstate`（按改动包替换路径） |
 | 竞态检查（需 C 编译器） | `CGO_ENABLED=1 go test -race ./... -count=1`；不要改变发布构建的 `CGO_ENABLED=0` |
 | LuCI 静态约束 | `python test/test_luci_ui.py` |
 | 仓库质量检查 | 首次 `python -m pip install -r requirements-dev.txt`，然后 `python test/test_repository_quality.py`（PyYAML、yamllint、codespell 仅开发/CI） |
 | 认证白盒 + 端到端回归 | 先构建，再 `GIWIFI_PORTAL_BIN="$PWD/dist/giwifi-portal" python test/test_openwrt_auth.py`；Windows 可用 `$env:GIWIFI_PORTAL_BIN = "$PWD\dist\giwifi-portal.exe"` 后运行 `python test/test_openwrt_auth.py` |
-| 其他 Python / SDK 检查 | `python test/test_openwrt_signing.py`、`python test/test_release_packaging.py`、`python3 .github/scripts/test_openwrt_packages.py --version 24.10.8`（最后一项需 Linux x86_64 SDK，较慢） |
+| 其他 Python / SDK 检查 | `python test/test_build.py`、`python test/test_openwrt_signing.py`、`python test/test_release_packaging.py`、`python3 .github/scripts/test_openwrt_packages.py --version 24.10.8`（最后一项需 Linux x86_64 SDK，较慢） |
 
-构建脚本默认注入 `-trimpath -buildvcs=false -s -w -X .../internal/version.Version=<PKG_VERSION>`、`CGO_ENABLED=0`、`GOTOOLCHAIN=local`、`GOPROXY=off`、`GOWORK=off`、`TAGS="netgo osusergo"`。可通过环境变量覆盖目标、版本或输出路径，完整变量表与架构矩阵见 [docs/BUILDING.md](docs/BUILDING.md)。
+构建脚本默认注入 `-trimpath -buildvcs=false -s -w -X .../internal/version.Version=<PKG_VERSION>`、`CGO_ENABLED=0`、`GOTOOLCHAIN=local`、`GOPROXY=off`、`GOWORK=off`、`TAGS="netgo osusergo"`，并输出构建环境、实际命令、阶段耗时、退出码与产物大小；`go build` 使用 `-v` 便于 CI 观测。可通过环境变量覆盖目标、版本或输出路径，完整变量表与架构矩阵见 [docs/BUILDING.md](docs/BUILDING.md)。
 
 ## 日志、输出与前端契约
 
@@ -62,7 +62,7 @@
 - **守护与重登所有权**：每个账号独立 goroutine/会话；同一接口只能绑定一个账号；守护运行时 CLI `login` 只能把重登请求写入私有队列（目录属主/权限校验、拒绝符号链接、原子 rename），不得与守护并发认证。强制重登首次遇到可恢复网络错误或接口未就绪时才允许恢复接口并重试一次，业务/协议失败不应触发 WAN 重启。
 - **原生 ECMP 策略**：[openwrt/files/giwifi-policy](openwrt/files/giwifi-policy) 使用阻塞 `flock` 串行化 apply/cleanup，状态/锁固定在私有 `/run/giwifi-policy`（原子创建、校验属主与 0700、拒绝符号链接）；当前代只删除带自有 `proto 199` 标记的默认路由，保护原始默认路由与 `fib_multipath_hash_policy` 原值；`cleanup_all` 还会兼容清理旧代遗留的特定源规则/路由表与 `fwmark 0xc9` 规则、恢复原始策略并删除私有状态目录，不要扩大清理范围，也不与 mwan3 混用。修改前先看 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 第 5 节与 `test_luci_ui.py` 中的 ECMP 约束测试。
 - **日志隐私**：禁止输出完整手机号/用户名、密码、Cookie 等敏感值。`internal/logfile` 负责账号只保留前 3 个字符的脱敏、动态字段控制符净化与长度上限、0600 权限、最近 50 条/超过 100 条裁剪及固定 UTC+8 时间；日志写入失败必须不影响认证主流程。
-- **构建与版本**：不要添加第三方 Go 模块或提高 `go.mod` 基线；两个构建脚本的动作、默认值和发布参数必须同步。发版或改版本时同步检查 `scripts/build.sh`、`scripts/build.ps1`、`openwrt/Makefile`、LuCI `Makefile`、`giwifi.js` 的 `const VERSION`、`scripts/install.sh`、`.github/workflows/release.yml` 及文档；`test_luci_ui.py` 会校验多处一致性。
+- **构建与版本**：不要添加第三方 Go 模块或提高 `go.mod` 基线；`scripts/build.py` 是唯一的构建实现，动作、默认值、日志契约与发布参数必须保持一致。发版或改版本时同步检查 `scripts/build.py`、`openwrt/Makefile`、LuCI `Makefile`、`giwifi.js` 的 `const VERSION`、`scripts/install.sh`、`.github/workflows/release.yml` 及文档；`test_luci_ui.py` 会校验多处一致性。
 
 ## 提交信息格式规范
 
@@ -99,7 +99,7 @@ GitHub Release 是面向用户的中文发布说明。版式对齐 [dsh-android-
 
 ## 测试与工作流
 
-- 改 Go 行为：先定位对应包与已有表驱动测试，补齐正常/边界/错误路径，再运行包级测试与 `sh scripts/build.sh check`（或 PowerShell 版本）。协议、登录/注销/重登、队列、退避、日志行为变化还应运行相关 Python 回归；`test/test_openwrt_auth.py` 的黑盒用例会执行实际 Go 二进制并启动本地 mock Portal，白盒/密码学用例只加载归档的 Python 参考实现。
+- 改 Go 行为：先定位对应包与已有表驱动测试，补齐正常/边界/错误路径，再运行包级测试与 `python3 scripts/build.py check`。协议、登录/注销/重登、队列、退避、日志行为变化还应运行相关 Python 回归；`test/test_openwrt_auth.py` 的黑盒用例会执行实际 Go 二进制并启动本地 mock Portal，白盒/密码学用例只加载归档的 Python 参考实现。
 - 改 LuCI/PO/菜单/ACL/打包或版本：运行 `python test/test_luci_ui.py`；改 YAML/工作流/开发依赖/英文拼写相关文本：安装 `requirements-dev.txt` 后运行 `python test/test_repository_quality.py`。`test/test_repository_quality.py` 会严格加载全部 YAML、跑 yamllint/codespell 并检查工作流。
 - 改 CLI 子命令/返回码/UCI 字段/打包或发布流程：保持向后兼容，同步更新 `docs/` 对应文档；新增用户可见交付物时写清验证方式。
 - 仓库存在被忽略的 `dist/`、`.work/`、`artifacts/`、`pytest-cache-*/` 及私有密钥路径；构建产物、测试日志、真实凭据、私有签名密钥（`/keys/apk/private-key*.pem`、`/keys/opkg/key-build`）绝不提交。仅 `keys/apk/public-key.pem`、`keys/opkg/key-build.pub` 是随仓库分发的公钥。若工作区已有未清理的 `dist/` 临时校验/打包副本或 `.work/` 等生成目录，全仓 `gofmt -l .`、`go test ./...`、仓库静态扫描可能扫到这些副本并报错；不要把它们当源码修改或提交，也不要删除不属于你的产物；必要时改为指定包测试/仅格式化改动文件并在结果中说明。

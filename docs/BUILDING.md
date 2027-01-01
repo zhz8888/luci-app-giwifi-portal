@@ -5,65 +5,54 @@
 ## 1. 前置条件
 
 - **Go 1.23 或更高版本**：`go.mod` 声明 `go 1.23`。OpenWrt 24.10.x packages feed 提供 Go 1.23（分支当前为 1.23.12），OpenWrt 25.12.x 默认使用 Go 1.26；CI 同时验证 Go 1.23 与 Go 1.26。模块仅依赖 Go 标准库（`go.sum` 为空）。构建命令显式使用 `GOTOOLCHAIN=local`，不自动联网下载工具链。
-- **POSIX sh 或 PowerShell 7+**：本地/交叉构建与质量检查由行为等价的 `scripts/build.sh` 与 `scripts/build.ps1` 提供，任选其一即可；不再使用根 `Makefile`。OpenWrt SDK 打包仍由 `openwrt/Makefile` 与 LuCI 包内 `Makefile` 配方完成。
-- **Python 3**（用于回归测试、仓库质量检查与本地生成 Release 发布说明）：回归测试与发布说明生成脚本只依赖标准库，`pytest` 为可选的测试运行器；YAML、拼写等仓库质量检查的第三方工具固定于 `requirements-dev.txt`，仅用于开发与 CI，不进入运行时。
+- **Python 3**：本地/交叉构建与质量检查统一由 `scripts/build.py` 提供，Unix 使用 `python3 scripts/build.py ...`，Windows PowerShell 可使用 `python scripts/build.py ...`；构建脚本仅依赖 Python 标准库，且 Python 只用于开发/CI，不进入路由器运行时。回归测试与发布说明生成脚本同样只依赖标准库，`pytest` 为可选的测试运行器；YAML、拼写等仓库质量检查的第三方工具固定于 `requirements-dev.txt`。不再使用根 `Makefile`，OpenWrt SDK 打包仍由 `openwrt/Makefile` 与 LuCI 包内 `Makefile` 配方完成。
 - **OpenWrt 24.10.x 或 25.12.x SDK / buildroot**（仅打包 `.ipk` / `.apk` 时需要）：目标版本、目标架构的 SDK，以及 `luci`、`packages` feed；Windows 原生环境无法运行 SDK，需在 Linux 或 WSL 中完成 SDK 构建。
 
 ## 2. 本机构建与交叉编译
 
-仓库不再提供根 `Makefile`，本地/交叉构建与质量检查统一由两个行为等价的脚本完成：
+仓库不再提供根 `Makefile`，本地/交叉构建与质量检查统一由单一 `scripts/build.py` 完成，在 Linux、macOS、Windows 上行为一致。脚本支持 `build`、`fmt`、`vet`、`test`、`check`、`clean` 动作，可组合执行（例如 `fmt vet test`）；未指定动作默认执行 `build`。`fmt` 会执行 `gofmt -w` 修改源码，`check` 为只读检查（`gofmt -l` 无输出 + `go vet` + `go test`）。
 
-- `scripts/build.sh`：POSIX shell，适用于 Linux、macOS、WSL、Git Bash 等；
-- `scripts/build.ps1`：PowerShell 7+，适用于 Windows、Linux、macOS（`pwsh`）。
-
-两者均支持 `build`、`fmt`、`vet`、`test`、`check`、`clean` 动作，可组合执行（例如 `fmt vet test`）；未指定动作默认执行 `build`。`fmt` 会执行 `gofmt -w` 修改源码，`check` 为只读检查（`gofmt -l` 无输出 + `go vet` + `go test`）。
-
-在仓库根目录执行（任选一种脚本）：
+在仓库根目录执行：
 
 ```sh
-# POSIX shell
-sh scripts/build.sh build
-sh scripts/build.sh fmt vet test
-sh scripts/build.sh check
-sh scripts/build.sh clean
-
-# PowerShell 7+
-pwsh scripts/build.ps1 build
-pwsh scripts/build.ps1 fmt vet test
-pwsh scripts/build.ps1 check
-pwsh scripts/build.ps1 clean
+python3 scripts/build.py build
+python3 scripts/build.py fmt vet test
+python3 scripts/build.py check
+python3 scripts/build.py clean
 ```
+
+Windows PowerShell 将解释器命令替换为 `python`，例如 `python scripts/build.py check`。脚本会输出仓库与运行平台、动作列表、关键构建环境、每个阶段、实际 argv 命令、命令耗时与退出码；`build` 使用 `go build -v` 显示参与构建的包并核对输出产物大小。外部命令失败时，脚本保留工具链原始输出，并输出失败命令、退出码、耗时和所属动作，CI 可直接从上传日志定位问题。
 
 默认按本机 `GOOS/GOARCH` 构建到 `dist/giwifi-portal`（Windows 下为 `dist/giwifi-portal.exe`）。交叉编译 Linux 静态 ELF 时通过同名环境变量覆盖目标；`OUT` 建议显式指定，避免覆盖本机产物：
 
 ```sh
-# POSIX shell：amd64
-GOOS=linux GOARCH=amd64 OUT=dist/giwifi-portal-linux-amd64 sh scripts/build.sh build
+# amd64
+GOOS=linux GOARCH=amd64 OUT=dist/giwifi-portal-linux-amd64 python3 scripts/build.py build
 
 # arm64
-GOOS=linux GOARCH=arm64 OUT=dist/giwifi-portal-linux-arm64 sh scripts/build.sh build
+GOOS=linux GOARCH=arm64 OUT=dist/giwifi-portal-linux-arm64 python3 scripts/build.py build
 
 # 32 位 ARMv7
-GOOS=linux GOARCH=arm GOARM=7 OUT=dist/giwifi-portal-linux-arm sh scripts/build.sh build
+GOOS=linux GOARCH=arm GOARM=7 OUT=dist/giwifi-portal-linux-arm python3 scripts/build.py build
 
 # MIPS 24Kc 大端（软浮点）
-GOOS=linux GOARCH=mips GOMIPS=softfloat OUT=dist/giwifi-portal-linux-mips sh scripts/build.sh build
+GOOS=linux GOARCH=mips GOMIPS=softfloat OUT=dist/giwifi-portal-linux-mips python3 scripts/build.py build
 
 # MIPS 24Kc 小端（软浮点）
-GOOS=linux GOARCH=mipsle GOMIPS=softfloat OUT=dist/giwifi-portal-linux-mipsle sh scripts/build.sh build
+GOOS=linux GOARCH=mipsle GOMIPS=softfloat OUT=dist/giwifi-portal-linux-mipsle python3 scripts/build.py build
 ```
 
-PowerShell 7 使用相同的环境变量，例如交叉编译 ARM64 静态 ELF：
+Windows PowerShell 使用相同的环境变量，例如交叉编译 ARM64 静态 ELF：
 
 ```powershell
 $env:GOOS = 'linux'
 $env:GOARCH = 'arm64'
 $env:OUT = 'dist/giwifi-portal-linux-arm64'
-pwsh scripts/build.ps1 build
+python scripts/build.py build
 Remove-Item Env:GOOS, Env:GOARCH, Env:OUT -ErrorAction SilentlyContinue
 ```
 
-两个构建脚本支持的主要环境变量：
+构建脚本支持的主要环境变量：
 
 | 变量 | 默认值 | 说明 |
 |:---|:---|:---|
@@ -81,7 +70,7 @@ Remove-Item Env:GOOS, Env:GOARCH, Env:OUT -ErrorAction SilentlyContinue
 | `TAGS` | `netgo osusergo` | 纯 Go 的 DNS 与用户解析实现 |
 | `LDFLAGS` | `-s -w -X <GO_PKG>/internal/version.Version=<PKG_VERSION>` | 去符号并注入版本 |
 
-构建命令使用 `-trimpath -buildvcs=false` 以保证可复现并避免把本机 VCS 信息编入二进制。`--version` 应输出 `giwifi-portal <PKG_VERSION>`。不要提交 `dist/` 下的本机构建产物。
+构建命令使用 `-v -trimpath -buildvcs=false` 以保证可复现、避免把本机 VCS 信息编入二进制并显示参与编译的包。构建日志会打印目标平台、输出绝对路径、静态链接参数、产物大小和总耗时，但不会改变默认产物格式。`--version` 应输出 `giwifi-portal <PKG_VERSION>`。不要提交 `dist/` 下的本机构建产物。
 
 `race` 检查需要 CGO，不影响 `CGO_ENABLED=0` 发布构建；CI 在 Ubuntu 上运行该检查，本地具备 C 编译器时也可执行：
 
@@ -94,11 +83,11 @@ go test -race ./... -count=1
 ### Go 单元与集成测试
 
 ```sh
-sh scripts/build.sh check                   # 格式检查 + go vet ./... + go test ./... -count=1
+python3 scripts/build.py check               # 格式检查 + go vet ./... + go test ./... -count=1
 # 也可分开执行：
 gofmt -l .                                  # 期望无输出
-sh scripts/build.sh vet
-sh scripts/build.sh test
+python3 scripts/build.py vet
+python3 scripts/build.py test
 ```
 
 Go 测试按内部包组织：`cmd` 与 `internal/version`（入口分发、退出码与默认版本）、`internal/config`（UCI 解析/账号投影/接口冲突）、`internal/portal`（HTML/表单/AES/编码/响应/会话及 35 份差分夹具）、`internal/transport`（HTTP 语义、TLS、超时、绑定错误等）、`internal/netstate`（接口状态与恢复）、`internal/logfile`（日志并发/裁剪/脱敏）、`internal/daemon`（CLI、认证流程、调度、恢复与生命周期）。新增边界测试覆盖 nil/零值接收者、错误格式化与分类、JSON 数值类型与非法输入、默认接口 IPv4 查询、日志裁剪阈值及上下文等待等场景。`internal/portal/testdata/diff/` 下的 HTML 是合成边界夹具，期望值固化在 `differential_test.go` 中，Go 解析器必须与 Python 参考实现一致。
@@ -109,8 +98,11 @@ Go 测试按内部包组织：`cmd` 与 `internal/version`（入口分发、退�
 # 首次运行质量检查前安装固定版本的开发依赖（PyYAML、yamllint、codespell）
 python -m pip install -r requirements-dev.txt
 
-# 先在仓库根构建 Go 后端（PowerShell 7 可改用 pwsh scripts/build.ps1 build）
-sh scripts/build.sh build
+# 先在仓库根构建 Go 后端（Windows PowerShell 可使用 python scripts/build.py build）
+python3 scripts/build.py build
+
+# 构建脚本动作、环境默认值、命令参数与诊断日志
+python test/test_build.py
 
 # LuCI 包结构、版本、i18n、打包标记与前端静态约束
 python test/test_luci_ui.py
@@ -125,7 +117,7 @@ python -m codespell_lib
 GIWIFI_PORTAL_BIN="$PWD/dist/giwifi-portal" python test/test_openwrt_auth.py
 
 # 语法检查
-python -m py_compile .github/scripts/generate_release_notes.py .github/scripts/test_openwrt_packages.py test/test_luci_ui.py test/test_openwrt_auth.py test/test_repository_quality.py
+python -m py_compile .github/scripts/generate_release_notes.py .github/scripts/test_openwrt_packages.py scripts/build.py scripts/sign_openwrt.py test/test_build.py test/test_luci_ui.py test/test_openwrt_auth.py test/test_openwrt_signing.py test/test_release_packaging.py test/test_repository_quality.py
 ```
 
 - Windows 下将 `GIWIFI_PORTAL_BIN` 设为 `dist\giwifi-portal.exe`；未设置时默认查找 `dist/giwifi-portal`（Windows 为 `.exe`）。
@@ -144,15 +136,15 @@ python -m py_compile .github/scripts/generate_release_notes.py .github/scripts/t
 
 包含四个独立作业（所有构建产物都作为 Actions artifact 上传供检查与下载，不创建 Release）：
 
-1. **go-test**：在 Go **1.23.x** 与 **1.26.x** 两个矩阵版本上分别执行：检出 → 安装对应 Go → `sh scripts/build.sh check`（gofmt、vet、单测）→ `CGO_ENABLED=1 go test -race ./... -count=1` → `sh scripts/build.sh build` 并验证 `--version` 与包版本一致 → `pwsh scripts/build.ps1 build` 验证 PowerShell 7 构建脚本同样生成可执行二进制 → `test_luci_ui.py`、`test_openwrt_auth.py`、`py_compile`；作业末尾以 `always()` 上传最终的 `dist/giwifi-portal` 为 `giwifi-portal-linux-amd64-go<版本>` artifact（保留 7 天，文件缺失仅告警）；1.23 覆盖 OpenWrt 24.10.x 的 Go 基线，1.26 覆盖 25.12.x 默认工具链；
+1. **go-test**：在 Go **1.23.x** 与 **1.26.x** 两个矩阵版本上分别执行：检出 → 安装对应 Go 与 Python 3.12 → `python3 scripts/build.py check`（gofmt、vet、单测）→ `CGO_ENABLED=1 go test -race ./... -count=1` → `python3 scripts/build.py build` 并验证 `--version` 与包版本一致 → `test_build.py`、`test_luci_ui.py`、`test_openwrt_auth.py`、`py_compile`；作业末尾以 `always()` 上传最终的 `dist/giwifi-portal` 为 `giwifi-portal-linux-amd64-go<版本>` artifact（保留 7 天，文件缺失仅告警）；1.23 覆盖 OpenWrt 24.10.x 的 Go 基线，1.26 覆盖 25.12.x 默认工具链；
 2. **quality**：在 Python 3.12 上安装 `requirements-dev.txt`，执行 `yamllint`、`codespell` 与 `test/test_repository_quality.py`，校验全部 YAML、拼写、工作流结构、开发依赖固定版本及 CI 接入；
 3. **openwrt-packages**：在 Ubuntu x86_64 运行完整的 OpenWrt SDK 打包校验，矩阵为 **24.10.8（opkg/ipk）** 与 **25.12.7（apk）**；下载并校验官方 SDK、更新并安装 `base/packages/luci` feeds、构建后端 `giwifi-portal`、LuCI 应用与简体中文语言包，校验真实包的格式、元数据、载荷并运行包内静态后端；通过后上传 `openwrt-packages-<版本>` artifact；在 `main` 的非 PR 运行中，使用项目密钥完成签名后还会上传 `openwrt-signed-packages-<版本>` artifact；
-4. **cross-build**：使用 Go 1.23 基线，矩阵覆盖 `amd64`、`arm64`、`arm`（`GOARM=7`）、`mips`（`GOMIPS=softfloat`）、`mipsle`（`GOMIPS=softfloat`），逐架构设置 `GOOS/GOARCH/GOARM/GOMIPS/OUT` 并执行 `sh scripts/build.sh build`，确认静态 ELF 产物存在；随后以 `always()` 将各架构产物上传为独立的 `giwifi-portal-linux-<架构>` artifact（保留 7 天，文件缺失仅告警）。
+4. **cross-build**：使用 Go 1.23 基线与 Python 3.12，矩阵覆盖 `amd64`、`arm64`、`arm`（`GOARM=7`）、`mips`（`GOMIPS=softfloat`）、`mipsle`（`GOMIPS=softfloat`），逐架构设置 `GOOS/GOARCH/GOARM/GOMIPS/OUT` 并执行 `python3 scripts/build.py build`，确认静态 ELF 产物存在；随后以 `always()` 将各架构产物上传为独立的 `giwifi-portal-linux-<架构>` artifact（保留 7 天，文件缺失仅告警）。
 
 所有编译任务同时归档完整编译日志（`if: always()`，保留 7 天；日志尚未生成时仅告警），不截断 `make V=s`、Go 测试或构建脚本的输出：
 
-- **go-test**：`sh scripts/build.sh check`、Go race 检测、shell 构建与 PowerShell 构建的输出分别写入 `dist/ci-logs/go-test/go<版本>/` 下的 `check.log`、`race.log`、`build-shell.log`、`build-pwsh.log`，随 `giwifi-portal-linux-amd64-go<版本>-build-logs` artifact 上传；
-- **cross-build**：每个架构的 `sh scripts/build.sh build` 完整输出写入 `dist/ci-logs/cross-build/<架构>/build.log`，随 `giwifi-portal-linux-<架构>-build-logs` artifact 上传；
+- **go-test**：`python3 scripts/build.py check`、Go race 检测与 `python3 scripts/build.py build` 的输出分别写入 `dist/ci-logs/go-test/go<版本>/` 下的 `check.log`、`race.log`、`build.log`，随 `giwifi-portal-linux-amd64-go<版本>-build-logs` artifact 上传；
+- **cross-build**：每个架构的 `python3 scripts/build.py build` 完整输出写入 `dist/ci-logs/cross-build/<架构>/build.log`，随 `giwifi-portal-linux-<架构>-build-logs` artifact 上传；
 - **openwrt-packages**：脚本控制台输出写入 `dist/ci-logs/openwrt-packages/<版本>/test_openwrt_packages.log`，并把 `<cache-dir>/logs/<版本>/` 中的原始 SDK 日志（含 `build-host-tools.log`、`build-backend.log`、`build-luci.log`）完整复制到同目录下的 `sdk/`，随 `openwrt-packages-<版本>-build-logs` artifact 上传；即使编译失败也会收集并上传已生成的日志。
 
 OpenWrt 构建脚本通过 `run_logged` 统一记录每条命令：每份日志首部写入实际命令与工作目录，完整输出之后追加真实退出码与耗时。即使 `tar` 解压成功时没有标准输出，`extract-sdk.log`、`extract-go-toolchain.log` 等静默命令日志也会保留可审计的元数据，不再产生 0 字节文件。
@@ -231,7 +223,7 @@ make package/giwifi-portal/openwrt/compile \
 
 - `PKG_BUILD_DEPENDS:=golang/host`：Go 编译器来自 packages feed 的 `lang/golang`，只安装到构建主机，不进入路由器包；24.10 与 25.12 均提供该 host 依赖；
 - `Build/Prepare`：复制根 Go 模块到 `$(PKG_BUILD_DIR)`，构建不写源码树；`Build/Configure` 与 `Build/InstallDev` 置空，直接在模块目录构建且不导出库；
-- `Build/Compile`：使用 `$(GO_PKG_VARS)`（由 `golang-values.mk`/`golang-package.mk` 提供目标架构映射）、`CGO_ENABLED=0`、`GOOS=linux`、`GOTOOLCHAIN=local`、`GOPROXY=off`、`GOWORK=off`，参数与本地构建脚本（`scripts/build.sh` / `scripts/build.ps1`）对齐（`-trimpath -buildvcs=false -tags 'netgo osusergo'`，`-ldflags '-s -w -X ...Version=$(PKG_VERSION)'`）；`GO` 变量在 24.10 回退到 hostpkg 的 `bin/go`、在 25.12 使用 `GO_PKG_VARS` 注入 PATH 的 `go`；
+- `Build/Compile`：使用 `$(GO_PKG_VARS)`（由 `golang-values.mk`/`golang-package.mk` 提供目标架构映射）、`CGO_ENABLED=0`、`GOOS=linux`、`GOTOOLCHAIN=local`、`GOPROXY=off`、`GOWORK=off`，核心可复现参数与本地构建脚本 `scripts/build.py` 对齐（`-trimpath -buildvcs=false -tags 'netgo osusergo'`，`-ldflags '-s -w -X ...Version=$(PKG_VERSION)'`；本地构建额外使用 `-v` 输出参与编译的包）；`GO` 变量在 24.10 回退到 hostpkg 的 `bin/go`、在 25.12 使用 `GO_PKG_VARS` 注入 PATH 的 `go`；
 - 安装内容（两代格式一致）：`/usr/bin/giwifi-portal`、`/usr/sbin/giwifi-policy`、`/etc/init.d/giwifi-portal`、`/etc/hotplug.d/iface/90-giwifi-policy`、`/etc/sysctl.d/99-giwifi-ecmp.conf`、`/etc/config/giwifi-portal`（conffile，apk/ipk 升级均保留）；`postinst` 同时识别 `PKG_UPGRADE` 与 `IPKG_UPGRADE` 升级标志；包中不含 Python 运行时或测试/夹具文件；
 - 软件包元数据：`DEPENDS:=+ip-full +ca-bundle`，无 Python 依赖。
 
@@ -388,7 +380,7 @@ python3 .github/scripts/generate_release_notes.py
 
 | 位置 | 字段 |
 |:---|:---|
-| `scripts/build.sh`、`scripts/build.ps1` | 默认 `PKG_VERSION`（可由同名环境变量覆盖） |
+| `scripts/build.py` | 默认 `PKG_VERSION`（可由同名环境变量覆盖） |
 | `openwrt/Makefile` | `PKG_VERSION`、`PKG_RELEASE` |
 | `openwrt/luci-app-giwifi-portal/Makefile` | `PKG_VERSION`、`PKG_RELEASE` |
 | `openwrt/luci-app-giwifi-portal/htdocs/luci-static/resources/view/network/giwifi.js` | `const VERSION` |
@@ -401,4 +393,4 @@ python3 .github/scripts/generate_release_notes.py
 - 修改协议/解析/调度行为前先补充或更新对应 Go 单测与 Python 端到端回归；`test/test_luci_ui.py` 负责版本、布局与 LuCI 静态约束，`test/test_repository_quality.py` 负责 YAML、拼写与工作流结构约束；
 - 保持 CLI 子命令、返回码与 UCI 配置字段向后兼容；变更安装/构建/发布相关文件时同步更新 `docs/`；
 - 仓库文本文件统一使用 UTF-8 无 BOM 与 **LF** 换行（由 `.gitattributes` 与 `.editorconfig` 强制；二进制资产在 `.gitattributes` 中标记为 `binary`）；
-- 代码注释、文档与提交信息使用简体中文；提交前至少通过 `sh scripts/build.sh check`（或 `pwsh scripts/build.ps1 check`）、相关 Python 回归与 `python test/test_repository_quality.py`。
+- 代码注释、文档与提交信息使用简体中文；提交前至少通过 `python3 scripts/build.py check`、相关 Python 回归与 `python test/test_repository_quality.py`。

@@ -266,11 +266,10 @@ class RepositoryYamlTest(unittest.TestCase):
         doc = load_yaml_text((WORKFLOW_DIR / "ci.yml").read_text(encoding="utf-8"))
         jobs = doc["jobs"]
         tee_commands = (
-            ("go-test", "Format check, vet and unit tests (scripts/build.sh check)", 'sh scripts/build.sh check 2>&1 | tee "$log_dir/check.log"'),
+            ("go-test", "Format check, vet and unit tests (scripts/build.py check)", 'python3 scripts/build.py check 2>&1 | tee "$log_dir/check.log"'),
             ("go-test", "Run Go race detector", 'CGO_ENABLED=1 go test -race ./... -count=1 2>&1 | tee "$log_dir/race.log"'),
-            ("go-test", "Build native binary with the shell build script", 'sh scripts/build.sh build 2>&1 | tee "$log_dir/build-shell.log"'),
-            ("go-test", "Verify with the PowerShell 7 build script", 'pwsh -NoLogo -NoProfile -File scripts/build.ps1 build 2>&1 | tee "$log_dir/build-pwsh.log"'),
-            ("cross-build", "Cross-compile static ELF with scripts/build.sh", 'sh scripts/build.sh build 2>&1 | tee "$log_dir/build.log"'),
+            ("go-test", "Build native binary with scripts/build.py", 'python3 scripts/build.py build 2>&1 | tee "$log_dir/build.log"'),
+            ("cross-build", "Cross-compile static ELF with scripts/build.py", 'python3 scripts/build.py build 2>&1 | tee "$log_dir/build.log"'),
             ("openwrt-packages", "Build and verify OpenWrt packages", 'python3 .github/scripts/test_openwrt_packages.py --version "${{ matrix.version }}" 2>&1 | tee "$log_dir/test_openwrt_packages.log"'),
         )
         for job_id, step_name, tee_command in tee_commands:
@@ -295,8 +294,8 @@ class RepositoryYamlTest(unittest.TestCase):
 
         # 日志上传步骤必须晚于日志生成步骤，确保归档包含本轮完整输出。
         for job_id, log_name, producer in (
-            ("go-test", "Upload build logs (Go ${{ matrix.go-version }})", "Verify with the PowerShell 7 build script"),
-            ("cross-build", "Upload build logs (${{ matrix.goarch }})", "Cross-compile static ELF with scripts/build.sh"),
+            ("go-test", "Upload build logs (Go ${{ matrix.go-version }})", "Build native binary with scripts/build.py"),
+            ("cross-build", "Upload build logs (${{ matrix.goarch }})", "Cross-compile static ELF with scripts/build.py"),
             ("openwrt-packages", "Upload OpenWrt build logs", "Collect OpenWrt SDK build logs"),
         ):
             names = [step["name"] for step in jobs[job_id]["steps"]]
