@@ -267,6 +267,13 @@ def download_file(url, destination, expected_sha256):
             next_report = 64 * 1024 * 1024
             try:
                 with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as target:
+                    header_length = response.headers.get("Content-Length")
+                    expected_total = None
+                    if header_length is not None:
+                        try:
+                            expected_total = int(header_length)
+                        except ValueError:
+                            expected_total = None
                     while True:
                         chunk = response.read(1024 * 1024)
                         if not chunk:
@@ -277,6 +284,11 @@ def download_file(url, destination, expected_sha256):
                         if total >= next_report:
                             log("已下载 %.0f MiB" % (total / (1024.0 * 1024.0)))
                             next_report += 64 * 1024 * 1024
+                    if expected_total is not None and total != expected_total:
+                        raise ConnectionError(
+                            "下载提前结束: 已读取 %d 字节，Content-Length 为 %d 字节"
+                            % (total, expected_total)
+                        )
             except Exception as error:
                 if partial.exists():
                     partial.unlink()

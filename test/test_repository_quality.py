@@ -402,8 +402,11 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         class FakeResponse:
             """模拟 urllib 响应，在指定读取位置抛出网络异常或返回数据。"""
 
-            def __init__(self, chunks):
+            def __init__(self, chunks, content_length=None):
                 self.chunks = iter(chunks)
+                self.headers = {}
+                if content_length is not None:
+                    self.headers["Content-Length"] = str(content_length)
 
             def __enter__(self):
                 return self
@@ -418,7 +421,49 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
                 return item
 
         responses = [
-            FakeResponse([TimeoutError("read operation timed out")]),
+            FakeResponse([TimeoutError("read operation timed out")], len(content)),
+            FakeResponse([content, b""], len(content)),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "downloads" / "sdk.tar.zst"
+            with mock.patch.object(builder.urllib.request, "urlopen", side_effect=responses) as urlopen:
+                with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
+                    with mock.patch.object(builder.time, "sleep") as sleep:
+                        result = builder.download_file(
+                            "https://example.invalid/sdk.tar.zst",
+                            destination,
+                            hashlib.sha256(content).hexdigest(),
+                        )
+            self.assertEqual(result, destination)
+            self.assertEqual(destination.read_bytes(), content)
+            self.assertFalse(destination.with_name(destination.name + ".part").exists())
+            self.assertEqual(urlopen.call_count, 2)
+            sleep.assert_called_once_with(0.0)
+
+    def test_download_file_retries_truncated_content_length(self):
+        """服务器提前断流且字节数少于 Content-Length 时必须重试，不能把截断内容交给 SHA 校验。"""
+        builder = self.load_builder()
+        content = b"complete-openwrt-sdk-payload"
+        truncated = content[:10]
+
+        class FakeResponse:
+            """模拟 HTTPResponse 提前返回 EOF，但仍声明完整 Content-Length 的行为。"""
+
+            def __init__(self, chunks):
+                self.chunks = iter(chunks)
+                self.headers = {"Content-Length": str(len(content))}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return False
+
+            def read(self, size):
+                return next(self.chunks)
+
+        responses = [
+            FakeResponse([truncated, b""]),
             FakeResponse([content, b""]),
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -448,6 +493,7 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
 
             def __init__(self):
                 self.done = False
+                self.headers = {"Content-Length": str(len(content))}
 
             def __enter__(self):
                 return self
