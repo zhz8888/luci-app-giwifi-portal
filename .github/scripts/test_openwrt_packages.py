@@ -12,22 +12,28 @@ GNU make、tar+zstd、C 编译器及 OpenWrt SDK 自带工具链。
 """
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 DEFAULT_SDK_BASE_URL = "https://downloads.openwrt.org/releases"
 DEFAULT_GO_MIRROR = "https://go.dev/dl"
+DOWNLOAD_ATTEMPTS = 3
+DOWNLOAD_RETRY_DELAY_SECONDS = 2.0
+RETRYABLE_HTTP_STATUS = frozenset((408, 425, 429, 500, 502, 503, 504))
 TARGET = "x86_64"
 OUTPUT_MARKER = ".giwifi-package-output.json"
 
@@ -228,8 +234,18 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def is_retryable_download_error(error):
+    """判断下载错误是否属于可安全重试的瞬时网络故障；校验和不匹配不在此列。"""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in RETRYABLE_HTTP_STATUS
+    return isinstance(
+        error,
+        (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError, http.client.HTTPException),
+    )
+
+
 def download_file(url, destination, expected_sha256):
-    """流式下载并校验 SHA256；失败不留下看似完整的缓存文件。"""
+    """流式下载并校验 SHA256，对瞬时网络错误重试且失败时不留下完整缓存文件。"""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.is_file():
@@ -240,36 +256,51 @@ def download_file(url, destination, expected_sha256):
         log("现有下载校验不符，重新下载: %s" % destination.name)
         destination.unlink()
     partial = destination.with_name(destination.name + ".part")
-    if partial.exists():
-        partial.unlink()
     log("下载 %s" % url)
-    request = urllib.request.Request(url, headers={"User-Agent": "giwifi-openwrt-package-test/1.0"})
-    digest = hashlib.sha256()
-    total = 0
-    next_report = 64 * 1024 * 1024
     try:
-        with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as target:
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                target.write(chunk)
-                digest.update(chunk)
-                total += len(chunk)
-                if total >= next_report:
-                    log("已下载 %.0f MiB" % (total / (1024.0 * 1024.0)))
-                    next_report += 64 * 1024 * 1024
-        actual = digest.hexdigest()
-        if actual != expected_sha256:
-            raise BuildFailure(
-                "SHA256 不匹配: %s\n实际: %s\n期望: %s" % (destination.name, actual, expected_sha256)
-            )
-        os.replace(partial, destination)
+        for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+            if partial.exists():
+                partial.unlink()
+            request = urllib.request.Request(url, headers={"User-Agent": "giwifi-openwrt-package-test/1.0"})
+            digest = hashlib.sha256()
+            total = 0
+            next_report = 64 * 1024 * 1024
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as target:
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        target.write(chunk)
+                        digest.update(chunk)
+                        total += len(chunk)
+                        if total >= next_report:
+                            log("已下载 %.0f MiB" % (total / (1024.0 * 1024.0)))
+                            next_report += 64 * 1024 * 1024
+            except Exception as error:
+                if partial.exists():
+                    partial.unlink()
+                if not is_retryable_download_error(error) or attempt >= DOWNLOAD_ATTEMPTS:
+                    raise
+                delay = DOWNLOAD_RETRY_DELAY_SECONDS * attempt
+                log(
+                    "下载中断（第 %d/%d 次）: %s: %s；%.1f 秒后重试"
+                    % (attempt, DOWNLOAD_ATTEMPTS, type(error).__name__, error, delay)
+                )
+                time.sleep(delay)
+                continue
+            actual = digest.hexdigest()
+            if actual != expected_sha256:
+                raise BuildFailure(
+                    "SHA256 不匹配: %s\n实际: %s\n期望: %s" % (destination.name, actual, expected_sha256)
+                )
+            os.replace(partial, destination)
+            log("下载并校验通过: %s（%.1f MiB）" % (destination.name, total / (1024.0 * 1024.0)))
+            return destination
+        raise BuildFailure("下载重试次数耗尽: %s" % url)
     finally:
         if partial.exists():
             partial.unlink()
-    log("下载并校验通过: %s（%.1f MiB）" % (destination.name, total / (1024.0 * 1024.0)))
-    return destination
 
 
 def extract_sdk(archive, sdk_dir, sdk_file, log_path):

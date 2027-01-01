@@ -4,6 +4,7 @@
 覆盖 YAML 语法与格式、工作流结构、步骤命名、拼写检查工具配置及开发依赖声明。
 需要先安装 requirements-dev.txt 中的开发依赖（PyYAML、yamllint、codespell）。
 """
+import hashlib
 import importlib.util
 import itertools
 import re
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     import yaml
@@ -391,6 +393,86 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         self.assertLess(text.index("stderr-proof"), text.index(end_marker))
         self.assertIn("exit code: 3", text)
         self.assertRegex(text, r"elapsed: [0-9]+\.[0-9]{2}s")
+
+    def test_download_file_retries_transient_read_timeout(self):
+        """SDK 下载发生瞬时读取超时后应重新下载，完成后才原子替换并校验 SHA256。"""
+        builder = self.load_builder()
+        content = b"openwrt-sdk-retry-payload"
+
+        class FakeResponse:
+            """模拟 urllib 响应，在指定读取位置抛出网络异常或返回数据。"""
+
+            def __init__(self, chunks):
+                self.chunks = iter(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return False
+
+            def read(self, size):
+                item = next(self.chunks)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+        responses = [
+            FakeResponse([TimeoutError("read operation timed out")]),
+            FakeResponse([content, b""]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "downloads" / "sdk.tar.zst"
+            with mock.patch.object(builder.urllib.request, "urlopen", side_effect=responses) as urlopen:
+                with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
+                    with mock.patch.object(builder.time, "sleep") as sleep:
+                        result = builder.download_file(
+                            "https://example.invalid/sdk.tar.zst",
+                            destination,
+                            hashlib.sha256(content).hexdigest(),
+                        )
+            self.assertEqual(result, destination)
+            self.assertEqual(destination.read_bytes(), content)
+            self.assertFalse(destination.with_name(destination.name + ".part").exists())
+            self.assertEqual(urlopen.call_count, 2)
+            sleep.assert_called_once_with(0.0)
+
+    def test_download_file_does_not_retry_checksum_mismatch(self):
+        """下载内容校验和不匹配属于完整性失败，不得通过重试掩盖并必须清理半成品。"""
+        builder = self.load_builder()
+        content = b"unexpected-payload"
+        expected = hashlib.sha256(b"expected-payload").hexdigest()
+
+        class FakeResponse:
+            """模拟一次完整但内容错误的下载响应。"""
+
+            def __init__(self):
+                self.done = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return False
+
+            def read(self, size):
+                if self.done:
+                    return b""
+                self.done = True
+                return content
+
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "downloads" / "sdk.tar.zst"
+            with mock.patch.object(builder.urllib.request, "urlopen", return_value=FakeResponse()) as urlopen:
+                with mock.patch.object(builder.time, "sleep") as sleep:
+                    with self.assertRaises(builder.BuildFailure):
+                        builder.download_file(
+                            "https://example.invalid/sdk.tar.zst", destination, expected
+                        )
+            self.assertEqual(urlopen.call_count, 1)
+            sleep.assert_not_called()
+            self.assertFalse(destination.exists())
+            self.assertFalse(destination.with_name(destination.name + ".part").exists())
 
     def test_signing_workflow_consumes_actions_secrets_on_main(self):
         """确认主分支 CI 从仓库 Actions 密钥导入对应私钥、签名并上传已签制品。"""
