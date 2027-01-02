@@ -10,6 +10,8 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SCRIPT = ROOT / "scripts" / "install.sh"
@@ -566,6 +568,41 @@ class ReleaseAssetBuilderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.builder = load_module("giwifi_release_assets", ROOT / ".github" / "scripts" / "build_release_artifacts.py")
+
+    def test_release_prefetch_skips_ready_sdks_and_runs_parallel_download(self):
+        """Release 预取应跳过已解压架构，并把其余 SDK 规格交给并发下载器。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(
+                cache_dir=Path(tmp) / "cache",
+                sdk_base_url="https://mirror.example/openwrt/releases",
+                arches=["x86_64", "aarch64_generic"],
+                download_jobs=3,
+            )
+            ready_dir = self.builder.builder.sdk_cache_dir(args.cache_dir, "24.10.8", "x86_64")
+            with mock.patch.object(
+                self.builder.builder,
+                "sdk_is_ready",
+                side_effect=lambda sdk_dir, sdk_file: sdk_dir == ready_dir,
+            ):
+                with mock.patch.object(self.builder.builder, "download_files_concurrently") as concurrent:
+                    self.builder.prefetch_sdk_archives(args, "24.10.8")
+            specs, jobs = concurrent.call_args.args
+            self.assertEqual(jobs, 3)
+            self.assertEqual(len(specs), 1)
+            url, destination, expected_sha256, label = specs[0]
+            image = self.builder.builder.KNOWN_ARCH_SDKS["24.10.8"]["aarch64_generic"]
+            self.assertEqual(
+                url,
+                "https://mirror.example/openwrt/releases/24.10.8/targets/armsr/armv8/" + image["file"],
+            )
+            self.assertEqual(destination, args.cache_dir / "downloads" / image["file"])
+            self.assertEqual(expected_sha256, image["sha256"])
+            self.assertEqual(label, "24.10.8/aarch64_generic")
+
+    def test_release_rejects_non_positive_download_jobs(self):
+        """--download-jobs 小于 1 时必须拒绝，避免 ThreadPoolExecutor 无效配置。"""
+        with self.assertRaises(ValueError):
+            self.builder.parse_args(["--download-jobs", "0"])
 
     def test_source_zip_is_deterministic_and_excludes_local_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:

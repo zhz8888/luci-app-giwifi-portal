@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -394,190 +395,214 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         self.assertIn("exit code: 3", text)
         self.assertRegex(text, r"elapsed: [0-9]+\.[0-9]{2}s")
 
-    def test_download_file_retries_transient_read_timeout(self):
-        """SDK 下载发生瞬时读取超时后应重新下载，完成后才原子替换并校验 SHA256。"""
+    def test_download_tool_commands_use_curl_and_wget_resume(self):
+        """curl 应启用失败检测、限速停滞检测与 -C - 续传，wget 回退到 -c。"""
+        builder = self.load_builder()
+        destination = Path("downloads") / "sdk.tar.zst.part"
+        completed = subprocess.CompletedProcess([], 0, stdout="206\n", stderr="")
+        with mock.patch.object(builder.subprocess, "run", return_value=completed) as run:
+            returncode, status, _ = builder.run_download_tool(
+                "curl", "/usr/bin/curl", "https://example.invalid/sdk.tar.zst", destination
+            )
+        self.assertEqual(returncode, 0)
+        self.assertEqual(status, 206)
+        curl_command = run.call_args.args[0]
+        for flag in (
+            "--fail", "--location", "--connect-timeout", "--speed-limit", "--speed-time",
+            "--continue-at", "--output", "--url",
+        ):
+            self.assertIn(flag, curl_command)
+        self.assertEqual(curl_command[curl_command.index("--continue-at") + 1], "-")
+        self.assertEqual(curl_command[curl_command.index("--url") + 1], "https://example.invalid/sdk.tar.zst")
+
+        completed = subprocess.CompletedProcess(
+            [], 0, stdout="", stderr="  HTTP/1.1 206 Partial Content\n"
+        )
+        with mock.patch.object(builder.subprocess, "run", return_value=completed) as run:
+            returncode, status, _ = builder.run_download_tool(
+                "wget", "/usr/bin/wget", "https://example.invalid/sdk.tar.zst", destination
+            )
+        self.assertEqual(returncode, 0)
+        self.assertEqual(status, 206)
+        wget_command = run.call_args.args[0]
+        for flag in ("--continue", "--output-document", "--timeout", "--tries", "--server-response"):
+            self.assertIn(flag, wget_command)
+        self.assertEqual(wget_command[wget_command.index("--tries") + 1], "1")
+
+    def test_find_download_tool_prefers_curl_and_falls_back_to_wget(self):
+        """curl 与 wget 都存在时必须优先 curl，仅缺失 curl 时回退 wget。"""
+        builder = self.load_builder()
+        with mock.patch.object(
+            builder.shutil,
+            "which",
+            side_effect=lambda name: {"curl": "/bin/curl", "wget": "/usr/bin/wget"}.get(name),
+        ):
+            self.assertEqual(builder.find_download_tool(), ("curl", "/bin/curl"))
+        with mock.patch.object(builder.shutil, "which", side_effect=lambda name: "/usr/bin/wget" if name == "wget" else None):
+            self.assertEqual(builder.find_download_tool(), ("wget", "/usr/bin/wget"))
+        with mock.patch.object(builder.shutil, "which", return_value=None):
+            with self.assertRaises(builder.BuildFailure):
+                builder.find_download_tool()
+
+    def test_download_file_retries_transient_failure(self):
+        """curl 瞬时失败后应重试，完整内容通过 SHA256 后才原子替换。"""
         builder = self.load_builder()
         content = b"openwrt-sdk-retry-payload"
+        calls = []
 
-        class FakeResponse:
-            """模拟 urllib 响应，在指定读取位置抛出网络异常或返回数据。"""
+        def fake_run(tool, executable, url, partial):
+            calls.append(partial.stat().st_size if partial.exists() else 0)
+            if len(calls) == 1:
+                return 28, 0, "Operation timed out"
+            partial.write_bytes(content)
+            return 0, 200, ""
 
-            def __init__(self, chunks, content_length=None):
-                self.chunks = iter(chunks)
-                self.headers = {}
-                if content_length is not None:
-                    self.headers["Content-Length"] = str(content_length)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, traceback):
-                return False
-
-            def read(self, size):
-                item = next(self.chunks)
-                if isinstance(item, BaseException):
-                    raise item
-                return item
-
-        responses = [
-            FakeResponse([TimeoutError("read operation timed out")], len(content)),
-            FakeResponse([content, b""], len(content)),
-        ]
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
-            with mock.patch.object(builder.urllib.request, "urlopen", side_effect=responses) as urlopen:
-                with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
-                    with mock.patch.object(builder.time, "sleep") as sleep:
-                        result = builder.download_file(
-                            "https://example.invalid/sdk.tar.zst",
-                            destination,
-                            hashlib.sha256(content).hexdigest(),
-                        )
+            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
+                with mock.patch.object(builder, "run_download_tool", side_effect=fake_run) as run_tool:
+                    with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
+                        with mock.patch.object(builder.time, "sleep") as sleep:
+                            result = builder.download_file(
+                                "https://example.invalid/sdk.tar.zst",
+                                destination,
+                                hashlib.sha256(content).hexdigest(),
+                            )
             self.assertEqual(result, destination)
             self.assertEqual(destination.read_bytes(), content)
             self.assertFalse(destination.with_name(destination.name + ".part").exists())
-            self.assertEqual(urlopen.call_count, 2)
+            self.assertEqual(run_tool.call_count, 2)
+            self.assertEqual(calls, [0, 0])
             sleep.assert_called_once_with(0.0)
 
-    def test_download_file_retries_truncated_content_length(self):
-        """服务器提前断流且字节数少于 Content-Length 时必须重试，不能把截断内容交给 SHA 校验。"""
+    def test_download_file_resumes_existing_partial(self):
+        """第二次工具调用必须看到前次保留的 .part，并由 curl/wget 从断点继续。"""
         builder = self.load_builder()
         content = b"complete-openwrt-sdk-payload"
-        truncated = content[:10]
+        first_chunk = content[:10]
+        seen_sizes = []
 
-        class FakeResponse:
-            """模拟 HTTPResponse 提前 EOF 以及后续 HTTP 206 断点续传响应。"""
+        def fake_run(tool, executable, url, partial):
+            size = partial.stat().st_size if partial.exists() else 0
+            seen_sizes.append(size)
+            if len(seen_sizes) == 1:
+                partial.write_bytes(first_chunk)
+                return 18, 200, "transfer closed with outstanding read data remaining"
+            self.assertEqual(size, len(first_chunk))
+            with partial.open("ab") as handle:
+                handle.write(content[size:])
+            return 0, 206, ""
 
-            def __init__(self, chunks, status, content_length, content_range=None):
-                self.chunks = iter(chunks)
-                self.status = status
-                self.headers = {"Content-Length": str(content_length)}
-                if content_range is not None:
-                    self.headers["Content-Range"] = content_range
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, traceback):
-                return False
-
-            def read(self, size):
-                return next(self.chunks)
-
-        responses = [
-            FakeResponse([truncated, b""], 200, len(content)),
-            FakeResponse(
-                [content[len(truncated):], b""],
-                206,
-                len(content) - len(truncated),
-                "bytes %d-%d/%d" % (len(truncated), len(content) - 1, len(content)),
-            ),
-        ]
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
-            with mock.patch.object(builder.urllib.request, "urlopen", side_effect=responses) as urlopen:
-                with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
-                    with mock.patch.object(builder.time, "sleep") as sleep:
-                        result = builder.download_file(
-                            "https://example.invalid/sdk.tar.zst",
-                            destination,
-                            hashlib.sha256(content).hexdigest(),
-                        )
+            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
+                with mock.patch.object(builder, "run_download_tool", side_effect=fake_run) as run_tool:
+                    with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
+                        with mock.patch.object(builder.time, "sleep"):
+                            result = builder.download_file(
+                                "https://example.invalid/sdk.tar.zst",
+                                destination,
+                                hashlib.sha256(content).hexdigest(),
+                            )
             self.assertEqual(result, destination)
             self.assertEqual(destination.read_bytes(), content)
-            self.assertFalse(destination.with_name(destination.name + ".part").exists())
-            self.assertEqual(urlopen.call_count, 2)
-            first_request = urlopen.call_args_list[0].args[0]
-            second_request = urlopen.call_args_list[1].args[0]
-            self.assertNotIn("Range", first_request.headers)
-            self.assertEqual(second_request.headers.get("Range"), "bytes=%d-" % len(truncated))
-            sleep.assert_called_once_with(0.0)
+            self.assertEqual(seen_sizes, [0, len(first_chunk)])
+            self.assertEqual(run_tool.call_count, 2)
 
     def test_download_file_progress_resets_stalled_attempt_budget(self):
-        """每次续传只要取得新字节就应重置连续无进展计数，并使用 read1 小块写入。"""
+        """每次续传只要取得新字节就重置连续无进展计数，允许超过停滞阈值。"""
         builder = self.load_builder()
         content = b"abcdef"
+        seen_sizes = []
 
-        class FakeResponse:
-            """模拟 HTTPResponse.read1，在返回一小段数据后触发读取超时。"""
+        def fake_run(tool, executable, url, partial):
+            size = partial.stat().st_size if partial.exists() else 0
+            seen_sizes.append(size)
+            if len(seen_sizes) < 3:
+                with partial.open("ab") as handle:
+                    handle.write(content[size:size + 1])
+                return 28, 206 if size else 200, "Operation timed out"
+            with partial.open("ab") as handle:
+                handle.write(content[size:])
+            return 0, 206, ""
 
-            def __init__(self, chunks, status, headers):
-                self.chunks = iter(chunks)
-                self.status = status
-                self.headers = headers
-                self.read_sizes = []
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, traceback):
-                return False
-
-            def read1(self, size):
-                self.read_sizes.append(size)
-                item = next(self.chunks)
-                if isinstance(item, BaseException):
-                    raise item
-                return item
-
-        responses = [
-            FakeResponse([b"a", TimeoutError("read timed out")], 200, {"Content-Length": "6"}),
-            FakeResponse(
-                [b"b", TimeoutError("read timed out")],
-                206,
-                {"Content-Length": "5", "Content-Range": "bytes 1-5/6"},
-            ),
-            FakeResponse(
-                [b"cdef", b""],
-                206,
-                {"Content-Length": "4", "Content-Range": "bytes 2-5/6"},
-            ),
-        ]
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
-            with mock.patch.object(builder.urllib.request, "urlopen", side_effect=responses) as urlopen:
-                with mock.patch.object(builder, "DOWNLOAD_MAX_ATTEMPTS", 6):
-                    with mock.patch.object(builder, "DOWNLOAD_MAX_STALLED_ATTEMPTS", 2):
-                        with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
-                            with mock.patch.object(builder.time, "sleep") as sleep:
-                                result = builder.download_file(
-                                    "https://example.invalid/sdk.tar.zst",
-                                    destination,
-                                    hashlib.sha256(content).hexdigest(),
-                                )
+            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
+                with mock.patch.object(builder, "run_download_tool", side_effect=fake_run) as run_tool:
+                    with mock.patch.object(builder, "DOWNLOAD_MAX_ATTEMPTS", 6):
+                        with mock.patch.object(builder, "DOWNLOAD_MAX_STALLED_ATTEMPTS", 2):
+                            with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
+                                with mock.patch.object(builder.time, "sleep") as sleep:
+                                    result = builder.download_file(
+                                        "https://example.invalid/sdk.tar.zst",
+                                        destination,
+                                        hashlib.sha256(content).hexdigest(),
+                                    )
             self.assertEqual(result, destination)
             self.assertEqual(destination.read_bytes(), content)
-            self.assertEqual(urlopen.call_count, 3)
+            self.assertEqual(seen_sizes, [0, 1, 2])
+            self.assertEqual(run_tool.call_count, 3)
             self.assertEqual(sleep.call_count, 2)
-            for response in responses:
-                self.assertTrue(response.read_sizes)
-                self.assertEqual(set(response.read_sizes), {builder.DOWNLOAD_CHUNK_SIZE})
 
     def test_download_file_stops_after_consecutive_stalled_attempts(self):
-        """连接连续多次完全没有新增字节时应提前停止，不能空耗全部总尝试次数。"""
+        """连续多次完全没有新增字节时应提前失败，不能空耗全部总尝试次数。"""
         builder = self.load_builder()
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
-            with mock.patch.object(
-                builder.urllib.request,
-                "urlopen",
-                side_effect=TimeoutError("read operation timed out"),
-            ) as urlopen:
-                with mock.patch.object(builder, "DOWNLOAD_MAX_ATTEMPTS", 10):
-                    with mock.patch.object(builder, "DOWNLOAD_MAX_STALLED_ATTEMPTS", 2):
-                        with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
-                            with mock.patch.object(builder.time, "sleep") as sleep:
-                                with self.assertRaises(TimeoutError):
-                                    builder.download_file(
-                                        "https://example.invalid/sdk.tar.zst",
-                                        destination,
-                                        hashlib.sha256(b"unused").hexdigest(),
-                                    )
-            self.assertEqual(urlopen.call_count, 2)
+            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
+                with mock.patch.object(
+                    builder,
+                    "run_download_tool",
+                    return_value=(28, 0, "Operation timed out"),
+                ) as run_tool:
+                    with mock.patch.object(builder, "DOWNLOAD_MAX_ATTEMPTS", 10):
+                        with mock.patch.object(builder, "DOWNLOAD_MAX_STALLED_ATTEMPTS", 2):
+                            with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
+                                with mock.patch.object(builder.time, "sleep") as sleep:
+                                    with self.assertRaises(builder.BuildFailure):
+                                        builder.download_file(
+                                            "https://example.invalid/sdk.tar.zst",
+                                            destination,
+                                            hashlib.sha256(b"unused").hexdigest(),
+                                        )
+            self.assertEqual(run_tool.call_count, 2)
             self.assertEqual(sleep.call_count, 1)
             self.assertFalse(destination.exists())
             self.assertFalse(destination.with_name(destination.name + ".part").exists())
+
+    def test_download_file_resets_partial_when_resume_is_unsupported(self):
+        """服务器拒绝 Range 续传时应清理 .part 并从零重试，而不是永久卡在 416/33。"""
+        builder = self.load_builder()
+        content = b"fresh-full-payload"
+        seen_sizes = []
+
+        def fake_run(tool, executable, url, partial):
+            size = partial.stat().st_size if partial.exists() else 0
+            seen_sizes.append(size)
+            if len(seen_sizes) == 1:
+                return 33, 0, "HTTP server does not seem to support byte ranges. Cannot resume."
+            partial.write_bytes(content)
+            return 0, 200, ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "downloads" / "sdk.tar.zst"
+            partial = destination.with_name(destination.name + ".part")
+            partial.parent.mkdir(parents=True)
+            partial.write_bytes(b"stale-prefix")
+            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
+                with mock.patch.object(builder, "run_download_tool", side_effect=fake_run) as run_tool:
+                    with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
+                        with mock.patch.object(builder.time, "sleep"):
+                            result = builder.download_file(
+                                "https://example.invalid/sdk.tar.zst",
+                                destination,
+                                hashlib.sha256(content).hexdigest(),
+                            )
+            self.assertEqual(result, destination)
+            self.assertEqual(destination.read_bytes(), content)
+            self.assertEqual(seen_sizes, [len(b"stale-prefix"), 0])
+            self.assertEqual(run_tool.call_count, 2)
 
     def test_download_file_does_not_retry_checksum_mismatch(self):
         """下载内容校验和不匹配属于完整性失败，不得通过重试掩盖并必须清理半成品。"""
@@ -585,37 +610,53 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         content = b"unexpected-payload"
         expected = hashlib.sha256(b"expected-payload").hexdigest()
 
-        class FakeResponse:
-            """模拟一次完整但内容错误的下载响应。"""
-
-            def __init__(self):
-                self.done = False
-                self.headers = {"Content-Length": str(len(content))}
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, traceback):
-                return False
-
-            def read(self, size):
-                if self.done:
-                    return b""
-                self.done = True
-                return content
+        def fake_run(tool, executable, url, partial):
+            partial.write_bytes(content)
+            return 0, 200, ""
 
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
-            with mock.patch.object(builder.urllib.request, "urlopen", return_value=FakeResponse()) as urlopen:
-                with mock.patch.object(builder.time, "sleep") as sleep:
-                    with self.assertRaises(builder.BuildFailure):
-                        builder.download_file(
-                            "https://example.invalid/sdk.tar.zst", destination, expected
-                        )
-            self.assertEqual(urlopen.call_count, 1)
+            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
+                with mock.patch.object(builder, "run_download_tool", side_effect=fake_run) as run_tool:
+                    with mock.patch.object(builder.time, "sleep") as sleep:
+                        with self.assertRaises(builder.BuildFailure):
+                            builder.download_file(
+                                "https://example.invalid/sdk.tar.zst", destination, expected
+                            )
+            self.assertEqual(run_tool.call_count, 1)
             sleep.assert_not_called()
             self.assertFalse(destination.exists())
             self.assertFalse(destination.with_name(destination.name + ".part").exists())
+
+    def test_download_files_concurrently_uses_requested_parallelism(self):
+        """并发预取必须同时运行多个下载任务，且每个任务只执行一次。"""
+        builder = self.load_builder()
+        barrier = threading.Barrier(2)
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        calls = []
+
+        def fake_download(url, destination, expected_sha256):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                calls.append(url)
+            barrier.wait(timeout=5)
+            with lock:
+                active -= 1
+            return destination
+
+        specs = [
+            ("https://example.invalid/%d" % index, Path("out-%d" % index), "sha-%d" % index, "arch-%d" % index)
+            for index in range(4)
+        ]
+        with mock.patch.object(builder, "download_file", side_effect=fake_download):
+            results = builder.download_files_concurrently(specs, 2)
+        self.assertEqual(len(results), 4)
+        self.assertEqual(max_active, 2)
+        self.assertEqual(set(calls), {item[0] for item in specs})
 
     def test_signing_workflow_consumes_actions_secrets_on_main(self):
         """确认主分支 CI 从仓库 Actions 密钥导入对应私钥、签名并上传已签制品。"""

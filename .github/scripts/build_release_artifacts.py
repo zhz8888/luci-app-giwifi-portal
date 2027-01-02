@@ -169,6 +169,28 @@ def expected_build_files(output_dir, version, release, arch, ext=None):
     return {"backend": backend, "luci": luci, "i18n": i18n[0]}
 
 
+def prefetch_sdk_archives(args, sdk_version):
+    """并发预取指定 OpenWrt 版本所需的全部 SDK，并跳过已解压缓存。"""
+    specs = []
+    for arch in args.arches:
+        image = builder.KNOWN_ARCH_SDKS[sdk_version][arch]
+        sdk_dir = builder.sdk_cache_dir(args.cache_dir, sdk_version, arch)
+        if builder.sdk_is_ready(sdk_dir, image["file"]):
+            log("复用已解压 SDK，跳过下载: %s/%s" % (sdk_version, arch))
+            continue
+        url, filename, expected_sha256 = builder.sdk_archive_spec(args.sdk_base_url, sdk_version, arch)
+        specs.append((
+            url,
+            args.cache_dir / "downloads" / filename,
+            expected_sha256,
+            "%s/%s" % (sdk_version, arch),
+        ))
+    if not specs:
+        return
+    log("并发预取 %d 个 OpenWrt %s SDK（并发 %d）" % (len(specs), sdk_version, args.download_jobs))
+    builder.download_files_concurrently(specs, args.download_jobs)
+
+
 def run_build_for_arch(args, version, arch, output_dir):
     command = [
         sys.executable, str(SCRIPT_DIR / "test_openwrt_packages.py"),
@@ -294,12 +316,18 @@ def build_release(args):
             if not path.is_file():
                 raise ReleaseFailure("缺少%s: %s" % (description, path))
         for sdk_version in args.versions:
+            if not args.skip_build:
+                prefetch_sdk_archives(args, sdk_version)
             for arch in args.arches:
                 output_dir = args.build_dir / sdk_version / arch
                 if args.skip_build:
                     log("跳过构建，复用已通过 SDK 校验的导出: %s/%s" % (sdk_version, arch))
                 else:
                     run_build_for_arch(args, sdk_version, arch, output_dir)
+                    archive = args.cache_dir / "downloads" / builder.KNOWN_ARCH_SDKS[sdk_version][arch]["file"]
+                    if archive.exists():
+                        archive.unlink()
+                        log("构建成功，移除已解压 SDK 归档以释放空间: %s" % archive.name)
         # SDK 缓存中的 host apk/usign 路径在首次构建解压 SDK 后才存在，因此在构建完成后解析工具。
         apk_tool = require_tool(args.apk_tool, " apk-tools")
         usign = require_tool(args.usign, " usign")
@@ -359,6 +387,7 @@ def parse_args(argv=None):
     parser.add_argument("--git-mirror", default=os.environ.get("OPENWRT_GIT_MIRROR", ""))
     parser.add_argument("--go-mirror", default=os.environ.get("OPENWRT_GO_MIRROR", builder.DEFAULT_GO_MIRROR))
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("OPENWRT_BUILD_JOBS", "0") or "0"), help="每个 SDK 构建的并行任务数，默认 CPU 核数")
+    parser.add_argument("--download-jobs", type=int, default=int(os.environ.get("GIWIFI_DOWNLOAD_JOBS") or builder.DEFAULT_DOWNLOAD_JOBS), help="并发预取 SDK 的数量，默认 4")
     parser.add_argument("--versions", nargs="+", default=list(builder.KNOWN_ARCH_SDKS), help="要构建的 OpenWrt SDK 版本")
     parser.add_argument("--arches", nargs="+", default=list(builder.ARCH_TARGETS), help="要构建的 ARCH_PACKAGES 列表")
     parser.add_argument("--skip-build", action="store_true", help="复用 --build-dir 中已通过 SDK 校验的导出，仅汇总/签名")
@@ -375,6 +404,8 @@ def parse_args(argv=None):
     args.build_dir = Path(args.build_dir).expanduser().resolve()
     args.cache_dir = Path(args.cache_dir).expanduser().resolve()
     args.jobs = args.jobs if args.jobs > 0 else (os.cpu_count() or 2)
+    if args.download_jobs < 1:
+        raise ValueError("--download-jobs 必须大于等于 1")
     return args
 
 

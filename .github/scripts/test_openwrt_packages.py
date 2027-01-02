@@ -11,33 +11,35 @@ LuCI 管理界面及简体中文语言包，然后检查包格式、控制元数
 GNU make、tar+zstd、C 编译器及 OpenWrt SDK 自带工具链。
 """
 import argparse
+import concurrent.futures
 import hashlib
-import http.client
 import io
 import json
 import os
 import re
 import shutil
-import ssl
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 DEFAULT_SDK_BASE_URL = "https://downloads.openwrt.org/releases"
 DEFAULT_GO_MIRROR = "https://go.dev/dl"
+DEFAULT_DOWNLOAD_JOBS = 4
 DOWNLOAD_MAX_ATTEMPTS = 30
 DOWNLOAD_MAX_STALLED_ATTEMPTS = 5
-DOWNLOAD_READ_TIMEOUT_SECONDS = 60
-DOWNLOAD_CHUNK_SIZE = 64 * 1024
+DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 30
+DOWNLOAD_STALL_TIME_SECONDS = 60
+DOWNLOAD_MIN_SPEED_BYTES = 1024
 DOWNLOAD_RETRY_DELAY_SECONDS = 2.0
 DOWNLOAD_MAX_RETRY_DELAY_SECONDS = 10.0
-RETRYABLE_HTTP_STATUS = frozenset((408, 425, 429, 500, 502, 503, 504))
+CURL_RETRYABLE_EXIT_CODES = frozenset((5, 6, 7, 18, 28, 35, 52, 55, 56, 92))
+CURL_RESUME_ERROR_CODES = frozenset((33, 36))
+RETRYABLE_HTTP_STATUS = frozenset((408, 425, 429))
 TARGET = "x86_64"
 OUTPUT_MARKER = ".giwifi-package-output.json"
 
@@ -185,9 +187,13 @@ class BuildFailure(RuntimeError):
     """构建或软件包校验失败。"""
 
 
+LOG_LOCK = threading.Lock()
+
+
 def log(message):
-    """输出带刷新时间戳的进度行。"""
-    print("[openwrt-test] %s" % message, flush=True)
+    """线程安全地输出带刷新时间戳的进度行。"""
+    with LOG_LOCK:
+        print("[openwrt-test] %s" % message, flush=True)
 
 
 def run_logged(command, cwd, log_path, env=None, quiet=False):
@@ -238,18 +244,91 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def is_retryable_download_error(error):
-    """判断下载错误是否属于可安全重试的瞬时网络故障；校验和不匹配不在此列。"""
-    if isinstance(error, urllib.error.HTTPError):
-        return error.code in RETRYABLE_HTTP_STATUS
-    return isinstance(
-        error,
-        (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError, http.client.HTTPException),
+def is_retryable_http_status(status):
+    """判断 HTTP 状态码是否属于值得重试的瞬时服务端错误。"""
+    return status in RETRYABLE_HTTP_STATUS or 500 <= status <= 599
+
+
+def find_download_tool():
+    """优先选择 curl，缺失时回退 wget；两者都不可用时明确失败。"""
+    for name in ("curl", "wget"):
+        executable = shutil.which(name)
+        if executable:
+            return name, executable
+    raise BuildFailure("缺少 curl 或 wget，无法下载 OpenWrt SDK 与 Go 工具链")
+
+
+def run_download_tool(tool, executable, url, destination):
+    """调用 curl/wget 执行一次可续传下载，返回退出码、HTTP 状态和诊断文本。"""
+    destination = str(destination)
+    if tool == "curl":
+        command = [
+            executable,
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            str(DOWNLOAD_CONNECT_TIMEOUT_SECONDS),
+            "--speed-limit",
+            str(DOWNLOAD_MIN_SPEED_BYTES),
+            "--speed-time",
+            str(DOWNLOAD_STALL_TIME_SECONDS),
+            "--continue-at",
+            "-",
+            "--output",
+            destination,
+            "--write-out",
+            "%{http_code}",
+            "--url",
+            url,
+        ]
+    else:
+        command = [
+            executable,
+            "--continue",
+            "--output-document",
+            destination,
+            "--timeout",
+            str(DOWNLOAD_STALL_TIME_SECONDS),
+            "--tries",
+            "1",
+            "--server-response",
+            "--no-verbose",
+            url,
+        ]
+    proc = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
+    http_status = None
+    if tool == "curl":
+        matches = re.findall(r"\b([0-9]{3})\b", (proc.stdout or "").strip())
+        if matches:
+            http_status = int(matches[-1])
+    else:
+        matches = re.findall(r"HTTP/\S+\s+([0-9]{3})", proc.stderr or "")
+        if matches:
+            http_status = int(matches[-1])
+    diagnostic = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+    return proc.returncode, http_status, diagnostic
+
+
+def is_retryable_tool_result(tool, returncode, http_status, diagnostic):
+    """根据 curl/wget 退出码与 HTTP 状态判断本次下载失败是否可重试。"""
+    if http_status is not None and http_status >= 400:
+        return is_retryable_http_status(http_status)
+    if tool == "curl":
+        return returncode in CURL_RETRYABLE_EXIT_CODES
+    return returncode in (4, 8)
 
 
 def download_file(url, destination, expected_sha256):
-    """流式下载并校验 SHA256，对瞬时网络错误断点续传且失败时不留下完整缓存文件。"""
+    """使用 curl/wget 断点续传下载并校验 SHA256，按进展动态管理重试预算。"""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.is_file():
@@ -264,111 +343,149 @@ def download_file(url, destination, expected_sha256):
         os.replace(partial, destination)
         log("复用已完成的断点文件并校验通过: %s" % destination.name)
         return destination
-    log("下载 %s" % url)
+    tool, executable = find_download_tool()
+    log("使用 %s 下载 %s" % (tool, url))
     stalled_attempts = 0
     try:
         for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
-            resume_offset = partial.stat().st_size if partial.exists() else 0
-            attempt_start_offset = resume_offset
-            headers = {"User-Agent": "giwifi-openwrt-package-test/1.0"}
-            if resume_offset > 0:
-                headers["Range"] = "bytes=%d-" % resume_offset
-            request = urllib.request.Request(url, headers=headers)
-            try:
-                with urllib.request.urlopen(request, timeout=DOWNLOAD_READ_TIMEOUT_SECONDS) as response:
-                    status = int(getattr(response, "status", 200) or 200)
-                    resuming = resume_offset > 0 and status == 206
-                    if resuming:
-                        content_range = response.headers.get("Content-Range", "")
-                        range_match = re.match(r"^bytes (\d+)-(\d+)/", content_range)
-                        if not range_match or int(range_match.group(1)) != resume_offset:
-                            raise ConnectionError("服务器返回无效 Content-Range: %s" % content_range)
-                        digest = hashlib.sha256()
-                        with partial.open("rb") as existing:
-                            for previous in iter(lambda: existing.read(1024 * 1024), b""):
-                                digest.update(previous)
-                        total = resume_offset
-                        open_mode = "ab"
-                        log("从 %d 字节断点续传: %s" % (resume_offset, destination.name))
-                    else:
-                        if resume_offset > 0:
-                            log("服务器未接受断点续传，重新下载: %s" % destination.name)
-                        digest = hashlib.sha256()
-                        total = 0
-                        open_mode = "wb"
-                    next_report = (total // (64 * 1024 * 1024) + 1) * 64 * 1024 * 1024
-                    header_length = response.headers.get("Content-Length")
-                    expected_response_bytes = None
-                    if header_length is not None:
-                        try:
-                            expected_response_bytes = int(header_length)
-                        except ValueError:
-                            expected_response_bytes = None
-                    received = 0
-                    read_chunk = getattr(response, "read1", None) or response.read
-                    with partial.open(open_mode) as target:
-                        while True:
-                            chunk = read_chunk(DOWNLOAD_CHUNK_SIZE)
-                            if not chunk:
-                                break
-                            target.write(chunk)
-                            digest.update(chunk)
-                            total += len(chunk)
-                            received += len(chunk)
-                            if total >= next_report:
-                                log("已下载 %.0f MiB" % (total / (1024.0 * 1024.0)))
-                                next_report += 64 * 1024 * 1024
-                    if expected_response_bytes is not None and received != expected_response_bytes:
-                        raise ConnectionError(
-                            "下载提前结束: 本次响应已读取 %d 字节，Content-Length 为 %d 字节"
-                            % (received, expected_response_bytes)
-                        )
-            except Exception as error:
-                retained = partial.stat().st_size if partial.exists() else 0
-                made_progress = retained > attempt_start_offset
-                if made_progress:
-                    stalled_attempts = 0
-                else:
-                    stalled_attempts += 1
-                if (
-                    not is_retryable_download_error(error)
-                    or attempt >= DOWNLOAD_MAX_ATTEMPTS
-                    or stalled_attempts >= DOWNLOAD_MAX_STALLED_ATTEMPTS
-                ):
-                    raise
-                delay = min(
-                    DOWNLOAD_RETRY_DELAY_SECONDS * max(1, stalled_attempts),
-                    DOWNLOAD_MAX_RETRY_DELAY_SECONDS,
-                )
+            attempt_start_offset = partial.stat().st_size if partial.exists() else 0
+            returncode, http_status, diagnostic = run_download_tool(tool, executable, url, partial)
+            if returncode == 0:
+                actual = sha256_file(partial) if partial.is_file() else ""
+                if actual != expected_sha256:
+                    raise BuildFailure(
+                        "SHA256 不匹配: %s\n实际: %s\n期望: %s"
+                        % (destination.name, actual or "<文件不存在>", expected_sha256)
+                    )
+                os.replace(partial, destination)
                 log(
-                    "下载中断（第 %d/%d 次，连续无进展 %d/%d）: %s: %s；"
-                    "已保留 %d 字节（本次新增 %d），%.1f 秒后重试"
+                    "下载并校验通过: %s（%.1f MiB，%s）"
+                    % (destination.name, destination.stat().st_size / (1024.0 * 1024.0), tool)
+                )
+                return destination
+
+            retained = partial.stat().st_size if partial.exists() else 0
+            resume_unsupported = (
+                attempt_start_offset > 0
+                and (
+                    (tool == "curl" and returncode in CURL_RESUME_ERROR_CODES)
+                    or "does not support" in diagnostic.lower()
+                    or "cannot resume" in diagnostic.lower()
+                )
+            )
+            if resume_unsupported and partial.exists():
+                partial.unlink()
+                retained = 0
+            made_progress = retained > attempt_start_offset
+            if made_progress:
+                stalled_attempts = 0
+            else:
+                stalled_attempts += 1
+            retryable = resume_unsupported or is_retryable_tool_result(
+                tool, returncode, http_status, diagnostic
+            )
+            if (
+                not retryable
+                or attempt >= DOWNLOAD_MAX_ATTEMPTS
+                or stalled_attempts >= DOWNLOAD_MAX_STALLED_ATTEMPTS
+            ):
+                detail = diagnostic[-500:] if diagnostic else "无工具诊断输出"
+                raise BuildFailure(
+                    "下载失败: %s（%s 退出码 %d，HTTP %s，已保留 %d 字节）\n%s"
                     % (
-                        attempt,
-                        DOWNLOAD_MAX_ATTEMPTS,
-                        stalled_attempts,
-                        DOWNLOAD_MAX_STALLED_ATTEMPTS,
-                        type(error).__name__,
-                        error,
+                        destination.name,
+                        tool,
+                        returncode,
+                        http_status if http_status is not None else "无",
                         retained,
-                        retained - attempt_start_offset,
-                        delay,
+                        detail,
                     )
                 )
-                time.sleep(delay)
-                continue
-            actual = digest.hexdigest()
-            if actual != expected_sha256:
-                raise BuildFailure(
-                    "SHA256 不匹配: %s\n实际: %s\n期望: %s" % (destination.name, actual, expected_sha256)
+            delay = min(
+                DOWNLOAD_RETRY_DELAY_SECONDS * max(1, stalled_attempts),
+                DOWNLOAD_MAX_RETRY_DELAY_SECONDS,
+            )
+            reason = (
+                "服务器不支持断点续传，已清理 .part 将从零重试"
+                if resume_unsupported
+                else "%s HTTP %s" % (tool, http_status if http_status is not None else "无")
+            )
+            log(
+                "下载中断（第 %d/%d 次，连续无进展 %d/%d）: %s；"
+                "已保留 %d 字节（本次新增 %d），%.1f 秒后重试"
+                % (
+                    attempt,
+                    DOWNLOAD_MAX_ATTEMPTS,
+                    stalled_attempts,
+                    DOWNLOAD_MAX_STALLED_ATTEMPTS,
+                    reason,
+                    retained,
+                    retained - attempt_start_offset if retained >= attempt_start_offset else 0,
+                    delay,
                 )
-            os.replace(partial, destination)
-            log("下载并校验通过: %s（%.1f MiB）" % (destination.name, total / (1024.0 * 1024.0)))
-            return destination
+            )
+            time.sleep(delay)
         raise BuildFailure("下载尝试次数耗尽: %s" % url)
     finally:
         if partial.exists():
             partial.unlink()
+
+
+def download_files_concurrently(specs, jobs):
+    """按指定并发度下载多个 (url, destination, sha256, label) 任务并在失败时终止。"""
+    if jobs <= 1 or len(specs) <= 1:
+        results = []
+        for url, destination, expected_sha256, label in specs:
+            log("预取 %s" % label)
+            results.append(download_file(url, destination, expected_sha256))
+        return results
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        pending = {
+            pool.submit(download_file, url, destination, expected_sha256): label
+            for url, destination, expected_sha256, label in specs
+        }
+        try:
+            for future in concurrent.futures.as_completed(pending):
+                label = pending[future]
+                results.append(future.result())
+                log("预取完成: %s" % label)
+        except Exception:
+            for future in pending:
+                future.cancel()
+            raise
+    return results
+
+def sdk_cache_dir(cache_dir, version, arch):
+    """返回某版本/架构的 SDK 解压缓存目录。"""
+    cache_suffix = "" if arch == TARGET else "-" + arch
+    return Path(cache_dir) / ("sdk-" + version + cache_suffix)
+
+
+def sdk_archive_spec(sdk_base_url, version, arch):
+    """返回 SDK 下载 URL、文件名与固定 SHA256。"""
+    target_dir, subtarget_dir = ARCH_TARGETS[arch]
+    image = KNOWN_ARCH_SDKS[version][arch]
+    url = "%s/%s/targets/%s/%s/%s" % (
+        sdk_base_url.rstrip("/"),
+        version,
+        target_dir,
+        subtarget_dir,
+        image["file"],
+    )
+    return url, image["file"], image["sha256"]
+
+
+def sdk_is_ready(sdk_dir, sdk_file):
+    """判断 SDK 是否已完整解压并带有匹配镜像文件的标记。"""
+    sdk_dir = Path(sdk_dir)
+    marker = sdk_dir / ".giwifi-sdk-image"
+    expected = "%s\n" % sdk_file
+    return (
+        marker.is_file()
+        and marker.read_text(encoding="utf-8") == expected
+        and (sdk_dir / "Makefile").is_file()
+    )
 
 
 def extract_sdk(archive, sdk_dir, sdk_file, log_path):
@@ -376,9 +493,11 @@ def extract_sdk(archive, sdk_dir, sdk_file, log_path):
     sdk_dir = Path(sdk_dir)
     marker = sdk_dir / ".giwifi-sdk-image"
     expected = "%s\n" % sdk_file
-    if marker.is_file() and marker.read_text(encoding="utf-8") == expected and (sdk_dir / "Makefile").is_file():
+    if sdk_is_ready(sdk_dir, sdk_file):
         log("复用已解压 SDK: %s" % sdk_dir)
         return sdk_dir
+    if archive is None:
+        raise BuildFailure("SDK 未解压且没有可用的归档文件: %s" % sdk_file)
     if sdk_dir.exists():
         shutil.rmtree(sdk_dir)
     extract_dir = sdk_dir.with_name(sdk_dir.name + ".extracting-%d" % os.getpid())
@@ -1074,7 +1193,6 @@ def main(argv=None):
     if arch not in ARCH_TARGETS or arch not in KNOWN_ARCH_SDKS[version]:
         raise SystemExit("错误: 不支持的发布架构 %s，支持: %s" % (arch, "、".join(ARCH_TARGETS)))
     image = KNOWN_ARCH_SDKS[version][arch]
-    target_dir, subtarget_dir = ARCH_TARGETS[arch]
     cache_suffix = "" if arch == TARGET else "-" + arch
     cache_dir = Path(args.cache_dir).expanduser().resolve()
     repo_root = Path(args.repo_root).expanduser().resolve()
@@ -1093,9 +1211,13 @@ def main(argv=None):
     log_dir.mkdir(parents=True, exist_ok=True)
 
     sdk_file = image["file"]
-    sdk_url = "%s/%s/targets/%s/%s/%s" % (args.sdk_base_url.rstrip("/"), version, target_dir, subtarget_dir, sdk_file)
-    archive = download_file(sdk_url, cache_dir / "downloads" / sdk_file, image["sha256"])
-    sdk_dir = extract_sdk(archive, cache_dir / ("sdk-" + version + cache_suffix), sdk_file, log_dir / "extract-sdk.log")
+    sdk_dir = sdk_cache_dir(cache_dir, version, arch)
+    if sdk_is_ready(sdk_dir, sdk_file):
+        archive = None
+    else:
+        sdk_url, _, expected_sha256 = sdk_archive_spec(args.sdk_base_url, version, arch)
+        archive = download_file(sdk_url, cache_dir / "downloads" / sdk_file, expected_sha256)
+    sdk_dir = extract_sdk(archive, sdk_dir, sdk_file, log_dir / "extract-sdk.log")
     write_feeds_conf(sdk_dir, args.git_mirror)
     env = build_env(args.git_mirror)
     enable_github_api_auth(sdk_dir, env)
