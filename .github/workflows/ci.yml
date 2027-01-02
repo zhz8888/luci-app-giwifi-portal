@@ -158,6 +158,13 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install aria2 downloader
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends aria2
+          aria2c --version | head -n 1
+
       - name: Build and verify OpenWrt packages
         run: |
           set -euo pipefail

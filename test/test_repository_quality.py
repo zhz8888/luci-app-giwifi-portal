@@ -395,72 +395,64 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         self.assertIn("exit code: 3", text)
         self.assertRegex(text, r"elapsed: [0-9]+\.[0-9]{2}s")
 
-    def test_download_tool_commands_use_curl_and_wget_resume(self):
-        """curl 应启用失败检测、限速停滞检测与 -C - 续传，wget 回退到 -c。"""
+    def test_aria2_command_uses_multithreaded_resume_and_speed_guards(self):
+        """aria2c 应启用 8 连接分片、续传、低速中止与单次尝试，由 Python 管理外层重试。"""
         builder = self.load_builder()
         destination = Path("downloads") / "sdk.tar.zst.part"
-        completed = subprocess.CompletedProcess([], 0, stdout="206\n", stderr="")
+        completed = subprocess.CompletedProcess([], 0, stdout="", stderr="")
         with mock.patch.object(builder.subprocess, "run", return_value=completed) as run:
-            returncode, status, _ = builder.run_download_tool(
-                "curl", "/usr/bin/curl", "https://example.invalid/sdk.tar.zst", destination
+            returncode, diagnostic = builder.run_aria2_tool(
+                "/usr/bin/aria2c", "https://example.invalid/sdk.tar.zst", destination
             )
         self.assertEqual(returncode, 0)
-        self.assertEqual(status, 206)
-        curl_command = run.call_args.args[0]
-        for flag in (
-            "--fail", "--location", "--connect-timeout", "--speed-limit", "--speed-time",
-            "--continue-at", "--output", "--url",
+        self.assertEqual(diagnostic, "")
+        command = run.call_args.args[0]
+        for expected in (
+            "--allow-overwrite=true",
+            "--auto-file-renaming=false",
+            "--continue=true",
+            "--split=8",
+            "--max-connection-per-server=8",
+            "--min-split-size=1M",
+            "--max-tries=1",
+            "--retry-wait=0",
+            "--connect-timeout=30",
+            "--timeout=60",
+            "--lowest-speed-limit=1K",
+            "--file-allocation=none",
         ):
-            self.assertIn(flag, curl_command)
-        self.assertEqual(curl_command[curl_command.index("--continue-at") + 1], "-")
-        self.assertEqual(curl_command[curl_command.index("--url") + 1], "https://example.invalid/sdk.tar.zst")
+            self.assertIn(expected, command)
+        self.assertEqual(command[command.index("--dir") + 1], str(destination.parent))
+        self.assertEqual(command[command.index("--out") + 1], destination.name)
+        self.assertEqual(command[-1], "https://example.invalid/sdk.tar.zst")
 
-        completed = subprocess.CompletedProcess(
-            [], 0, stdout="", stderr="  HTTP/1.1 206 Partial Content\n"
-        )
-        with mock.patch.object(builder.subprocess, "run", return_value=completed) as run:
-            returncode, status, _ = builder.run_download_tool(
-                "wget", "/usr/bin/wget", "https://example.invalid/sdk.tar.zst", destination
-            )
-        self.assertEqual(returncode, 0)
-        self.assertEqual(status, 206)
-        wget_command = run.call_args.args[0]
-        for flag in ("--continue", "--output-document", "--timeout", "--tries", "--server-response"):
-            self.assertIn(flag, wget_command)
-        self.assertEqual(wget_command[wget_command.index("--tries") + 1], "1")
-
-    def test_find_download_tool_prefers_curl_and_falls_back_to_wget(self):
-        """curl 与 wget 都存在时必须优先 curl，仅缺失 curl 时回退 wget。"""
+    def test_find_aria2_tool_requires_aria2c(self):
+        """下载工具必须为 aria2c，缺失时直接给出明确错误。"""
         builder = self.load_builder()
-        with mock.patch.object(
-            builder.shutil,
-            "which",
-            side_effect=lambda name: {"curl": "/bin/curl", "wget": "/usr/bin/wget"}.get(name),
-        ):
-            self.assertEqual(builder.find_download_tool(), ("curl", "/bin/curl"))
-        with mock.patch.object(builder.shutil, "which", side_effect=lambda name: "/usr/bin/wget" if name == "wget" else None):
-            self.assertEqual(builder.find_download_tool(), ("wget", "/usr/bin/wget"))
+        with mock.patch.object(builder.shutil, "which", return_value="/usr/bin/aria2c") as which:
+            self.assertEqual(builder.find_aria2_tool(), "/usr/bin/aria2c")
+            which.assert_called_once_with("aria2c")
         with mock.patch.object(builder.shutil, "which", return_value=None):
             with self.assertRaises(builder.BuildFailure):
-                builder.find_download_tool()
+                builder.find_aria2_tool()
 
     def test_download_file_retries_transient_failure(self):
-        """curl 瞬时失败后应重试，完整内容通过 SHA256 后才原子替换。"""
+        """aria2c 瞬时网络失败后应重试，完整内容通过 SHA256 后才原子替换。"""
         builder = self.load_builder()
         content = b"openwrt-sdk-retry-payload"
         calls = []
 
-        def fake_run(tool, executable, url, partial):
+        def fake_run(executable, url, partial):
             calls.append(partial.stat().st_size if partial.exists() else 0)
             if len(calls) == 1:
-                return 28, 0, "Operation timed out"
+                return 6, "network problem"
             partial.write_bytes(content)
-            return 0, 200, ""
+            return 0, ""
 
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
-            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
-                with mock.patch.object(builder, "run_download_tool", side_effect=fake_run) as run_tool:
+            with mock.patch.object(builder, "find_aria2_tool", return_value="/usr/bin/aria2c"):
+                with mock.patch.object(builder, "run_aria2_tool", side_effect=fake_run) as run_tool:
                     with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
                         with mock.patch.object(builder.time, "sleep") as sleep:
                             result = builder.download_file(
@@ -475,28 +467,32 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
             self.assertEqual(calls, [0, 0])
             sleep.assert_called_once_with(0.0)
 
-    def test_download_file_resumes_existing_partial(self):
-        """第二次工具调用必须看到前次保留的 .part，并由 curl/wget 从断点继续。"""
+    def test_download_file_resumes_existing_partial_and_control_file(self):
+        """第二次 aria2c 调用必须看到前次 .part 与 .aria2，下载成功后清除控制文件。"""
         builder = self.load_builder()
         content = b"complete-openwrt-sdk-payload"
         first_chunk = content[:10]
         seen_sizes = []
 
-        def fake_run(tool, executable, url, partial):
+        def fake_run(executable, url, partial):
             size = partial.stat().st_size if partial.exists() else 0
             seen_sizes.append(size)
+            control = Path(str(partial) + ".aria2")
             if len(seen_sizes) == 1:
                 partial.write_bytes(first_chunk)
-                return 18, 200, "transfer closed with outstanding read data remaining"
+                control.write_text("aria2-control", encoding="ascii")
+                return 7, "unfinished downloads"
             self.assertEqual(size, len(first_chunk))
+            self.assertTrue(control.is_file())
             with partial.open("ab") as handle:
                 handle.write(content[size:])
-            return 0, 206, ""
+            control.unlink()
+            return 0, ""
 
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
-            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
-                with mock.patch.object(builder, "run_download_tool", side_effect=fake_run) as run_tool:
+            with mock.patch.object(builder, "find_aria2_tool", return_value="/usr/bin/aria2c"):
+                with mock.patch.object(builder, "run_aria2_tool", side_effect=fake_run) as run_tool:
                     with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
                         with mock.patch.object(builder.time, "sleep"):
                             result = builder.download_file(
@@ -508,6 +504,7 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), content)
             self.assertEqual(seen_sizes, [0, len(first_chunk)])
             self.assertEqual(run_tool.call_count, 2)
+            self.assertFalse(Path(str(destination) + ".aria2").exists())
 
     def test_download_file_progress_resets_stalled_attempt_budget(self):
         """每次续传只要取得新字节就重置连续无进展计数，允许超过停滞阈值。"""
@@ -515,21 +512,21 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         content = b"abcdef"
         seen_sizes = []
 
-        def fake_run(tool, executable, url, partial):
+        def fake_run(executable, url, partial):
             size = partial.stat().st_size if partial.exists() else 0
             seen_sizes.append(size)
             if len(seen_sizes) < 3:
                 with partial.open("ab") as handle:
                     handle.write(content[size:size + 1])
-                return 28, 206 if size else 200, "Operation timed out"
+                return 5, "download aborted, because it could not keep up"
             with partial.open("ab") as handle:
                 handle.write(content[size:])
-            return 0, 206, ""
+            return 0, ""
 
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
-            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
-                with mock.patch.object(builder, "run_download_tool", side_effect=fake_run) as run_tool:
+            with mock.patch.object(builder, "find_aria2_tool", return_value="/usr/bin/aria2c"):
+                with mock.patch.object(builder, "run_aria2_tool", side_effect=fake_run) as run_tool:
                     with mock.patch.object(builder, "DOWNLOAD_MAX_ATTEMPTS", 6):
                         with mock.patch.object(builder, "DOWNLOAD_MAX_STALLED_ATTEMPTS", 2):
                             with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
@@ -550,11 +547,11 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         builder = self.load_builder()
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
-            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
+            with mock.patch.object(builder, "find_aria2_tool", return_value="/usr/bin/aria2c"):
                 with mock.patch.object(
                     builder,
-                    "run_download_tool",
-                    return_value=(28, 0, "Operation timed out"),
+                    "run_aria2_tool",
+                    return_value=(6, "network problem"),
                 ) as run_tool:
                     with mock.patch.object(builder, "DOWNLOAD_MAX_ATTEMPTS", 10):
                         with mock.patch.object(builder, "DOWNLOAD_MAX_STALLED_ATTEMPTS", 2):
@@ -570,28 +567,31 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
             self.assertEqual(sleep.call_count, 1)
             self.assertFalse(destination.exists())
             self.assertFalse(destination.with_name(destination.name + ".part").exists())
+            self.assertFalse(Path(str(destination) + ".part.aria2").exists())
 
     def test_download_file_resets_partial_when_resume_is_unsupported(self):
-        """服务器拒绝 Range 续传时应清理 .part 并从零重试，而不是永久卡在 416/33。"""
+        """aria2c 报告无法续传时清理 .part/.aria2 并从零重试。"""
         builder = self.load_builder()
         content = b"fresh-full-payload"
         seen_sizes = []
 
-        def fake_run(tool, executable, url, partial):
+        def fake_run(executable, url, partial):
             size = partial.stat().st_size if partial.exists() else 0
             seen_sizes.append(size)
             if len(seen_sizes) == 1:
-                return 33, 0, "HTTP server does not seem to support byte ranges. Cannot resume."
+                return 8, "Remote server did not support resume"
             partial.write_bytes(content)
-            return 0, 200, ""
+            return 0, ""
 
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
             partial = destination.with_name(destination.name + ".part")
+            control = Path(str(partial) + ".aria2")
             partial.parent.mkdir(parents=True)
             partial.write_bytes(b"stale-prefix")
-            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
-                with mock.patch.object(builder, "run_download_tool", side_effect=fake_run) as run_tool:
+            control.write_text("old-control", encoding="ascii")
+            with mock.patch.object(builder, "find_aria2_tool", return_value="/usr/bin/aria2c"):
+                with mock.patch.object(builder, "run_aria2_tool", side_effect=fake_run) as run_tool:
                     with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
                         with mock.patch.object(builder.time, "sleep"):
                             result = builder.download_file(
@@ -603,6 +603,7 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), content)
             self.assertEqual(seen_sizes, [len(b"stale-prefix"), 0])
             self.assertEqual(run_tool.call_count, 2)
+            self.assertFalse(control.exists())
 
     def test_download_file_does_not_retry_checksum_mismatch(self):
         """下载内容校验和不匹配属于完整性失败，不得通过重试掩盖并必须清理半成品。"""
@@ -610,14 +611,14 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         content = b"unexpected-payload"
         expected = hashlib.sha256(b"expected-payload").hexdigest()
 
-        def fake_run(tool, executable, url, partial):
+        def fake_run(executable, url, partial):
             partial.write_bytes(content)
-            return 0, 200, ""
+            return 0, ""
 
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "downloads" / "sdk.tar.zst"
-            with mock.patch.object(builder, "find_download_tool", return_value=("curl", "/bin/curl")):
-                with mock.patch.object(builder, "run_download_tool", side_effect=fake_run) as run_tool:
+            with mock.patch.object(builder, "find_aria2_tool", return_value="/usr/bin/aria2c"):
+                with mock.patch.object(builder, "run_aria2_tool", side_effect=fake_run) as run_tool:
                     with mock.patch.object(builder.time, "sleep") as sleep:
                         with self.assertRaises(builder.BuildFailure):
                             builder.download_file(
@@ -627,6 +628,7 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
             sleep.assert_not_called()
             self.assertFalse(destination.exists())
             self.assertFalse(destination.with_name(destination.name + ".part").exists())
+            self.assertFalse(Path(str(destination) + ".part.aria2").exists())
 
     def test_download_files_concurrently_uses_requested_parallelism(self):
         """并发预取必须同时运行多个下载任务，且每个任务只执行一次。"""

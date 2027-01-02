@@ -387,7 +387,7 @@ def parse_args(argv=None):
     parser.add_argument("--git-mirror", default=os.environ.get("OPENWRT_GIT_MIRROR", ""))
     parser.add_argument("--go-mirror", default=os.environ.get("OPENWRT_GO_MIRROR", builder.DEFAULT_GO_MIRROR))
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("OPENWRT_BUILD_JOBS", "0") or "0"), help="每个 SDK 构建的并行任务数，默认 CPU 核数")
-    parser.add_argument("--download-jobs", type=int, default=int(os.environ.get("GIWIFI_DOWNLOAD_JOBS") or builder.DEFAULT_DOWNLOAD_JOBS), help="并发预取 SDK 的数量，默认 4")
+    parser.add_argument("--download-jobs", type=int, default=int(os.environ.get("GIWIFI_DOWNLOAD_JOBS") or builder.DEFAULT_DOWNLOAD_JOBS), help="并发预取 SDK 的数量，默认 2；每个文件由 aria2c 再启用 8 条连接")
     parser.add_argument("--versions", nargs="+", default=list(builder.KNOWN_ARCH_SDKS), help="要构建的 OpenWrt SDK 版本")
     parser.add_argument("--arches", nargs="+", default=list(builder.ARCH_TARGETS), help="要构建的 ARCH_PACKAGES 列表")
     parser.add_argument("--skip-build", action="store_true", help="复用 --build-dir 中已通过 SDK 校验的导出，仅汇总/签名")

@@ -8,7 +8,7 @@ LuCI 管理界面及简体中文语言包，然后检查包格式、控制元数
 并实际运行包内编译出的静态 giwifi-portal 验证版本号。
 
 脚本只用于开发与 CI，不参与 OpenWrt 软件包构建本身；依赖 Linux、
-GNU make、tar+zstd、C 编译器及 OpenWrt SDK 自带工具链。
+GNU make、tar+zstd、C 编译器、aria2c 及 OpenWrt SDK 自带工具链。
 """
 import argparse
 import concurrent.futures
@@ -29,17 +29,18 @@ from pathlib import Path
 
 DEFAULT_SDK_BASE_URL = "https://downloads.openwrt.org/releases"
 DEFAULT_GO_MIRROR = "https://go.dev/dl"
-DEFAULT_DOWNLOAD_JOBS = 4
+DEFAULT_DOWNLOAD_JOBS = 2
 DOWNLOAD_MAX_ATTEMPTS = 30
 DOWNLOAD_MAX_STALLED_ATTEMPTS = 5
-DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 30
-DOWNLOAD_STALL_TIME_SECONDS = 60
-DOWNLOAD_MIN_SPEED_BYTES = 1024
+ARIA2_MAX_CONNECTIONS = 8
+ARIA2_MIN_SPLIT_SIZE = "1M"
+ARIA2_CONNECT_TIMEOUT_SECONDS = 30
+ARIA2_TIMEOUT_SECONDS = 60
+ARIA2_LOWEST_SPEED_LIMIT = "1K"
 DOWNLOAD_RETRY_DELAY_SECONDS = 2.0
 DOWNLOAD_MAX_RETRY_DELAY_SECONDS = 10.0
-CURL_RETRYABLE_EXIT_CODES = frozenset((5, 6, 7, 18, 28, 35, 52, 55, 56, 92))
-CURL_RESUME_ERROR_CODES = frozenset((33, 36))
-RETRYABLE_HTTP_STATUS = frozenset((408, 425, 429))
+ARIA2_RETRYABLE_EXIT_CODES = frozenset((2, 5, 6, 7, 19, 22, 29))
+ARIA2_RESUME_ERROR_CODES = frozenset((8, 10))
 TARGET = "x86_64"
 OUTPUT_MARKER = ".giwifi-package-output.json"
 
@@ -244,59 +245,42 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def is_retryable_http_status(status):
-    """判断 HTTP 状态码是否属于值得重试的瞬时服务端错误。"""
-    return status in RETRYABLE_HTTP_STATUS or 500 <= status <= 599
+def find_aria2_tool():
+    """查找 aria2c；缺失时明确失败，不再回退到 curl 或 wget。"""
+    executable = shutil.which("aria2c")
+    if not executable:
+        raise BuildFailure("缺少 aria2c，无法执行多线程断点续传下载")
+    return executable
 
 
-def find_download_tool():
-    """优先选择 curl，缺失时回退 wget；两者都不可用时明确失败。"""
-    for name in ("curl", "wget"):
-        executable = shutil.which(name)
-        if executable:
-            return name, executable
-    raise BuildFailure("缺少 curl 或 wget，无法下载 OpenWrt SDK 与 Go 工具链")
-
-
-def run_download_tool(tool, executable, url, destination):
-    """调用 curl/wget 执行一次可续传下载，返回退出码、HTTP 状态和诊断文本。"""
-    destination = str(destination)
-    if tool == "curl":
-        command = [
-            executable,
-            "--fail",
-            "--location",
-            "--silent",
-            "--show-error",
-            "--connect-timeout",
-            str(DOWNLOAD_CONNECT_TIMEOUT_SECONDS),
-            "--speed-limit",
-            str(DOWNLOAD_MIN_SPEED_BYTES),
-            "--speed-time",
-            str(DOWNLOAD_STALL_TIME_SECONDS),
-            "--continue-at",
-            "-",
-            "--output",
-            destination,
-            "--write-out",
-            "%{http_code}",
-            "--url",
-            url,
-        ]
-    else:
-        command = [
-            executable,
-            "--continue",
-            "--output-document",
-            destination,
-            "--timeout",
-            str(DOWNLOAD_STALL_TIME_SECONDS),
-            "--tries",
-            "1",
-            "--server-response",
-            "--no-verbose",
-            url,
-        ]
+def run_aria2_tool(executable, url, destination):
+    """调用 aria2c 对单个文件执行多连接下载或续传，返回退出码与诊断文本。"""
+    destination = Path(destination)
+    command = [
+        executable,
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--continue=true",
+        "--max-concurrent-downloads=1",
+        "--split=%d" % ARIA2_MAX_CONNECTIONS,
+        "--max-connection-per-server=%d" % ARIA2_MAX_CONNECTIONS,
+        "--min-split-size=%s" % ARIA2_MIN_SPLIT_SIZE,
+        "--max-tries=1",
+        "--retry-wait=0",
+        "--connect-timeout=%d" % ARIA2_CONNECT_TIMEOUT_SECONDS,
+        "--timeout=%d" % ARIA2_TIMEOUT_SECONDS,
+        "--lowest-speed-limit=%s" % ARIA2_LOWEST_SPEED_LIMIT,
+        "--file-allocation=none",
+        "--summary-interval=0",
+        "--download-result=hide",
+        "--console-log-level=warn",
+        "--user-agent=giwifi-openwrt-package-test/1.0",
+        "--dir",
+        str(destination.parent),
+        "--out",
+        destination.name,
+        url,
+    ]
     proc = subprocess.run(
         command,
         stdout=subprocess.PIPE,
@@ -305,30 +289,17 @@ def run_download_tool(tool, executable, url, destination):
         encoding="utf-8",
         errors="replace",
     )
-    http_status = None
-    if tool == "curl":
-        matches = re.findall(r"\b([0-9]{3})\b", (proc.stdout or "").strip())
-        if matches:
-            http_status = int(matches[-1])
-    else:
-        matches = re.findall(r"HTTP/\S+\s+([0-9]{3})", proc.stderr or "")
-        if matches:
-            http_status = int(matches[-1])
     diagnostic = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
-    return proc.returncode, http_status, diagnostic
+    return proc.returncode, diagnostic
 
 
-def is_retryable_tool_result(tool, returncode, http_status, diagnostic):
-    """根据 curl/wget 退出码与 HTTP 状态判断本次下载失败是否可重试。"""
-    if http_status is not None and http_status >= 400:
-        return is_retryable_http_status(http_status)
-    if tool == "curl":
-        return returncode in CURL_RETRYABLE_EXIT_CODES
-    return returncode in (4, 8)
+def is_retryable_aria2_exit(returncode):
+    """判断 aria2c 退出码是否属于可通过续传重试的瞬时故障。"""
+    return returncode in ARIA2_RETRYABLE_EXIT_CODES
 
 
 def download_file(url, destination, expected_sha256):
-    """使用 curl/wget 断点续传下载并校验 SHA256，按进展动态管理重试预算。"""
+    """使用 aria2c 多线程断点续传并校验 SHA256，按进展动态管理重试预算。"""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.is_file():
@@ -339,17 +310,20 @@ def download_file(url, destination, expected_sha256):
         log("现有下载校验不符，重新下载: %s" % destination.name)
         destination.unlink()
     partial = destination.with_name(destination.name + ".part")
+    control = Path(str(partial) + ".aria2")
     if partial.is_file() and sha256_file(partial) == expected_sha256:
+        if control.exists():
+            control.unlink()
         os.replace(partial, destination)
         log("复用已完成的断点文件并校验通过: %s" % destination.name)
         return destination
-    tool, executable = find_download_tool()
-    log("使用 %s 下载 %s" % (tool, url))
+    aria2 = find_aria2_tool()
+    log("使用 aria2c 下载（%d 连接）%s" % (ARIA2_MAX_CONNECTIONS, url))
     stalled_attempts = 0
     try:
         for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
             attempt_start_offset = partial.stat().st_size if partial.exists() else 0
-            returncode, http_status, diagnostic = run_download_tool(tool, executable, url, partial)
+            returncode, diagnostic = run_aria2_tool(aria2, url, partial)
             if returncode == 0:
                 actual = sha256_file(partial) if partial.is_file() else ""
                 if actual != expected_sha256:
@@ -357,10 +331,12 @@ def download_file(url, destination, expected_sha256):
                         "SHA256 不匹配: %s\n实际: %s\n期望: %s"
                         % (destination.name, actual or "<文件不存在>", expected_sha256)
                     )
+                if control.exists():
+                    control.unlink()
                 os.replace(partial, destination)
                 log(
-                    "下载并校验通过: %s（%.1f MiB，%s）"
-                    % (destination.name, destination.stat().st_size / (1024.0 * 1024.0), tool)
+                    "下载并校验通过: %s（%.1f MiB，aria2c）"
+                    % (destination.name, destination.stat().st_size / (1024.0 * 1024.0))
                 )
                 return destination
 
@@ -368,47 +344,40 @@ def download_file(url, destination, expected_sha256):
             resume_unsupported = (
                 attempt_start_offset > 0
                 and (
-                    (tool == "curl" and returncode in CURL_RESUME_ERROR_CODES)
-                    or "does not support" in diagnostic.lower()
+                    returncode in ARIA2_RESUME_ERROR_CODES
+                    or "does not support resume" in diagnostic.lower()
                     or "cannot resume" in diagnostic.lower()
                 )
             )
-            if resume_unsupported and partial.exists():
-                partial.unlink()
+            if resume_unsupported:
+                for path in (partial, control):
+                    if path.exists():
+                        path.unlink()
                 retained = 0
             made_progress = retained > attempt_start_offset
             if made_progress:
                 stalled_attempts = 0
             else:
                 stalled_attempts += 1
-            retryable = resume_unsupported or is_retryable_tool_result(
-                tool, returncode, http_status, diagnostic
-            )
+            retryable = resume_unsupported or is_retryable_aria2_exit(returncode)
             if (
                 not retryable
                 or attempt >= DOWNLOAD_MAX_ATTEMPTS
                 or stalled_attempts >= DOWNLOAD_MAX_STALLED_ATTEMPTS
             ):
-                detail = diagnostic[-500:] if diagnostic else "无工具诊断输出"
+                detail = diagnostic[-500:] if diagnostic else "无 aria2c 诊断输出"
                 raise BuildFailure(
-                    "下载失败: %s（%s 退出码 %d，HTTP %s，已保留 %d 字节）\n%s"
-                    % (
-                        destination.name,
-                        tool,
-                        returncode,
-                        http_status if http_status is not None else "无",
-                        retained,
-                        detail,
-                    )
+                    "下载失败: %s（aria2c 退出码 %d，已保留 %d 字节）\n%s"
+                    % (destination.name, returncode, retained, detail)
                 )
             delay = min(
                 DOWNLOAD_RETRY_DELAY_SECONDS * max(1, stalled_attempts),
                 DOWNLOAD_MAX_RETRY_DELAY_SECONDS,
             )
             reason = (
-                "服务器不支持断点续传，已清理 .part 将从零重试"
+                "断点续传不受支持，已清理 .part/.aria2 将从零重试"
                 if resume_unsupported
-                else "%s HTTP %s" % (tool, http_status if http_status is not None else "无")
+                else "aria2c 退出码 %d" % returncode
             )
             log(
                 "下载中断（第 %d/%d 次，连续无进展 %d/%d）: %s；"
@@ -427,8 +396,9 @@ def download_file(url, destination, expected_sha256):
             time.sleep(delay)
         raise BuildFailure("下载尝试次数耗尽: %s" % url)
     finally:
-        if partial.exists():
-            partial.unlink()
+        for path in (partial, control):
+            if path.exists():
+                path.unlink()
 
 
 def download_files_concurrently(specs, jobs):
