@@ -198,6 +198,13 @@ def log(message):
         print("[openwrt-test] %s" % message, flush=True)
 
 
+def write_utf8_lf(path, content):
+    """以 UTF-8 与 LF 写入文本，兼容官方 SDK 镜像内较旧的 Python 3。"""
+    path = Path(path)
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(content)
+
+
 def run_logged(command, cwd, log_path, env=None, quiet=False):
     """执行命令并把完整输出写入日志；失败时打印末尾内容便于定位。
 
@@ -507,7 +514,7 @@ def extract_sdk(archive, sdk_dir, sdk_file, log_path):
     finally:
         if extract_dir.exists():
             shutil.rmtree(extract_dir)
-    marker.write_text(expected, encoding="utf-8")
+    write_utf8_lf(marker, expected)
     log("SDK 解压完成: %s" % sdk_dir)
     return sdk_dir
 
@@ -534,7 +541,7 @@ def write_feeds_conf(sdk_dir, git_mirror):
         selected.append(line)
     if len(selected) != 3:
         raise BuildFailure("无法从 feeds.conf.default 解析 base/packages/luci 三个 feed")
-    (sdk_dir / "feeds.conf").write_text("\n".join(selected) + "\n", encoding="utf-8", newline="\n")
+    write_utf8_lf(sdk_dir / "feeds.conf", "\n".join(selected) + "\n")
     log("feeds.conf 已写入（base、packages、luci，国内镜像前缀: %s）" % (git_mirror or "无，直连 GitHub"))
 
 
@@ -580,7 +587,7 @@ def prepare_feeds(sdk_dir, log_dir, env):
     )
     if not installed_ready:
         raise BuildFailure("feeds 安装后仍缺少基础包/Go/LuCI 定义（检查 feeds 源是否完整）")
-    marker.write_text("base packages luci\n", encoding="utf-8")
+    write_utf8_lf(marker, "base packages luci\n")
     log("OpenWrt feeds 更新并安装完成")
 
 
@@ -648,7 +655,7 @@ def prefetch_go_toolchain(sdk_dir, go_mirror, cache_dir, log_dir):
     )
     if not go_bin.is_file():
         raise BuildFailure("Go 工具链解压异常：缺少 bin/go")
-    marker.write_text(filename + "\n", encoding="utf-8")
+    write_utf8_lf(marker, filename + "\n")
     run_logged([go_bin, "version"], cwd=cache_dir, log_path=log_dir / "go-toolchain-version.log")
     log("Go %s 预编译工具链就绪（来自 %s）" % (version, go_mirror))
     return go_bin
@@ -685,7 +692,7 @@ def prepare_build_config(sdk_dir, log_dir, env):
             continue
         output.append(line)
     rendered = "\n".join(output) + "\n"
-    (sdk_dir / ".config").write_text(rendered, encoding="utf-8", newline="\n")
+    write_utf8_lf(sdk_dir / ".config", rendered)
     run_logged(["make", "oldconfig"], cwd=sdk_dir, log_path=log_dir / "oldconfig-project.log", env=env, quiet=True)
     final = (sdk_dir / ".config").read_text(encoding="utf-8", errors="replace")
     for package in PROJECT_PACKAGES:
@@ -761,7 +768,7 @@ def enable_github_api_auth(sdk_dir, env):
         if text.count(anchor) != 1:
             raise BuildFailure("无法识别 SDK 的 GitHub API 请求头，拒绝盲目修改下载脚本")
         addition = anchor + "            # GIWIFI_GITHUB_AUTH：运行器令牌仅从环境读取，避免写死或泄露到日志。\n            'Authorization': 'Bearer ' + os.environ.get('GITHUB_TOKEN', ''),\n"
-        script.write_text(text.replace(anchor, addition, 1), encoding="utf-8", newline="\n")
+        write_utf8_lf(script, text.replace(anchor, addition, 1))
     log("已为 SDK 的 GitHub API 归档下载启用运行器令牌认证")
     return True
 
@@ -1138,7 +1145,7 @@ def publish_package_directory(output_dir, labeled_packages, version, release, ex
             exported.append(destination)
             log("导出软件包: %s（%.1f KiB）" % (destination.name, destination.stat().st_size / 1024.0))
         marker = staging / OUTPUT_MARKER
-        marker.write_text(json.dumps({"generator": "giwifi-openwrt-packages", "format": extension, "version": version, "release": release, "arch": target}, ensure_ascii=False) + "\n", encoding="utf-8")
+        write_utf8_lf(marker, json.dumps({"generator": "giwifi-openwrt-packages", "format": extension, "version": version, "release": release, "arch": target}, ensure_ascii=False) + "\n")
         if output_dir.exists():
             backup = output_dir.with_name(".%s.old-%d" % (output_dir.name, os.getpid()))
             if backup.exists():
