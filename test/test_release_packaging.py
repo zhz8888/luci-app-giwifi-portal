@@ -634,6 +634,22 @@ class ReleaseAssetBuilderTest(unittest.TestCase):
             "ghcr.io/openwrt/sdk:x86_64-25.12.7",
         )
 
+    def test_docker_pull_retries_transient_connection_failures(self):
+        """GHCR 拉取连接重置后应保留缓存并重试，成功前不得执行容器构建。"""
+        image = "ghcr.io/openwrt/sdk:arm_cortex-a7_neon-vfpv4-24.10.8"
+        results = [
+            subprocess.CompletedProcess([], 1),
+            subprocess.CompletedProcess([], 1),
+            subprocess.CompletedProcess([], 0),
+        ]
+        with mock.patch.object(self.builder.subprocess, "run", side_effect=results) as run:
+            with mock.patch.object(self.builder.time, "sleep") as sleep:
+                self.builder.pull_sdk_image(image)
+        self.assertEqual(run.call_count, 3)
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0], ["docker", "pull", "--platform", "linux/amd64", image])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [3.0, 6.0])
+
     def test_source_zip_is_deterministic_and_excludes_local_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"

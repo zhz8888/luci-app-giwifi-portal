@@ -117,7 +117,15 @@ jobs:
           cache_dir="$HOME/.cache/giwifi-openwrt-sdk"
           host_parent="$cache_dir/sdk-25.12.7/staging_dir"
           mkdir -p "$cache_dir"
-          docker pull --platform linux/amd64 "$image"
+          for attempt in 1 2 3 4 5; do
+            if docker pull --platform linux/amd64 "$image"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 3))
+          done
           rm -rf "$host_parent/host"
           mkdir -p "$host_parent"
           cid=$(docker create --platform linux/amd64 "$image")

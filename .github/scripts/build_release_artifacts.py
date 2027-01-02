@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -33,6 +34,9 @@ RELEASE_MARKER = ".giwifi-release-artifacts.json"
 APK_PUBLIC_KEY_ASSET = "giwifi-apk-public-key.pem"
 OPKG_PUBLIC_KEY_ASSET = "giwifi-opkg-key-build.pub"
 SIGN_SCRIPT = ROOT_DIR / "scripts" / "sign_openwrt.py"
+DOCKER_PULL_MAX_ATTEMPTS = 5
+DOCKER_PULL_RETRY_DELAY_SECONDS = 3.0
+DOCKER_PULL_MAX_RETRY_DELAY_SECONDS = 15.0
 
 # 源码包只收开发/运行/构建源文件，不携带本机 dist/、.agents/、缓存或未跟踪迁移计划。
 SOURCE_FILES = (
@@ -197,13 +201,27 @@ def docker_sdk_build_command(args, version, arch, output_dir):
     return image, command
 
 
+def pull_sdk_image(image):
+    """拉取官方 SDK 镜像；对 GHCR 连接重置等瞬时错误保留已下载层并重试。"""
+    for attempt in range(1, DOCKER_PULL_MAX_ATTEMPTS + 1):
+        log("拉取官方 SDK 镜像（第 %d/%d 次）: %s" % (attempt, DOCKER_PULL_MAX_ATTEMPTS, image))
+        proc = subprocess.run(["docker", "pull", "--platform", "linux/amd64", image])
+        if proc.returncode == 0:
+            return
+        if attempt >= DOCKER_PULL_MAX_ATTEMPTS:
+            raise ReleaseFailure("官方 SDK 镜像拉取失败（退出码 %d）: %s" % (proc.returncode, image))
+        delay = min(
+            DOCKER_PULL_RETRY_DELAY_SECONDS * attempt,
+            DOCKER_PULL_MAX_RETRY_DELAY_SECONDS,
+        )
+        log("镜像拉取中断（退出码 %d），%.1f 秒后重试；Docker 会复用已下载层" % (proc.returncode, delay))
+        time.sleep(delay)
+
+
 def run_build_for_arch(args, version, arch, output_dir):
     """拉取官方 SDK 镜像并在容器内完成该版本/架构的构建与校验。"""
     image, command = docker_sdk_build_command(args, version, arch, output_dir)
-    log("拉取官方 SDK 镜像: %s" % image)
-    proc = subprocess.run(["docker", "pull", "--platform", "linux/amd64", image])
-    if proc.returncode != 0:
-        raise ReleaseFailure("官方 SDK 镜像拉取失败（退出码 %d）: %s" % (proc.returncode, image))
+    pull_sdk_image(image)
     log("在官方 SDK 容器内构建 OpenWrt %s / %s -> %s" % (version, arch, output_dir))
     try:
         proc = subprocess.run(command)
