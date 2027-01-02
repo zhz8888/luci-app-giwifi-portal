@@ -923,6 +923,19 @@ def _run_apk_tool(args, what):
     return proc.stdout
 
 
+def apk_add_command(apk_tool, root, target, dummy_files, paths, is_root=None):
+    """构造临时空根安装命令；root 用户下禁止向 apk 传递 --usermode。"""
+    if is_root is None:
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    command = [apk_tool, "add", "--root", root, "--initdb"]
+    if not is_root:
+        command.append("--usermode")
+    command += [
+        "--allow-untrusted", "--no-network", "--no-cache", "--arch", target, "--no-scripts",
+    ] + list(dummy_files) + list(paths)
+    return command
+
+
 def read_apk_packages(paths, apk_tool, target=TARGET):
     """用 SDK 自带 apk-tools 3 校验并读取真实 APK v3 软件包。
 
@@ -952,11 +965,8 @@ def read_apk_packages(paths, apk_tool, target=TARGET):
             )
             dummy_files.append(dummy)
         root = temp / "root"
-        _run_apk_tool(
-            [apk_tool, "add", "--root", root, "--initdb", "--usermode", "--allow-untrusted", "--no-network",
-             "--no-cache", "--arch", target, "--no-scripts"] + dummy_files + paths,
-            "apk add 到临时校验根",
-        )
+        add_command = apk_add_command(apk_tool, root, target, dummy_files, paths)
+        _run_apk_tool(add_command, "apk add 到临时校验根")
         names = ["giwifi-portal", "luci-app-giwifi-portal", "luci-i18n-giwifi-portal-zh-cn"]
         info_raw = _run_apk_tool(
             [apk_tool, "--root", root, "--allow-untrusted", "--no-network", "--no-cache", "--arch", target,

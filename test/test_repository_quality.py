@@ -389,6 +389,29 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
                 ],
             )
 
+    def test_apk_add_command_omits_usermode_for_root_container(self):
+        """root 容器中不得向 apk add 传递 --usermode，非 root 环境仍保留该参数。"""
+        builder = self.load_builder()
+        root_command = builder.apk_add_command(
+            "/builder/staging_dir/host/bin/apk",
+            Path("/tmp/root"),
+            "x86_64",
+            [Path("stub.apk")],
+            [Path("package.apk")],
+            is_root=True,
+        )
+        self.assertNotIn("--usermode", root_command)
+        self.assertIn("--initdb", root_command)
+        non_root_command = builder.apk_add_command(
+            "/builder/staging_dir/host/bin/apk",
+            Path("/tmp/root"),
+            "x86_64",
+            [Path("stub.apk")],
+            [Path("package.apk")],
+            is_root=False,
+        )
+        self.assertIn("--usermode", non_root_command)
+
     def test_run_logged_writes_non_empty_metadata_for_silent_commands(self):
         """成功但没有输出的静默命令也必须留下包含命令、目录、退出码和耗时的非空日志。"""
         builder = self.load_builder()
