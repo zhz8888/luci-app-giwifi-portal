@@ -110,6 +110,23 @@ jobs:
           chmod 600 "$key_root/apk/private-key.pem" "$key_root/opkg/key-build"
           openssl pkey -in "$key_root/apk/private-key.pem" -noout >/dev/null
 
+      - name: Prepare official SDK signing tools
+        run: |
+          set -euo pipefail
+          image="ghcr.io/openwrt/sdk:x86_64-25.12.7"
+          cache_dir="$HOME/.cache/giwifi-openwrt-sdk"
+          host_parent="$cache_dir/sdk-25.12.7/staging_dir"
+          mkdir -p "$cache_dir"
+          docker pull --platform linux/amd64 "$image"
+          rm -rf "$host_parent/host"
+          mkdir -p "$host_parent"
+          cid=$(docker create --platform linux/amd64 "$image")
+          docker cp "$cid:/builder/staging_dir/host" "$host_parent/host"
+          docker rm "$cid"
+          docker image rm "$image"
+          test -x "$host_parent/host/bin/apk"
+          test -x "$host_parent/host/bin/usign"
+
       - name: Build, sign and verify all architectures
         run: |
           set -euo pipefail

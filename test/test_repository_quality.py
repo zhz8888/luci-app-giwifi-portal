@@ -273,7 +273,7 @@ class RepositoryYamlTest(unittest.TestCase):
             ("go-test", "Run Go race detector", 'CGO_ENABLED=1 go test -race ./... -count=1 2>&1 | tee "$log_dir/race.log"'),
             ("go-test", "Build native binary with scripts/build.py", 'python3 scripts/build.py build 2>&1 | tee "$log_dir/build.log"'),
             ("cross-build", "Cross-compile static ELF with scripts/build.py", 'python3 scripts/build.py build 2>&1 | tee "$log_dir/build.log"'),
-            ("openwrt-packages", "Build and verify OpenWrt packages", 'python3 .github/scripts/test_openwrt_packages.py --version "${{ matrix.version }}" 2>&1 | tee "$log_dir/test_openwrt_packages.log"'),
+            ("openwrt-packages", "Build and verify OpenWrt packages", '2>&1 | tee "$log_dir/test_openwrt_packages.log"'),
         )
         for job_id, step_name, tee_command in tee_commands:
             steps = {step["name"]: step for step in jobs[job_id]["steps"]}
@@ -345,8 +345,14 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
         self.assertEqual(job["timeout-minutes"], 75)
         self.assertIs(job["strategy"]["fail-fast"], False)
         steps = {step["name"]: step for step in job["steps"]}
+        prefetch = steps["Prefetch Go toolchains with aria2"]
+        self.assertIn("--prefetch-go", prefetch["run"])
         build = steps["Build and verify OpenWrt packages"]
-        self.assertIn("python3 .github/scripts/test_openwrt_packages.py --version", build["run"])
+        self.assertIn("ghcr.io/openwrt/sdk:x86_64-${{ matrix.version }}", build["run"])
+        self.assertIn("docker run", build["run"])
+        self.assertIn("python3 /workspace/.github/scripts/test_openwrt_packages.py", build["run"])
+        self.assertIn("--sdk-dir /builder", build["run"])
+        self.assertIn('docker cp "$cid:/builder/staging_dir/host"', build["run"])
         upload = steps["Upload OpenWrt packages"]
         self.assertEqual(upload["uses"], "actions/upload-artifact@v7")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
@@ -360,6 +366,28 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
             self.assertRegex(builder.PREBUILT_GO_SHA256[go_version], r"^[0-9a-f]{64}$")
         self.assertIn(".github/scripts/test_openwrt_packages.py",
                       next(line for line in doc["jobs"]["go-test"]["steps"] if "py_compile" in str(line.get("run", "")))["run"])
+
+    def test_prefetch_go_archives_uses_concurrent_aria2_specs(self):
+        """Go 工具链预取应把两个固定校验值交给 aria2 并发下载器。"""
+        builder = self.load_builder()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(
+                builder,
+                "download_files_concurrently",
+                return_value=[Path("one"), Path("two")],
+            ) as concurrent:
+                result = builder.prefetch_go_archives("https://go.dev/dl", Path(tmp))
+            specs, jobs = concurrent.call_args.args
+            self.assertEqual(len(result), 2)
+            self.assertEqual(jobs, 2)
+            self.assertEqual(len(specs), 2)
+            self.assertEqual(
+                [(Path(item[1]).name, item[2]) for item in specs],
+                [
+                    ("go1.23.12.linux-amd64.tar.gz", builder.PREBUILT_GO_SHA256["1.23.12"]),
+                    ("go1.26.12.linux-amd64.tar.gz", builder.PREBUILT_GO_SHA256["1.26.12"]),
+                ],
+            )
 
     def test_run_logged_writes_non_empty_metadata_for_silent_commands(self):
         """成功但没有输出的静默命令也必须留下包含命令、目录、退出码和耗时的非空日志。"""

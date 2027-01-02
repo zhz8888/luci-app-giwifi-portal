@@ -165,12 +165,40 @@ jobs:
           sudo apt-get install -y --no-install-recommends aria2
           aria2c --version | head -n 1
 
+      - name: Prefetch Go toolchains with aria2
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/test_openwrt_packages.py \
+            --cache-dir "$HOME/.cache/giwifi-openwrt-sdk" \
+            --prefetch-go
+
       - name: Build and verify OpenWrt packages
         run: |
           set -euo pipefail
           log_dir="dist/ci-logs/openwrt-packages/${{ matrix.version }}"
-          mkdir -p "$log_dir"
-          python3 .github/scripts/test_openwrt_packages.py --version "${{ matrix.version }}" 2>&1 | tee "$log_dir/test_openwrt_packages.log"
+          cache_dir="$HOME/.cache/giwifi-openwrt-sdk"
+          image="ghcr.io/openwrt/sdk:x86_64-${{ matrix.version }}"
+          mkdir -p "$log_dir" "$cache_dir" "$PWD/dist/openwrt-packages"
+          docker pull --platform linux/amd64 "$image"
+          docker run --rm --platform linux/amd64 --user 0:0 \
+            -e GITHUB_TOKEN -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$PWD:/workspace:ro" \
+            -v "$cache_dir:/cache" \
+            -v "$PWD/dist/openwrt-packages:/artifacts" \
+            "$image" \
+            python3 /workspace/.github/scripts/test_openwrt_packages.py \
+              --version "${{ matrix.version }}" --arch x86_64 \
+              --sdk-dir /builder --cache-dir /cache --repo-root /workspace \
+              --output-dir "/artifacts/${{ matrix.version }}" \
+            2>&1 | tee "$log_dir/test_openwrt_packages.log"
+
+          host_parent="$cache_dir/sdk-${{ matrix.version }}/staging_dir"
+          rm -rf "$host_parent/host"
+          mkdir -p "$host_parent"
+          cid=$(docker create --platform linux/amd64 "$image")
+          docker cp "$cid:/builder/staging_dir/host" "$host_parent/host"
+          docker rm "$cid"
+          docker image rm "$image"
 
       - name: Collect OpenWrt SDK build logs
         if: always()

@@ -569,40 +569,70 @@ class ReleaseAssetBuilderTest(unittest.TestCase):
     def setUpClass(cls):
         cls.builder = load_module("giwifi_release_assets", ROOT / ".github" / "scripts" / "build_release_artifacts.py")
 
-    def test_release_prefetch_skips_ready_sdks_and_runs_parallel_download(self):
-        """Release 预取应跳过已解压架构，并把其余 SDK 规格交给并发下载器。"""
+    def test_release_build_uses_official_sdk_container(self):
+        """Release 构建应拉取官方 GHCR SDK 镜像并挂载仓库、缓存与输出后运行脚本。"""
         with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            cache = root / "cache"
+            build = root / "build"
+            repo.mkdir()
+            build.mkdir()
             args = SimpleNamespace(
-                cache_dir=Path(tmp) / "cache",
-                sdk_base_url="https://mirror.example/openwrt/releases",
-                arches=["x86_64", "aarch64_generic"],
-                download_jobs=3,
+                repo_root=repo,
+                cache_dir=cache,
+                build_dir=build,
+                jobs=4,
+                git_mirror="",
+                go_mirror="https://go.dev/dl",
             )
-            ready_dir = self.builder.builder.sdk_cache_dir(args.cache_dir, "24.10.8", "x86_64")
-            with mock.patch.object(
-                self.builder.builder,
-                "sdk_is_ready",
-                side_effect=lambda sdk_dir, sdk_file: sdk_dir == ready_dir,
-            ):
-                with mock.patch.object(self.builder.builder, "download_files_concurrently") as concurrent:
-                    self.builder.prefetch_sdk_archives(args, "24.10.8")
-            specs, jobs = concurrent.call_args.args
-            self.assertEqual(jobs, 3)
-            self.assertEqual(len(specs), 1)
-            url, destination, expected_sha256, label = specs[0]
-            image = self.builder.builder.KNOWN_ARCH_SDKS["24.10.8"]["aarch64_generic"]
-            self.assertEqual(
-                url,
-                "https://mirror.example/openwrt/releases/24.10.8/targets/armsr/armv8/" + image["file"],
-            )
-            self.assertEqual(destination, args.cache_dir / "downloads" / image["file"])
-            self.assertEqual(expected_sha256, image["sha256"])
-            self.assertEqual(label, "24.10.8/aarch64_generic")
+            output_dir = build / "24.10.8" / "aarch64_generic"
+            calls = []
 
-    def test_release_rejects_non_positive_download_jobs(self):
-        """--download-jobs 小于 1 时必须拒绝，避免 ThreadPoolExecutor 无效配置。"""
-        with self.assertRaises(ValueError):
-            self.builder.parse_args(["--download-jobs", "0"])
+            def fake_run(command, **kwargs):
+                calls.append((list(command), kwargs))
+                return subprocess.CompletedProcess(command, 0)
+
+            with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}, clear=False):
+                with mock.patch.object(self.builder.subprocess, "run", side_effect=fake_run):
+                    self.builder.run_build_for_arch(args, "24.10.8", "aarch64_generic", output_dir)
+
+            self.assertEqual(len(calls), 3)
+            pull, run, cleanup = [item[0] for item in calls]
+            image = "ghcr.io/openwrt/sdk:aarch64_generic-24.10.8"
+            self.assertEqual(pull, ["docker", "pull", "--platform", "linux/amd64", image])
+            self.assertEqual(run[:8], ["docker", "run", "--rm", "--platform", "linux/amd64", "--user", "0:0", "-e"])
+            self.assertIn("PYTHONDONTWRITEBYTECODE=1", run)
+            self.assertIn("GITHUB_TOKEN", run)
+            for mount in (
+                "%s:/workspace:ro" % repo,
+                "%s:/cache" % cache,
+                "%s:/artifacts" % build,
+            ):
+                self.assertIn(mount, run)
+            self.assertIn(image, run)
+            script_index = run.index("/workspace/.github/scripts/test_openwrt_packages.py")
+            script_args = run[script_index + 1:]
+            self.assertEqual(script_args[script_args.index("--sdk-dir") + 1], "/builder")
+            self.assertEqual(script_args[script_args.index("--version") + 1], "24.10.8")
+            self.assertEqual(script_args[script_args.index("--arch") + 1], "aarch64_generic")
+            self.assertEqual(
+                script_args[script_args.index("--output-dir") + 1],
+                "/artifacts/24.10.8/aarch64_generic",
+            )
+            self.assertEqual(cleanup, ["docker", "image", "rm", image])
+
+    def test_official_sdk_image_tag_format(self):
+        """官方镜像 tag 必须由架构与 SDK 版本直接组成。"""
+        tool = self.builder.builder
+        self.assertEqual(
+            tool.official_sdk_image("24.10.8", "aarch64_cortex-a53"),
+            "ghcr.io/openwrt/sdk:aarch64_cortex-a53-24.10.8",
+        )
+        self.assertEqual(
+            tool.official_sdk_image("25.12.7", "x86_64"),
+            "ghcr.io/openwrt/sdk:x86_64-25.12.7",
+        )
 
     def test_source_zip_is_deterministic_and_excludes_local_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:

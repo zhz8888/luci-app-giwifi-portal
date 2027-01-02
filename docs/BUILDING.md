@@ -153,9 +153,9 @@ GitHub Release 由独立的 `.github/workflows/release.yml` 在推送 `v*` 标�
 
 ### 4.1 OpenWrt 软件包完整构建校验
 
-[.github/scripts/test_openwrt_packages.py](../.github/scripts/test_openwrt_packages.py) 在真实官方 SDK 中完成全链路打包（需要 Linux x86_64、GNU make、C 编译器、`tar`+`zstd`、aria2、Python 3、网络与数 GB 缓存空间）：
+[.github/scripts/test_openwrt_packages.py](../.github/scripts/test_openwrt_packages.py) 在真实官方 SDK 中完成全链路打包；CI 与 Release 默认在 OpenWrt 官方 Docker SDK 镜像内执行（需要 Docker、aria2、Python 3、网络与数 GB 缓存空间）：
 
-1. 按内置的版本/SHA256 表下载并校验 SDK，解压到 `~/.cache/giwifi-openwrt-sdk/`；下载使用 `aria2c` 多连接分段传输，默认 `--split=8 --max-connection-per-server=8 --min-split-size=1M`，通过 `.part` 与 `.aria2` 控制文件断点续传（服务器不支持时清理后从零重下）；aria2c 每次只执行一个传输尝试，由 Python 外层管理最多 30 次重试，本次尝试取得新字节就重置连续无进展计数，连续 5 次无字节进展才停止，退避封顶 10 秒，并启用连接超时与低速中止；只有完整下载且 SHA256 校验通过后才原子替换缓存文件，校验和不匹配不会重试。Release 汇总脚本会按 SDK 版本并发预取全部目标架构，默认并发 2 个文件（合计最多约 16 条下载连接），可用 `--download-jobs` 或 `GIWIFI_DOWNLOAD_JOBS` 调整；构建成功并解压后删除对应 SDK 归档以释放磁盘。支持用 `--sdk-base-url` 或 `OPENWRT_SDK_BASE_URL` 指向国内镜像（例如北京大学 `https://mirrors.pku.edu.cn/openwrt/releases`、清华 TUNA `https://mirrors.tuna.tsinghua.edu.cn/openwrt/releases`）；
+1. 从 OpenWrt 官方 GHCR 仓库拉取精确版本镜像 `ghcr.io/openwrt/sdk:<ARCH_PACKAGES>-<SDK版本>`（例如 `x86_64-24.10.8`、`aarch64_cortex-a53-25.12.7`）；精确版本镜像在构建时已执行 `setup.sh` 并把 SDK 解压在 `/builder`。CI 与 Release 使用 `docker run --platform linux/amd64` 挂载只读仓库 `/workspace`、共享缓存 `/cache` 和构建输出 `/artifacts`，再以 `--sdk-dir /builder` 运行 `test_openwrt_packages.py`，因此不再从 `downloads.openwrt.org` 下载约 200–300 MiB 的 SDK 大文件。宿主机仅用 aria2 预取两个版本的预编译 Go 工具链：每次 8 连接分片、`.aria2` 控制文件续传、最多 30 次尝试、连续 5 次无进展停止、退避封顶 10 秒，完整 SHA256 校验通过后缓存到 `/cache/go`。非容器直接运行模式仍保留 `aria2c` SDK 下载与断点续传能力，并支持用 `--sdk-base-url` 或 `OPENWRT_SDK_BASE_URL` 指定镜像；
 2. 只保留 `base`、`packages`、`luci` 三个 feed 并固定到 SDK 默认提交；默认走 GitHub 官方镜像，可用 `--git-mirror` 或 `OPENWRT_GIT_MIRROR` 指定国内加速前缀（例如 `https://gh-proxy.com/`）；
 3. 按 `packages` feed 的 golang 元数据解析当前 SDK 默认 Go 版本（24.10 为 1.23.12、25.12 为 1.26.12），从官方或国内镜像下载对应的**预编译 Linux amd64 Go 工具链**并做 SHA256 校验；跳过 OpenWrt feed 中耗时十几分钟的 Go 源码级联编译。默认官方 Go 源，可用 `--go-mirror` 或 `OPENWRT_GO_MIRROR` 切换国内镜像（例如 `https://mirrors.aliyun.com/golang`）；
 4. 将后端源码与 LuCI 包分别暂存到 SDK 的 `package/giwifi-portal` 与 `package/luci-app-giwifi-portal`（避免嵌套重复包定义），从 SDK 默认配置派生最小项目配置：只选中 `giwifi-portal`、`luci-app-giwifi-portal`、`luci-i18n-giwifi-portal-zh-cn` 与必需依赖，并关闭全量包/内核模块构建；

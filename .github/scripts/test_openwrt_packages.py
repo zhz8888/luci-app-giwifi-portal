@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 DEFAULT_SDK_BASE_URL = "https://downloads.openwrt.org/releases"
+OPENWRT_SDK_IMAGE_REPO = "ghcr.io/openwrt/sdk"
 DEFAULT_GO_MIRROR = "https://go.dev/dl"
 DEFAULT_DOWNLOAD_JOBS = 2
 DOWNLOAD_MAX_ATTEMPTS = 30
@@ -399,6 +400,26 @@ def download_file(url, destination, expected_sha256):
         for path in (partial, control):
             if path.exists():
                 path.unlink()
+
+
+def official_sdk_image(version, arch):
+    """返回 OpenWrt 官方 SDK 容器镜像的完整标签。"""
+    return "%s:%s-%s" % (OPENWRT_SDK_IMAGE_REPO, arch, version)
+
+
+def prefetch_go_archives(go_mirror, cache_dir, jobs=DEFAULT_DOWNLOAD_JOBS):
+    """在宿主机预取全部预编译 Go 工具链，供容器构建环境共享复用。"""
+    cache_dir = Path(cache_dir)
+    specs = []
+    for go_version, expected_sha256 in sorted(PREBUILT_GO_SHA256.items()):
+        filename = "go%s.linux-amd64.tar.gz" % go_version
+        specs.append((
+            "%s/%s" % (go_mirror.rstrip("/"), filename),
+            cache_dir / "go" / filename,
+            expected_sha256,
+            filename,
+        ))
+    return download_files_concurrently(specs, min(jobs, len(specs)) if specs else 1)
 
 
 def download_files_concurrently(specs, jobs):
@@ -1149,11 +1170,19 @@ def parse_args(argv=None):
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parent.parent.parent), help="项目仓库根目录")
     parser.add_argument("--output-dir", default=os.environ.get("OPENWRT_PACKAGE_OUTPUT_DIR", ""), help="导出已校验软件包的目录，默认 dist/openwrt-packages/<version>")
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("OPENWRT_BUILD_JOBS", "0") or "0"), help="并行构建任务数，默认 CPU 核数")
+    parser.add_argument("--sdk-dir", default=os.environ.get("OPENWRT_SDK_DIR", ""), help="直接使用已准备好的 SDK 目录，跳过下载与解压（容器内通常为 /builder）")
+    parser.add_argument("--prefetch-go", action="store_true", help="仅预取 PREBUILT_GO_SHA256 中的预编译 Go 工具链后退出")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    cache_dir = Path(args.cache_dir).expanduser().resolve()
+    if args.prefetch_go:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        archives = prefetch_go_archives(args.go_mirror, cache_dir)
+        log("预取 Go 工具链完成: %s" % "、".join(path.name for path in archives))
+        return 0
     version = args.version.strip()
     if not version:
         raise SystemExit("错误: 必须通过 --version 或 OPENWRT_SDK_VERSION 指定 OpenWrt SDK 版本")
@@ -1164,7 +1193,6 @@ def main(argv=None):
         raise SystemExit("错误: 不支持的发布架构 %s，支持: %s" % (arch, "、".join(ARCH_TARGETS)))
     image = KNOWN_ARCH_SDKS[version][arch]
     cache_suffix = "" if arch == TARGET else "-" + arch
-    cache_dir = Path(args.cache_dir).expanduser().resolve()
     repo_root = Path(args.repo_root).expanduser().resolve()
     if args.output_dir:
         output_dir = Path(args.output_dir).expanduser().resolve()
@@ -1181,13 +1209,19 @@ def main(argv=None):
     log_dir.mkdir(parents=True, exist_ok=True)
 
     sdk_file = image["file"]
-    sdk_dir = sdk_cache_dir(cache_dir, version, arch)
-    if sdk_is_ready(sdk_dir, sdk_file):
-        archive = None
+    if args.sdk_dir:
+        sdk_dir = Path(args.sdk_dir).expanduser().resolve()
+        if not (sdk_dir / "Makefile").is_file() or not (sdk_dir / "scripts" / "feeds").is_file():
+            raise BuildFailure("指定的 SDK 目录结构无效: %s" % sdk_dir)
+        log("使用外部 SDK 目录: %s" % sdk_dir)
     else:
-        sdk_url, _, expected_sha256 = sdk_archive_spec(args.sdk_base_url, version, arch)
-        archive = download_file(sdk_url, cache_dir / "downloads" / sdk_file, expected_sha256)
-    sdk_dir = extract_sdk(archive, sdk_dir, sdk_file, log_dir / "extract-sdk.log")
+        sdk_dir = sdk_cache_dir(cache_dir, version, arch)
+        if sdk_is_ready(sdk_dir, sdk_file):
+            archive = None
+        else:
+            sdk_url, _, expected_sha256 = sdk_archive_spec(args.sdk_base_url, version, arch)
+            archive = download_file(sdk_url, cache_dir / "downloads" / sdk_file, expected_sha256)
+        sdk_dir = extract_sdk(archive, sdk_dir, sdk_file, log_dir / "extract-sdk.log")
     write_feeds_conf(sdk_dir, args.git_mirror)
     env = build_env(args.git_mirror)
     enable_github_api_auth(sdk_dir, env)
