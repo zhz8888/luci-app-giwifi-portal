@@ -494,6 +494,91 @@ class OpenWrtPackageBuildTest(unittest.TestCase):
             self.assertEqual(second_request.headers.get("Range"), "bytes=%d-" % len(truncated))
             sleep.assert_called_once_with(0.0)
 
+    def test_download_file_progress_resets_stalled_attempt_budget(self):
+        """每次续传只要取得新字节就应重置连续无进展计数，并使用 read1 小块写入。"""
+        builder = self.load_builder()
+        content = b"abcdef"
+
+        class FakeResponse:
+            """模拟 HTTPResponse.read1，在返回一小段数据后触发读取超时。"""
+
+            def __init__(self, chunks, status, headers):
+                self.chunks = iter(chunks)
+                self.status = status
+                self.headers = headers
+                self.read_sizes = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return False
+
+            def read1(self, size):
+                self.read_sizes.append(size)
+                item = next(self.chunks)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+        responses = [
+            FakeResponse([b"a", TimeoutError("read timed out")], 200, {"Content-Length": "6"}),
+            FakeResponse(
+                [b"b", TimeoutError("read timed out")],
+                206,
+                {"Content-Length": "5", "Content-Range": "bytes 1-5/6"},
+            ),
+            FakeResponse(
+                [b"cdef", b""],
+                206,
+                {"Content-Length": "4", "Content-Range": "bytes 2-5/6"},
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "downloads" / "sdk.tar.zst"
+            with mock.patch.object(builder.urllib.request, "urlopen", side_effect=responses) as urlopen:
+                with mock.patch.object(builder, "DOWNLOAD_MAX_ATTEMPTS", 6):
+                    with mock.patch.object(builder, "DOWNLOAD_MAX_STALLED_ATTEMPTS", 2):
+                        with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
+                            with mock.patch.object(builder.time, "sleep") as sleep:
+                                result = builder.download_file(
+                                    "https://example.invalid/sdk.tar.zst",
+                                    destination,
+                                    hashlib.sha256(content).hexdigest(),
+                                )
+            self.assertEqual(result, destination)
+            self.assertEqual(destination.read_bytes(), content)
+            self.assertEqual(urlopen.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+            for response in responses:
+                self.assertTrue(response.read_sizes)
+                self.assertEqual(set(response.read_sizes), {builder.DOWNLOAD_CHUNK_SIZE})
+
+    def test_download_file_stops_after_consecutive_stalled_attempts(self):
+        """连接连续多次完全没有新增字节时应提前停止，不能空耗全部总尝试次数。"""
+        builder = self.load_builder()
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "downloads" / "sdk.tar.zst"
+            with mock.patch.object(
+                builder.urllib.request,
+                "urlopen",
+                side_effect=TimeoutError("read operation timed out"),
+            ) as urlopen:
+                with mock.patch.object(builder, "DOWNLOAD_MAX_ATTEMPTS", 10):
+                    with mock.patch.object(builder, "DOWNLOAD_MAX_STALLED_ATTEMPTS", 2):
+                        with mock.patch.object(builder, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.0):
+                            with mock.patch.object(builder.time, "sleep") as sleep:
+                                with self.assertRaises(TimeoutError):
+                                    builder.download_file(
+                                        "https://example.invalid/sdk.tar.zst",
+                                        destination,
+                                        hashlib.sha256(b"unused").hexdigest(),
+                                    )
+            self.assertEqual(urlopen.call_count, 2)
+            self.assertEqual(sleep.call_count, 1)
+            self.assertFalse(destination.exists())
+            self.assertFalse(destination.with_name(destination.name + ".part").exists())
+
     def test_download_file_does_not_retry_checksum_mismatch(self):
         """下载内容校验和不匹配属于完整性失败，不得通过重试掩盖并必须清理半成品。"""
         builder = self.load_builder()

@@ -31,8 +31,12 @@ from pathlib import Path
 
 DEFAULT_SDK_BASE_URL = "https://downloads.openwrt.org/releases"
 DEFAULT_GO_MIRROR = "https://go.dev/dl"
-DOWNLOAD_ATTEMPTS = 5
+DOWNLOAD_MAX_ATTEMPTS = 30
+DOWNLOAD_MAX_STALLED_ATTEMPTS = 5
+DOWNLOAD_READ_TIMEOUT_SECONDS = 60
+DOWNLOAD_CHUNK_SIZE = 64 * 1024
 DOWNLOAD_RETRY_DELAY_SECONDS = 2.0
+DOWNLOAD_MAX_RETRY_DELAY_SECONDS = 10.0
 RETRYABLE_HTTP_STATUS = frozenset((408, 425, 429, 500, 502, 503, 504))
 TARGET = "x86_64"
 OUTPUT_MARKER = ".giwifi-package-output.json"
@@ -261,15 +265,17 @@ def download_file(url, destination, expected_sha256):
         log("复用已完成的断点文件并校验通过: %s" % destination.name)
         return destination
     log("下载 %s" % url)
+    stalled_attempts = 0
     try:
-        for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
             resume_offset = partial.stat().st_size if partial.exists() else 0
+            attempt_start_offset = resume_offset
             headers = {"User-Agent": "giwifi-openwrt-package-test/1.0"}
             if resume_offset > 0:
                 headers["Range"] = "bytes=%d-" % resume_offset
             request = urllib.request.Request(url, headers=headers)
             try:
-                with urllib.request.urlopen(request, timeout=60) as response:
+                with urllib.request.urlopen(request, timeout=DOWNLOAD_READ_TIMEOUT_SECONDS) as response:
                     status = int(getattr(response, "status", 200) or 200)
                     resuming = resume_offset > 0 and status == 206
                     if resuming:
@@ -299,9 +305,10 @@ def download_file(url, destination, expected_sha256):
                         except ValueError:
                             expected_response_bytes = None
                     received = 0
+                    read_chunk = getattr(response, "read1", None) or response.read
                     with partial.open(open_mode) as target:
                         while True:
-                            chunk = response.read(1024 * 1024)
+                            chunk = read_chunk(DOWNLOAD_CHUNK_SIZE)
                             if not chunk:
                                 break
                             target.write(chunk)
@@ -317,13 +324,36 @@ def download_file(url, destination, expected_sha256):
                             % (received, expected_response_bytes)
                         )
             except Exception as error:
-                if not is_retryable_download_error(error) or attempt >= DOWNLOAD_ATTEMPTS:
-                    raise
                 retained = partial.stat().st_size if partial.exists() else 0
-                delay = DOWNLOAD_RETRY_DELAY_SECONDS * attempt
+                made_progress = retained > attempt_start_offset
+                if made_progress:
+                    stalled_attempts = 0
+                else:
+                    stalled_attempts += 1
+                if (
+                    not is_retryable_download_error(error)
+                    or attempt >= DOWNLOAD_MAX_ATTEMPTS
+                    or stalled_attempts >= DOWNLOAD_MAX_STALLED_ATTEMPTS
+                ):
+                    raise
+                delay = min(
+                    DOWNLOAD_RETRY_DELAY_SECONDS * max(1, stalled_attempts),
+                    DOWNLOAD_MAX_RETRY_DELAY_SECONDS,
+                )
                 log(
-                    "下载中断（第 %d/%d 次）: %s: %s；已保留 %d 字节用于续传，%.1f 秒后重试"
-                    % (attempt, DOWNLOAD_ATTEMPTS, type(error).__name__, error, retained, delay)
+                    "下载中断（第 %d/%d 次，连续无进展 %d/%d）: %s: %s；"
+                    "已保留 %d 字节（本次新增 %d），%.1f 秒后重试"
+                    % (
+                        attempt,
+                        DOWNLOAD_MAX_ATTEMPTS,
+                        stalled_attempts,
+                        DOWNLOAD_MAX_STALLED_ATTEMPTS,
+                        type(error).__name__,
+                        error,
+                        retained,
+                        retained - attempt_start_offset,
+                        delay,
+                    )
                 )
                 time.sleep(delay)
                 continue
@@ -335,7 +365,7 @@ def download_file(url, destination, expected_sha256):
             os.replace(partial, destination)
             log("下载并校验通过: %s（%.1f MiB）" % (destination.name, total / (1024.0 * 1024.0)))
             return destination
-        raise BuildFailure("下载重试次数耗尽: %s" % url)
+        raise BuildFailure("下载尝试次数耗尽: %s" % url)
     finally:
         if partial.exists():
             partial.unlink()
